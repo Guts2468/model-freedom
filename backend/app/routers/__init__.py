@@ -1,0 +1,1 @@
+"""Model Freedom API routers."""

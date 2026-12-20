@@ -1,0 +1,90 @@
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.inference import InferenceManager
+from app.routers.core import create_core_router
+from app.routers.files_chat import create_files_chat_router
+from app.routers.inference import create_inference_router
+from app.routers.profiles import create_profiles_router
+from app.store import Store
+
+BUILD_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DB = BUILD_ROOT / "data" / "model-freedom.db"
+FRONTEND_DIST = BUILD_ROOT / "frontend" / "dist"
+
+
+def _resolve_db_path(db_path: str | Path | None) -> Path:
+    if db_path is not None:
+        return Path(db_path).expanduser()
+    configured = os.getenv("MODEL_FREEDOM_DB")
+    return Path(configured).expanduser() if configured else DEFAULT_DB
+
+
+def create_app(
+    db_path: str | Path | None = None,
+    serve_frontend: bool | None = None,
+) -> FastAPI:
+    database_path = _resolve_db_path(db_path)
+    store = Store(database_path)
+    should_serve_frontend = (
+        serve_frontend
+        if serve_frontend is not None
+        else os.getenv("MODEL_FREEDOM_SERVE_FRONTEND", "1") != "0"
+    )
+
+    app = FastAPI(
+        title="Model Freedom API",
+        version="1.0.0",
+        description="Local-first model discovery, configuration, and inference API.",
+    )
+    app.state.store = store
+    app.state.database_path = database_path
+    app.state.inference = InferenceManager()
+
+    origins = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(create_core_router(store))
+    app.include_router(create_profiles_router(store))
+    app.include_router(create_files_chat_router(store))
+    app.include_router(create_inference_router())
+
+    if should_serve_frontend:
+        if (FRONTEND_DIST / "assets").is_dir():
+            app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def frontend_index(full_path: str) -> Any:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API route not found")
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if (
+                candidate.is_file()
+                and FRONTEND_DIST.resolve() in candidate.parents
+            ):
+                return FileResponse(candidate)
+            index = FRONTEND_DIST / "index.html"
+            if index.is_file():
+                return FileResponse(index)
+            raise HTTPException(status_code=404, detail="Frontend build not found")
+
+    return app
+
+
+app = create_app()

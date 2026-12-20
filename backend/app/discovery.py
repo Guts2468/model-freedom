@@ -1,0 +1,215 @@
+import json
+import struct
+from pathlib import Path
+from typing import Any, Protocol
+
+
+GGUF_MAGIC = b"GGUF"
+
+GGUF_SCALAR_FORMATS = {
+    0: "<B",
+    1: "<b",
+    2: "<H",
+    3: "<h",
+    4: "<I",
+    5: "<i",
+    6: "<f",
+    7: "<?",
+    10: "<Q",
+    11: "<q",
+    12: "<d",
+}
+
+GGUF_ARRAY_ITEM_FORMATS = {
+    0: "<B",
+    1: "<b",
+    2: "<H",
+    3: "<h",
+    4: "<I",
+    5: "<i",
+    6: "<f",
+    7: "<?",
+    8: None,  # STRING handled specially
+    10: "<Q",
+    11: "<q",
+    12: "<d",
+}
+
+MAX_VALUE_BYTES = 64 * 1024 * 1024  # 64 MiB per value cap
+
+
+class ModelStore(Protocol):
+    def upsert_model(self, record: dict[str, Any]) -> None: ...
+
+
+def detect_format(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    if suffix == ".gguf":
+        return "gguf"
+    if suffix == ".safetensors":
+        return "safetensors"
+    if suffix in {".bin", ".pt", ".pth", ".ckpt"}:
+        return "pytorch"
+    return None
+
+
+def _read_c_string(handle: Any, remaining: int) -> str:
+    length = struct.unpack("<Q", handle.read(8))[0]
+    if length > remaining or length > MAX_VALUE_BYTES:
+        raise ValueError("String length exceeds cap")
+    raw = handle.read(length)
+    return raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+
+
+def _read_gguf_value(handle: Any, value_type: int, remaining: int) -> Any:
+    if value_type == 8:
+        return _read_c_string(handle, remaining)
+    if value_type in GGUF_SCALAR_FORMATS:
+        fmt = GGUF_SCALAR_FORMATS[value_type]
+        size = struct.calcsize(fmt)
+        if size > remaining or size > MAX_VALUE_BYTES:
+            raise ValueError("Value exceeds remaining file")
+        return struct.unpack(fmt, handle.read(size))[0]
+    if value_type == 9:
+        # ARRAY: inner_type (uint32), count (uint64), then count items of inner_type
+        inner_type_data = handle.read(4)
+        if len(inner_type_data) != 4:
+            raise ValueError("Truncated array inner type")
+        inner_type = struct.unpack("<I", inner_type_data)[0]
+        count_data = handle.read(8)
+        if len(count_data) != 8:
+            raise ValueError("Truncated array count")
+        count = struct.unpack("<Q", count_data)[0]
+        if count > remaining or count > MAX_VALUE_BYTES:
+            raise ValueError("Array count exceeds cap")
+        if inner_type not in GGUF_ARRAY_ITEM_FORMATS:
+            raise ValueError(f"Unsupported array item type {inner_type}")
+        if inner_type == 8:
+            if count * 16 > remaining or count > MAX_VALUE_BYTES:
+                raise ValueError("String array exceeds cap")
+            items = []
+            for _ in range(count):
+                items.append(_read_c_string(handle, remaining))
+            return items
+        fmt = GGUF_ARRAY_ITEM_FORMATS[inner_type]
+        item_size = struct.calcsize(fmt)
+        total = count * item_size
+        if total > remaining or total > MAX_VALUE_BYTES:
+            raise ValueError("Array data exceeds cap")
+        raw = handle.read(total)
+        if count == 0:
+            return []
+        return list(struct.unpack("<" + str(count) + fmt[1:], raw))
+    return None
+
+
+def parse_gguf_metadata(path: Path) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            if handle.read(4) != GGUF_MAGIC:
+                return metadata
+            header_data = handle.read(20)
+            if len(header_data) != 20:
+                return metadata
+            version, tensor_count, kv_count = struct.unpack("<IQQ", header_data)
+            metadata["gguf_version"] = version
+            metadata["tensor_count"] = tensor_count
+            for _ in range(kv_count):
+                key = _read_c_string(handle, file_size - handle.tell())
+                value_type_data = handle.read(4)
+                if len(value_type_data) != 4:
+                    raise ValueError("Truncated value type")
+                value_type = struct.unpack("<I", value_type_data)[0]
+                remaining = file_size - handle.tell()
+                metadata[key] = _read_gguf_value(handle, value_type, remaining)
+    except (OSError, struct.error, UnicodeDecodeError, ValueError, MemoryError, OverflowError):
+        return {}
+    return metadata
+
+
+def parse_safetensors_metadata(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as handle:
+            raw_length = handle.read(8)
+            if len(raw_length) != 8:
+                return {}
+            length = struct.unpack("<Q", raw_length)[0]
+            if length > 64 * 1024 * 1024:
+                return {}
+            header = handle.read(length)
+            payload = json.loads(header.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return {}
+            return payload
+    except (OSError, struct.error, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def _normalize_metadata(fmt: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(metadata)
+    if fmt == "safetensors":
+        inner = metadata.get("metadata")
+        if isinstance(inner, dict):
+            normalized.update({f"hf.{key}": value for key, value in inner.items()})
+    architecture = (
+        normalized.get("general.architecture")
+        or normalized.get("hf.architecture")
+        or normalized.get("architecture")
+    )
+    quantization = normalized.get("general.quantization_version") or normalized.get("quantization")
+    context_length = (
+        normalized.get("general.context_length")
+        or normalized.get("llama.context_length")
+        or normalized.get("max_position_embeddings")
+    )
+    if context_length is None:
+        for key, value in normalized.items():
+            if str(key).endswith(".context_length"):
+                context_length = value
+                break
+    if architecture is not None:
+        normalized["architecture"] = architecture
+    if quantization is not None:
+        normalized["quantization"] = quantization
+    if context_length is not None:
+        normalized["context_length"] = context_length
+    return normalized
+
+
+def scan_roots(roots: list[str], store: ModelStore) -> int:
+    found = 0
+    for root in roots:
+        root_path = Path(root).expanduser()
+        if not root_path.exists():
+            continue
+        for path in root_path.rglob("*"):
+            try:
+                if not path.is_file():
+                    continue
+                fmt = detect_format(path)
+                if fmt is None:
+                    continue
+                metadata: dict[str, Any] = {}
+                if fmt == "gguf":
+                    metadata = parse_gguf_metadata(path)
+                    if not metadata:
+                        continue
+                elif fmt == "safetensors":
+                    metadata = parse_safetensors_metadata(path)
+                stat = path.stat()
+                store.upsert_model(
+                    {
+                        "path": str(path.resolve()),
+                        "name": path.name,
+                        "format": fmt,
+                        "size_bytes": stat.st_size,
+                        "modified_at": stat.st_mtime,
+                        "metadata": _normalize_metadata(fmt, metadata),
+                    }
+                )
+                found += 1
+            except (OSError, PermissionError, ValueError, MemoryError, OverflowError, struct.error):
+                continue
+    return found

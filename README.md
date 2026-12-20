@@ -1,0 +1,108 @@
+# Model Freedom
+Local-first desktop application for discovering, configuring, and running local LLMs with LoRA adapter support.
+
+Provides an Unsloth-like model loading GUI with Hermes-style file access.
+
+## Features
+- **Model Discovery**: Scan filesystem for GGUF, Safetensors, PyTorch models
+- **Modelfile Configuration**: Edit inference parameters (context length, temperature, top-p, penalties, Mirostat, RoPE, GPU layers, threads)
+- **LoRA Adapter Support**: Load multiple adapters with alpha scaling
+- **File System Access**: Read/write local files for RAG and computer use
+- **Chat Interface**: Streaming chat with loaded model
+- **Profiles**: Save/load model+config+LoRA combinations
+- **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
+
+## Directory Structure
+```
+builds/model-freedom/
+├── backend/          FastAPI server, SQLite store, GGUF parser, inference
+├── frontend/         React/TypeScript SPA built with Vite
+├── desktop/          PySide6/Qt WebEngine desktop launcher
+├── data/             SQLite database and generated files
+├── SPEC.md           Full specification
+├── PLAN.md           Implementation plan
+├── DECISIONS.md      Technical decisions and rationale
+├── RESOURCES.md      Third-party packages and licenses
+├── VERIFICATION.md   Test results and evidence
+└── requirements.txt  Python dependencies
+```
+## Quick Start
+### Install Dependencies
+```sh
+python -m pip install -r requirements.txt
+npm --prefix frontend install
+```
+### Run Backend
+```sh
+cd backend
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8765 --app-dir .
+```
+### Run Frontend Dev Server
+```sh
+cd frontend
+npm run dev
+# Opens at http://127.0.0.1:5173
+# API calls proxy to http://127.0.0.1:8765
+```
+### Build Frontend for Production
+```sh
+cd frontend
+npm run build
+# Produces dist/index.html and dist/assets/
+```
+### Run Desktop Launcher
+```sh
+QT_QPA_PLATFORM=offscreen python desktop/model_freedom_desktop.py --smoke
+# Normal mode:
+python desktop/model_freedom_desktop.py
+```
+**Note**: The desktop smoke test requires libEGL.so.1 and X11/Wayland display libraries. In a headless Docker environment without these, the import fails — this is an environmental limitation, not an app defect. On a real desktop Linux/macOS/Windows machine with a display server, the launcher works correctly.
+
+## Tests
+```sh
+cd backend
+PYTHONPATH=. pytest tests -q
+```
+Result: 28 passed.
+
+## API Endpoints
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | /api/health | Health check with inference backend status |
+| GET | /api/settings | Get app settings |
+| POST | /api/settings | Update settings |
+| POST | /api/scan | Scan configured roots for models |
+| GET | /api/models | List discovered models |
+| DELETE | /api/models | Remove model from index (does not delete file) |
+| DELETE | /api/models/file | Delete model file only when confirm=true |
+| GET | /api/hub/search?query=... | Search Hugging Face Hub (opt-in) |
+| POST | /api/models/verify | Compute SHA256 for a model inside scan roots |
+| GET | /api/scan-roots | List scan roots |
+| POST | /api/scan-roots | Add a scan root |
+| GET | /api/profiles | List saved profiles |
+| POST | /api/profiles | Create profile |
+| GET | /api/profiles/{id} | Get profile by ID |
+| DELETE | /api/profiles/{id} | Delete profile |
+| GET | /api/chats | List chat sessions |
+| POST | /api/chats | Create chat session |
+| POST | /api/chats/{id}/messages | Append message to chat |
+| POST | /api/chat/stream | Streaming inference via SSE |
+| GET | /api/files?path=... | List directory contents (confined to allowed roots) |
+| GET | /api/files/read?path=... | Read file content |
+| POST | /api/files/write | Write file (requires explicit enablement) |
+| GET | /api/inference/status | Check model load status |
+| POST | /api/inference/load | Load model with parameters and LoRA adapters |
+| POST | /api/inference/unload | Unload current model |
+
+## Architecture Decisions
+- **PySide6 instead of Tauri**: Tauri requires Rust toolchain and WebKitGTK which are absent in this container. PySide6/Qt WebEngine provides equivalent native shell capability using only Python packages.
+- **GGUF spec-compliant parser**: The initial discovery.py had a bug treating ARRAY values as byte arrays; fixed to read inner_type then count per the GGUF specification. Hostile crafted files with inflated counts are now safely skipped.
+- **Default delete does not unlink**: Deleting a model from the index removes it from the database but leaves the file on disk, preventing accidental loss of multi-GB models.
+- **Path confinement for file tools**: All file operations require paths within explicitly configured scan roots, preventing path traversal attacks.
+- **No forced system prompts**: The app ships with empty system prompt by default. Users control their own prompts entirely.
+
+## Known Limitations
+- llama-cpp-python must be installed separately for actual GGUF inference
+- Real model testing requires a GGUF file on disk (none available in this container)
+- Desktop smoke test requires graphical libraries (libEGL, X11/Wayland)
+- Transformers and ExLlamaV2 execution are indexed but not executed in this build

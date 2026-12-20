@@ -1,0 +1,25 @@
+# Python
+backend/.venv/
+**/__pycache__/
+**/.pytest_cache/
+*.pyc
+
+# Node
+frontend/node_modules/
+
+# Runtime data
+data/*.db
+data/*.db-shm
+data/*.db-wal
+
+# Local agent/editor state
+.tokenade/
+.claude/
+.cursor/
+AGENT_ZERO_FIX_PROMPT.md
+
+# Secrets and env
+.env
+.env.*
+*.pem
+*.key

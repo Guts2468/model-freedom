@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+httpx
+pytest
+
+# Optional extras (not required for core backend)
+# llama-cpp-python
+# PySide6
