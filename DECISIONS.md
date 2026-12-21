@@ -26,3 +26,11 @@
 - Synthetic GGUF/Safetensors fixtures prove metadata parsing and discovery.
 - Mocked llama.cpp tests prove the loader/LoRA/chat call path without fabricating model output.
 - Real streaming generation requires a user-provided GGUF model and, optionally, a GGUF LoRA adapter. If none are available in the container, VERIFICATION.md will state that explicitly rather than claim the done-criteria artifact combination was tested.
+
+
+## Dual-backend serving
+- llama-server is the primary backend because it supports `--lora-init-without-apply` and per-request LoRA scales without mutating global adapter state.
+- In-process llama-cpp-python stays as legacy single-adapter mode.
+- vLLM is optional, opt-in, and not the default. On 16 GB VRAM it needs a quantized base.
+- Serving is built around a local heretic or abliterated base. The app does not add refusal middleware, content filters, or forced system prompts.
+- PEFT → GGUF conversion always passes a local `--base` directory so Hugging Face is not contacted while opt-in is off.

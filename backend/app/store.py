@@ -76,6 +76,22 @@ class Store:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS adapters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS serving_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS checksums (
                     path TEXT NOT NULL,
                     algorithm TEXT NOT NULL,
@@ -275,3 +291,106 @@ class Store:
         with self._connect() as connection:
             connection.execute("DELETE FROM models WHERE path = ?", (path,))
             connection.execute("DELETE FROM checksums WHERE path = ?", (path,))
+
+    def save_adapter(self, record: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO adapters (record_json) VALUES (?)",
+                (json.dumps(record),),
+            )
+            adapter_id = int(cursor.lastrowid)
+        stored = dict(record)
+        stored["id"] = adapter_id
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE adapters SET record_json = ? WHERE id = ?",
+                (json.dumps(stored), adapter_id),
+            )
+        return stored
+
+    def list_adapters(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, record_json FROM adapters ORDER BY id"
+            ).fetchall()
+        adapters = []
+        for row in rows:
+            record = json.loads(row["record_json"])
+            record["id"] = row["id"]
+            adapters.append(record)
+        return adapters
+
+    def get_adapter(self, adapter_id: int) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, record_json FROM adapters WHERE id = ?", (adapter_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        record = json.loads(row["record_json"])
+        record["id"] = row["id"]
+        return record
+
+    def update_adapter(self, adapter_id: int, record: dict[str, Any]) -> dict[str, Any]:
+        stored = dict(record)
+        stored["id"] = adapter_id
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE adapters SET record_json = ? WHERE id = ?",
+                (json.dumps(stored), adapter_id),
+            )
+        return stored
+
+    def delete_adapter(self, adapter_id: int) -> bool:
+        if self.get_adapter(adapter_id) is None:
+            return False
+        with self._connect() as connection:
+            connection.execute("DELETE FROM adapters WHERE id = ?", (adapter_id,))
+        return True
+
+    def save_serving_profile(self, record: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO serving_profiles (record_json) VALUES (?)",
+                (json.dumps(record),),
+            )
+            profile_id = int(cursor.lastrowid)
+        stored = dict(record)
+        stored["id"] = profile_id
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE serving_profiles SET record_json = ? WHERE id = ?",
+                (json.dumps(stored), profile_id),
+            )
+        return stored
+
+    def list_serving_profiles(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, record_json FROM serving_profiles ORDER BY id"
+            ).fetchall()
+        profiles = []
+        for row in rows:
+            record = json.loads(row["record_json"])
+            record["id"] = row["id"]
+            profiles.append(record)
+        return profiles
+
+    def get_serving_profile(self, profile_id: int) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, record_json FROM serving_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        record = json.loads(row["record_json"])
+        record["id"] = row["id"]
+        return record
+
+    def delete_serving_profile(self, profile_id: int) -> bool:
+        if self.get_serving_profile(profile_id) is None:
+            return False
+        with self._connect() as connection:
+            connection.execute("DELETE FROM serving_profiles WHERE id = ?", (profile_id,))
+        return True

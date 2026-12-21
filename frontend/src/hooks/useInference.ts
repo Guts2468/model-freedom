@@ -1,12 +1,13 @@
 import { useState, useCallback, useEffect } from 'react';
 import { api } from '../api/client';
-import type { InferenceParameters, LoRAAdapter } from '../types';
+import type { InferenceParameters, LoRAAdapter, ServingBackend } from '../types';
 
 export interface InferenceState {
   backendAvailable: boolean;
   loaded: boolean;
   modelPath?: string;
   adapters: unknown[];
+  backend?: string;
 }
 
 export function useInference() {
@@ -27,18 +28,25 @@ export function useInference() {
         loaded: data.loaded,
         modelPath: data.model_path,
         adapters: data.adapters,
+        backend: data.backend,
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch inference status');
     }
   }, []);
 
-  const loadModel = useCallback(async (modelPath: string, parameters: InferenceParameters, loras: LoRAAdapter[]) => {
+  const loadModel = useCallback(async (
+    modelPath: string,
+    parameters: InferenceParameters,
+    loras: LoRAAdapter[],
+    backend?: ServingBackend,
+    port?: number,
+  ) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.loadModel(modelPath, parameters, loras);
-      setState(prev => ({ ...prev, loaded: data.loaded, modelPath, adapters: data.adapters }));
+      const data = await api.loadModel(modelPath, parameters, loras, backend, port);
+      setState(prev => ({ ...prev, loaded: data.loaded, modelPath, adapters: data.adapters, backend: data.backend }));
       return data;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Load model failed');

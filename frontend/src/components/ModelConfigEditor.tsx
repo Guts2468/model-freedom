@@ -1,4 +1,4 @@
-import type { ModelRecord, EditorState, LoRAAdapter } from '../types';
+import type { ModelRecord, EditorState, LoRAAdapter, AdapterRole, ServingBackend } from '../types';
 
 interface ModelConfigEditorProps {
   model: ModelRecord | null;
@@ -6,8 +6,9 @@ interface ModelConfigEditorProps {
   onConfigChange: (config: EditorState) => void;
 }
 
+const ROLES: AdapterRole[] = ['writer', 'reviewer', 'critic', 'general'];
+
 export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfigEditorProps) {
-  
   const handleChange = (key: keyof EditorState, value: unknown) => {
     onConfigChange({ ...config, [key]: value });
   };
@@ -19,7 +20,13 @@ export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfig
   };
 
   const addLoRA = () => {
-    onConfigChange({ ...config, lora_adapters: [...config.lora_adapters, { path: '', alpha: 1.0, enabled: true }] });
+    onConfigChange({
+      ...config,
+      lora_adapters: [
+        ...config.lora_adapters,
+        { path: '', alpha: 1.0, scale: 1.0, enabled: true, role: 'general', name: '', id: config.lora_adapters.length },
+      ],
+    });
   };
 
   const removeLoRA = (index: number) => {
@@ -27,14 +34,35 @@ export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfig
     onConfigChange({ ...config, lora_adapters: newAdapters });
   };
 
-  if (!model) {
-    return <div className="config-editor">Select a model to configure parameters</div>;
-  }
-
   return (
     <div className="config-editor">
-      <h3>Model Configuration: {model.name}</h3>
-      
+      <h3>Model Configuration{model ? `: ${model.name}` : ''}</h3>
+
+      <div className="config-section">
+        <h4>Serving</h4>
+        <div className="config-row">
+          <label>Model path (type a local heretic/abliterated GGUF)</label>
+          <input
+            type="text"
+            value={config.model_path}
+            onChange={e => handleChange('model_path', e.target.value)}
+            placeholder="/absolute/path/to/heretic-model.gguf"
+          />
+        </div>
+        <div className="config-row">
+          <label>Backend</label>
+          <select value={config.backend} onChange={e => handleChange('backend', e.target.value as ServingBackend)}>
+            <option value="llama_server">llama-server (primary)</option>
+            <option value="llama_cpp_inprocess">llama-cpp in-process (legacy)</option>
+            <option value="vllm_http">vLLM HTTP (opt-in)</option>
+          </select>
+        </div>
+        <div className="config-row">
+          <label>Port</label>
+          <input type="number" value={config.port} onChange={e => handleChange('port', parseInt(e.target.value, 10))} min={1} max={65535} />
+        </div>
+      </div>
+
       <div className="config-section">
         <h4>Context & Sampling</h4>
         <div className="config-row">
@@ -133,8 +161,17 @@ export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfig
         <h4>LoRA Adapters</h4>
         {config.lora_adapters.map((adapter, index) => (
           <div key={index} className="lora-adapter">
+            <input type="text" value={adapter.name || ''} onChange={e => handleLoRAChange(index, 'name', e.target.value)} placeholder="Adapter name" />
             <input type="text" value={adapter.path} onChange={e => handleLoRAChange(index, 'path', e.target.value)} placeholder="LoRA adapter path" />
-            <input type="number" value={adapter.alpha} onChange={e => handleLoRAChange(index, 'alpha', parseFloat(e.target.value))} step={0.1} placeholder="Alpha" />
+            <select value={adapter.role || 'general'} onChange={e => handleLoRAChange(index, 'role', e.target.value)}>
+              {ROLES.map(role => <option key={role} value={role}>{role}</option>)}
+            </select>
+            <input type="number" value={adapter.scale ?? adapter.alpha} onChange={e => {
+              const scale = parseFloat(e.target.value);
+              const newAdapters = [...config.lora_adapters];
+              newAdapters[index] = { ...newAdapters[index], scale, alpha: scale };
+              onConfigChange({ ...config, lora_adapters: newAdapters });
+            }} step={0.1} placeholder="Scale" />
             <label>
               <input type="checkbox" checked={adapter.enabled} onChange={e => handleLoRAChange(index, 'enabled', e.target.checked)} /> Enabled
             </label>

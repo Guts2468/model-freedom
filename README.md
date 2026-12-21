@@ -106,3 +106,12 @@ Result: 28 passed.
 - Real model testing requires a GGUF file on disk (none available in this container)
 - Desktop smoke test requires graphical libraries (libEGL, X11/Wayland)
 - Transformers and ExLlamaV2 execution are indexed but not executed in this build
+
+## Dual-backend serving
+- Primary backend: `llama-server` with `--lora-init-without-apply` and per-request `"lora": [{"id": N, "scale": S}]`.
+- Legacy backend: in-process `llama-cpp-python` (single-adapter load-time apply).
+- Optional backend: vLLM HTTP, disabled until Settings enables `vllm_opt_in`. Quantized weights are required on 16 GB VRAM.
+- Type heretic/abliterated GGUF paths directly; local uncensored files may not appear in dropdowns.
+- Adapter inventory: `POST/GET/DELETE /api/adapters`. PEFT conversion always requires a local `--base` config directory.
+- Evals: `POST /api/evals/bench`, `GET /api/evals/refusals`, `POST /api/evals/export`.
+- Training notes: see `UNSLOTH.md`.

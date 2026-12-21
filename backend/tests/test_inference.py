@@ -71,7 +71,9 @@ def test_load_model_with_lora_adapter_and_scaling(monkeypatch, tmp_path: Path) -
     status = manager.status()
     assert status["loaded"] is True
     assert status["model_path"] == str(model_path)
-    assert status["adapters"] == [{"path": str(lora_path), "alpha": 0.5, "enabled": True}]
+    assert status["adapters"] == [
+        {"path": str(lora_path), "alpha": 0.5, "enabled": True, "slot": 0, "scale": 0.5}
+    ]
     assert FakeLlama.instances[0].kwargs["n_ctx"] == 2048
     assert FakeLlama.instances[0].adapters[0]["alpha"] == 0.5
 

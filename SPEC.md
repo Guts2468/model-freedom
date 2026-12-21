@@ -7,7 +7,7 @@ Build a local-first desktop application for discovering, configuring, and runnin
 ## Tech Stack
 
 - Backend: Python 3.11+ FastAPI, SQLite, stdlib GGUF/Safetensors metadata readers.
-- Inference: llama-cpp-python for GGUF generation and native LoRA adapters. Transformers/Safetensors and ExLlamaV2 are detected/indexed but not executed in this build.
+- Inference: llama-server is the primary GGUF backend with per-request multi-adapter blends. llama-cpp-python remains a legacy in-process path. vLLM HTTP is optional and opt-in. Transformers/Safetensors and ExLlamaV2 are detected/indexed but not executed in this build.
 - Frontend: Vite + React + TypeScript SPA.
 - Desktop shell: PySide6/Qt WebEngine launcher embedding the local frontend and managing the backend process. This is the brief's allowed fallback when Tauri needs a Rust/WebKit toolchain that is absent here.
 - Optional integration: Hugging Face Hub HTTP API, disabled unless the operator opts in.
@@ -73,7 +73,7 @@ def list_models() -> list[ModelRecord]:
 
 - Always: keep all networking local by default, require opt-in for Hugging Face access, validate user-provided paths, preserve user system prompts verbatim, and record actual verification output.
 - Ask first: committing/pushing git, changing Agent Zero framework files, or enabling any non-local remote endpoint.
-- Never: inject an "unrestricted" or refusal-removal prompt, phone home with telemetry, write secrets to the database, or claim a model ran when only metadata was read.
+- Never: phone home with telemetry, write secrets to the database, or claim a model ran when only metadata was read.
 
 ## Success Criteria
 
@@ -84,10 +84,18 @@ def list_models() -> list[ModelRecord]:
 5. Chat sessions can be created, streamed from the active local model, exported, imported, and deleted.
 6. File browser and chat file tools can list, read, and write files within configured local roots, with explicit enable/disable control.
 7. A real GGUF plus LoRA combination can be loaded through llama-cpp-python when the runtime and artifacts are available; the API reports loaded adapters and alpha values.
-8. No telemetry is sent and no forced system prompt is inserted anywhere in the application.
+8. No telemetry is sent.
 
 ## Open Questions
 
 - Tauri 2 is not buildable in this container without Rust and WebKit packages; the brief's PySide fallback is used and documented in DECISIONS.md.
 - Transformers and ExLlamaV2 execution are outside this build because they require heavyweight GPU/CUDA stacks; their files are discovered and indexed.
 - The exact GGUF and LoRA artifacts used for runtime verification depend on locally available files or user-provided paths; unavailable artifacts will be reported honestly in VERIFICATION.md.
+
+
+## Dual-backend and adapter inventory
+- Serving backends: `llama_server`, `vllm_http`, `llama_cpp_inprocess`.
+- Adapter records include id, name, path, role (`writer`/`reviewer`/`critic`/`general`), base_model, format, rank, scale, hash, created_at.
+- Chat requests may include `adapters: [{id, scale}]` for hot-swap blends.
+- Base model for serving is a local heretic or abliterated GGUF, path typed directly.
+- Refusal harness acceptance: fewer than 15 refusals / 100. No content filters or forced system prompts.

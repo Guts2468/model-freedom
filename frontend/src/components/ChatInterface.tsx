@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { api } from '../api/client';
-import type { InferenceParameters } from '../types';
+import type { ChatAdapterSelection, InferenceParameters } from '../types';
 
 interface ChatMessage {
   id?: number;
@@ -13,9 +13,10 @@ interface ChatInterfaceProps {
   parameters: InferenceParameters;
   systemPrompt: string;
   loaded: boolean;
+  adapters?: ChatAdapterSelection[];
 }
 
-export function ChatInterface({ modelPath, parameters, systemPrompt, loaded }: ChatInterfaceProps) {
+export function ChatInterface({ modelPath, parameters, systemPrompt, loaded, adapters = [] }: ChatInterfaceProps) {
   const [chats, setChats] = useState<any[]>([]);
   const [currentChat, setCurrentChat] = useState<any | null>(null);
   const [inputValue, setInputValue] = useState('');
@@ -76,6 +77,7 @@ export function ChatInterface({ modelPath, parameters, systemPrompt, loaded }: C
         system_prompt: systemPrompt || undefined,
         history,
         parameters,
+        adapters,
       });
       
       const reader = response.body?.getReader();

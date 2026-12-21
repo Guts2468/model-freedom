@@ -12,6 +12,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [newRoot, setNewRoot] = useState<string>('');
   const [hfOptIn, setHfOptIn] = useState(false);
   const [fileToolsEnabled, setFileToolsEnabled] = useState(false);
+  const [vllmOptIn, setVllmOptIn] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hfQuery, setHfQuery] = useState('');
@@ -28,6 +29,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
       setSettings(data);
       setHfOptIn(!!data.hf_opt_in);
       setFileToolsEnabled(!!data.file_tools_enabled);
+      setVllmOptIn(!!data.vllm_opt_in);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch settings');
     }
@@ -60,7 +62,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      await api.updateSettings({ hf_opt_in: hfOptIn, file_tools_enabled: fileToolsEnabled });
+      await api.updateSettings({ hf_opt_in: hfOptIn, file_tools_enabled: fileToolsEnabled, vllm_opt_in: vllmOptIn });
       const data = await api.settings();
       setSettings(data);
     } catch (e) {
@@ -130,6 +132,18 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
             ))}
           </div>
         )}
+      </div>
+
+      <div className="settings-section">
+        <h4>vLLM backend</h4>
+        <label>
+          <input
+            type="checkbox"
+            checked={vllmOptIn}
+            onChange={e => setVllmOptIn(e.target.checked)}
+          />
+          Enable optional vLLM HTTP backend (requires quantized weights on 16 GB VRAM)
+        </label>
       </div>
 
       <div className="settings-section">
