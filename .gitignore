@@ -12,6 +12,12 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 
+# Model weights — never commit (16GB+ GGUF/safetensors)
+data/models/
+*.gguf
+*.safetensors
+*.bin
+
 # Local agent/editor state
 .tokenade/
 .claude/

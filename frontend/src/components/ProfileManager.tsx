@@ -1,14 +1,36 @@
 import { useState, useEffect } from 'react';
 import { api } from '../api/client';
-import type { Profile, EditorState } from '../types';
+import type { Profile, EditorState, ServingProfile } from '../types';
 
 interface ProfileManagerProps {
   onLoadProfile: (profile: any) => void;
+  onApplied?: (status: any) => void;
   currentConfig?: EditorState;
 }
 
-export function ProfileManager({ onLoadProfile, currentConfig }: ProfileManagerProps) {
+function parametersFromConfig(config: EditorState) {
+  return {
+    n_ctx: config.n_ctx,
+    temperature: config.temperature,
+    top_p: config.top_p,
+    top_k: config.top_k,
+    repeat_penalty: config.repeat_penalty,
+    frequency_penalty: config.frequency_penalty,
+    presence_penalty: config.presence_penalty,
+    mirostat: config.mirostat_mode,
+    mirostat_tau: config.mirostat_tau,
+    mirostat_eta: config.mirostat_eta,
+    rope_scaling: config.rope_freq_scale,
+    rope_freq_base: config.rope_freq_base,
+    n_gpu_layers: config.n_gpu_layers,
+    n_batch: config.n_batch,
+    threads: config.n_threads,
+  };
+}
+
+export function ProfileManager({ onLoadProfile, onApplied, currentConfig }: ProfileManagerProps) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [servingProfiles, setServingProfiles] = useState<ServingProfile[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newProfileName, setNewProfileName] = useState('');
@@ -17,8 +39,17 @@ export function ProfileManager({ onLoadProfile, currentConfig }: ProfileManagerP
 
   useEffect(() => {
     fetchProfiles();
+    fetchServingProfiles();
     fetchModels();
   }, []);
+
+  const fetchServingProfiles = async () => {
+    try {
+      setServingProfiles(await api.servingProfiles.list());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to fetch serving profiles');
+    }
+  };
 
   const fetchProfiles = async () => {
     try {
@@ -43,23 +74,7 @@ export function ProfileManager({ onLoadProfile, currentConfig }: ProfileManagerP
     setLoading(true);
     setError(null);
     try {
-      const parameters = {
-        n_ctx: currentConfig.n_ctx,
-        temperature: currentConfig.temperature,
-        top_p: currentConfig.top_p,
-        top_k: currentConfig.top_k,
-        repeat_penalty: currentConfig.repeat_penalty,
-        frequency_penalty: currentConfig.frequency_penalty,
-        presence_penalty: currentConfig.presence_penalty,
-        mirostat: currentConfig.mirostat_mode,
-        mirostat_tau: currentConfig.mirostat_tau,
-        mirostat_eta: currentConfig.mirostat_eta,
-        rope_scaling: currentConfig.rope_freq_scale,
-        rope_freq_base: currentConfig.rope_freq_base,
-        n_gpu_layers: currentConfig.n_gpu_layers,
-        n_batch: currentConfig.n_batch,
-        threads: currentConfig.n_threads,
-      };
+      const parameters = parametersFromConfig(currentConfig);
       await api.createProfile({
         name: newProfileName,
         model_path: newProfileModel,
@@ -84,6 +99,58 @@ export function ProfileManager({ onLoadProfile, currentConfig }: ProfileManagerP
     try {
       await api.deleteProfile(id);
       await fetchProfiles();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Delete failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSaveServingProfile = async () => {
+    if (!currentConfig || !newProfileModel) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const adapter_slots = currentConfig.lora_adapters
+        .filter(a => a.enabled)
+        .map((a, index) => ({ ...a, slot: index, scale: a.scale ?? a.alpha }));
+      await api.servingProfiles.create({
+        name: newProfileName.trim() || `${newProfileModel.split('/').pop()} serving`,
+        backend: currentConfig.backend,
+        base_model: newProfileModel,
+        adapter_slots,
+        parameters: parametersFromConfig(currentConfig),
+        launch_flags: [],
+        port: currentConfig.port,
+      });
+      await fetchServingProfiles();
+      setNewProfileName('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Save serving profile failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleApplyServingProfile = async (id: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.servingProfiles.apply(id);
+      onApplied?.(result.status);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Apply failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteServing = async (id: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      await api.servingProfiles.remove(id);
+      await fetchServingProfiles();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Delete failed');
     } finally {
@@ -129,6 +196,43 @@ export function ProfileManager({ onLoadProfile, currentConfig }: ProfileManagerP
               <div className="profile-actions">
                 <button onClick={() => onLoadProfile(profile)}>Load</button>
                 <button onClick={() => handleDelete(profile.id)} className="danger">Delete</button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="profile-header">
+        <h3>Serving Profiles ({servingProfiles.length})</h3>
+      </div>
+      <p className="hint">
+        A serving profile stores backend + base model + adapter slots + load parameters and can be launched
+        without touching the current editor state.
+      </p>
+      <div className="profile-create">
+        <button
+          onClick={handleSaveServingProfile}
+          disabled={loading || !currentConfig || !newProfileModel}
+          title={!newProfileModel ? 'Pick a base model above first' : undefined}
+        >
+          Save current config as serving profile
+        </button>
+      </div>
+      <div className="profile-list">
+        {servingProfiles.length === 0 ? (
+          <div className="no-profiles">No serving profiles saved.</div>
+        ) : (
+          servingProfiles.map(profile => (
+            <div key={profile.id} className="profile-card">
+              <div className="profile-info">
+                <div className="profile-name">{profile.name}</div>
+                <div className="profile-model">
+                  {profile.backend} · {profile.base_model.split('/').pop()} · {profile.adapter_slots?.length ?? 0} adapter(s) · port {profile.port}
+                </div>
+              </div>
+              <div className="profile-actions">
+                <button onClick={() => handleApplyServingProfile(profile.id)} disabled={loading}>Apply</button>
+                <button onClick={() => handleDeleteServing(profile.id)} className="danger" disabled={loading}>Delete</button>
               </div>
             </div>
           ))

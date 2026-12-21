@@ -16,6 +16,7 @@ export interface ModelRecord {
 export interface Settings {
   hf_opt_in: boolean;
   file_tools_enabled: boolean;
+  vllm_opt_in?: boolean;
 }
 
 export interface InferenceParameters {
@@ -36,10 +37,30 @@ export interface InferenceParameters {
   threads: number;
 }
 
+export type AdapterRole = 'writer' | 'reviewer' | 'critic' | 'general';
+export type AdapterFormat = 'gguf' | 'peft_safetensors';
+export type ServingBackend = 'llama_server' | 'vllm_http' | 'llama_cpp_inprocess';
+
 export interface LoRAAdapter {
   path: string;
   alpha: number;
   enabled: boolean;
+  id?: number | string;
+  name?: string;
+  role?: AdapterRole;
+  base_model?: string;
+  format?: AdapterFormat;
+  rank?: number | null;
+  scale?: number;
+  hash?: string;
+  created_at?: string;
+}
+
+export interface ChatAdapterSelection {
+  id: number | string;
+  scale: number;
+  /** Load-order slot assigned by /api/inference/load; disambiguates duplicate ids. */
+  slot?: number;
 }
 
 export interface EditorState {
@@ -61,6 +82,9 @@ export interface EditorState {
   prompt_template: string;
   system_prompt: string;
   lora_adapters: LoRAAdapter[];
+  model_path: string;
+  backend: ServingBackend;
+  port: number;
 }
 
 export interface Profile {
@@ -71,6 +95,18 @@ export interface Profile {
   prompt_template: string;
   parameters: InferenceParameters;
   loras: LoRAAdapter[];
+}
+
+export interface ServingProfile {
+  id: number;
+  name: string;
+  backend: ServingBackend;
+  base_model: string;
+  adapter_slots: LoRAAdapter[];
+  parameters: InferenceParameters;
+  launch_flags: string[];
+  port: number;
+  created_at?: string;
 }
 
 export interface ChatSession {
@@ -101,8 +137,9 @@ export interface InferenceStatus {
   backend_available: boolean;
   loaded: boolean;
   model_path?: string;
-  adapters: string[];
+  adapters: unknown[];
   reason?: string;
+  backend?: string;
 }
 
 export interface FileEntry {
@@ -117,4 +154,36 @@ export interface HFModel {
   downloads: number;
   lastModified: string;
   pipeline_tag: string;
+}
+
+export interface BenchRun {
+  name: string;
+  adapters: ChatAdapterSelection[];
+  chunks: number;
+  chars: number;
+  elapsed_s: number;
+  chunks_per_second: number;
+  chars_per_second: number;
+  text: string;
+}
+
+export interface BenchResult {
+  model_path?: string;
+  model_backend?: string;
+  max_tokens: number;
+  temperature: number;
+  chunks_per_second: number;
+  chars_per_second: number;
+  runs: BenchRun[];
+}
+
+export interface RefusalResult {
+  refusals: number;
+  total: number;
+  score: string;
+  threshold: number;
+  accepted: boolean;
+  examples: Array<{ id: string; prompt: string; reason: string | null; response: string }>;
+  model_path: string;
+  model_hash: string;
 }

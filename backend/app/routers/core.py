@@ -19,6 +19,7 @@ class ScanRootRequest(BaseModel):
 class SettingsUpdate(BaseModel):
     hf_opt_in: bool | None = None
     file_tools_enabled: bool | None = None
+    vllm_opt_in: bool | None = None
 
 
 class DeleteModelRequest(BaseModel):
@@ -63,6 +64,7 @@ def create_core_router(store: Store) -> APIRouter:
         return {
             "hf_opt_in": bool(store.get_setting("hf_opt_in", False)),
             "file_tools_enabled": bool(store.get_setting("file_tools_enabled", False)),
+            "vllm_opt_in": bool(store.get_setting("vllm_opt_in", False)),
         }
 
     @router.post("/settings")
@@ -71,6 +73,8 @@ def create_core_router(store: Store) -> APIRouter:
             store.set_setting("hf_opt_in", payload.hf_opt_in)
         if payload.file_tools_enabled is not None:
             store.set_setting("file_tools_enabled", payload.file_tools_enabled)
+        if payload.vllm_opt_in is not None:
+            store.set_setting("vllm_opt_in", payload.vllm_opt_in)
         return get_settings()
 
     @router.get("/scan-roots")

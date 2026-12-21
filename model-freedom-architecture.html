@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Model Freedom — Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 40px 32px 56px;
+    background: #020617; color: #e2e8f0;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1400px; margin: 0 auto; }
+  header { display: flex; flex-direction: column; gap: 8px; margin-bottom: 26px; }
+  .title-row { display: flex; align-items: center; gap: 12px; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; background: #34d399;
+    box-shadow: 0 0 0 0 rgba(52,211,153,0.7); animation: pulse 2.4s infinite;
+  }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(52,211,153,0.55); }
+    70% { box-shadow: 0 0 0 10px rgba(52,211,153,0); }
+    100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); }
+  }
+  h1 { font-size: 19px; font-weight: 700; margin: 0; letter-spacing: -0.2px; }
+  .sub { font-size: 11px; color: #94a3b8; margin-left: 21px; }
+  .diagram-card {
+    border: 1px solid #1e293b; border-radius: 12px; background: #060b18;
+    padding: 10px; overflow-x: auto;
+  }
+  svg { display: block; width: 100%; height: auto; min-width: 1120px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 26px; }
+  .card { border: 1px solid #1e293b; border-radius: 10px; background: #0b1220; padding: 16px 18px; }
+  .card-header { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+  .card-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .card-dot.cyan { background: #22d3ee; }
+  .card-dot.emerald { background: #34d399; }
+  .card-dot.violet { background: #a78bfa; }
+  .card-dot.rose { background: #fb7185; }
+  .card h3 { font-size: 12px; margin: 0; font-weight: 500; letter-spacing: 0.4px; text-transform: uppercase; color: #cbd5e1; }
+  .card ul { margin: 0; padding: 0; list-style: none; }
+  .card li { font-size: 10.5px; line-height: 1.9; color: #94a3b8; }
+  .card li b { color: #e2e8f0; font-weight: 500; }
+  footer { margin-top: 22px; font-size: 9.5px; color: #475569; display: flex; gap: 18px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-row"><span class="dot"></span><h1>Model Freedom</h1></div>
+    <div class="sub">local-first inference workbench &nbsp;·&nbsp; FastAPI + React &nbsp;·&nbsp; dual-backend serving (llama.cpp / llama-server / vLLM)</div>
+  </header>
+
+  <div class="diagram-card">
+  <svg viewBox="0 0 1180 900" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Model Freedom architecture">
+    <defs>
+      <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+        <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
+      </pattern>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+      </marker>
+      <marker id="arrow-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#22d3ee"/>
+      </marker>
+      <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/>
+      </marker>
+      <marker id="arrow-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#fb7185"/>
+      </marker>
+    </defs>
+
+    <rect width="1180" height="900" fill="#020617"/>
+    <rect width="1180" height="900" fill="url(#grid)"/>
+
+    <!-- ============ ARROWS (behind boxes) ============ -->
+    <!-- client.ts -> FastAPI -->
+    <path d="M 250 520 H 292 V 190 H 330" fill="none" stroke="#22d3ee" stroke-width="1.4" marker-end="url(#arrow-cyan)"/>
+    <!-- main.py -> routers -->
+    <path d="M 540 218 V 232" fill="none" stroke="#34d399" stroke-width="1.4" marker-end="url(#arrow)"/>
+    <!-- routers -> InferenceManager -->
+    <path d="M 540 350 V 372" fill="none" stroke="#34d399" stroke-width="1.4" marker-end="url(#arrow)"/>
+    <!-- InferenceManager -> providers -->
+    <path d="M 540 464 V 480" fill="none" stroke="#34d399" stroke-width="1.4" marker-end="url(#arrow)"/>
+    <!-- InferenceManager -> store (read/write) -->
+    <path d="M 700 410 H 780 V 190 H 806" fill="none" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-violet)"/>
+    <!-- providers -> model files -->
+    <path d="M 700 630 H 762 V 552 H 806" fill="none" stroke="#fb7185" stroke-width="1.2" stroke-dasharray="4,4" marker-end="url(#arrow-rose)"/>
+    <!-- llama_server provider -> subprocess -->
+    <path d="M 400 583 V 738" fill="none" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#arrow)"/>
+    <!-- vllm provider -> vllm server -->
+    <path d="M 400 651 V 700 H 880 V 738" fill="none" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#arrow)"/>
+    <!-- subprocess -> store logs? (os proc writes log_dir) -->
+    <path d="M 640 738 V 700 H 780 V 210" fill="none" stroke="#475569" stroke-width="1" stroke-dasharray="2,4"/>
+
+    <!-- ============ FRONTEND ============ -->
+    <rect x="20" y="110" width="250" height="580" rx="12" fill="none" stroke="#22d3ee" stroke-width="1" stroke-dasharray="4,4" opacity="0.55"/>
+    <text x="36" y="132" fill="#22d3ee" font-size="8" letter-spacing="1.4">FRONTEND · VITE + REACT 18</text>
+
+    <g>
+      <rect x="38" y="145" width="214" height="54" rx="6" fill="#0f172a"/>
+      <rect x="38" y="145" width="214" height="54" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="167" fill="#e2e8f0" font-size="12">App.tsx</text>
+      <text x="52" y="185" fill="#7dd3fc" font-size="9">tab shell · load/unload · bench state</text>
+    </g>
+    <g>
+      <rect x="38" y="215" width="214" height="50" rx="6" fill="#0f172a"/>
+      <rect x="38" y="215" width="214" height="50" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="236" fill="#e2e8f0" font-size="12">ChatInterface.tsx</text>
+      <text x="52" y="252" fill="#7dd3fc" font-size="9">SSE token stream · adapter picker</text>
+    </g>
+    <g>
+      <rect x="38" y="279" width="214" height="50" rx="6" fill="#0f172a"/>
+      <rect x="38" y="279" width="214" height="50" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="300" fill="#e2e8f0" font-size="12">BenchPanel.tsx</text>
+      <text x="52" y="316" fill="#7dd3fc" font-size="9">adapter matrix · tps · refusal dial</text>
+    </g>
+    <g>
+      <rect x="38" y="343" width="214" height="50" rx="6" fill="#0f172a"/>
+      <rect x="38" y="343" width="214" height="50" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="364" fill="#e2e8f0" font-size="12">Settings / ModelConfig</text>
+      <text x="52" y="380" fill="#7dd3fc" font-size="9">scan roots · params · LoRA slots</text>
+    </g>
+    <g>
+      <rect x="38" y="407" width="214" height="50" rx="6" fill="#0f172a"/>
+      <rect x="38" y="407" width="214" height="50" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="428" fill="#e2e8f0" font-size="12">FileBrowser.tsx</text>
+      <text x="52" y="444" fill="#7dd3fc" font-size="9">sandboxed read / write</text>
+    </g>
+    <g>
+      <rect x="38" y="471" width="214" height="56" rx="6" fill="#0f172a"/>
+      <rect x="38" y="471" width="214" height="56" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="52" y="493" fill="#e2e8f0" font-size="12">api/client.ts</text>
+      <text x="52" y="510" fill="#7dd3fc" font-size="9">fetch + ReadableStream SSE reader</text>
+    </g>
+    <text x="38" y="560" fill="#64748b" font-size="8">no state library — useState/useEffect only</text>
+    <text x="38" y="580" fill="#64748b" font-size="8">tabs: chat · files · profiles · bench</text>
+    <text x="38" y="600" fill="#64748b" font-size="8">types in src/types/index.ts (shared shape)</text>
+
+    <!-- ============ BACKEND ============ -->
+    <rect x="330" y="110" width="440" height="580" rx="12" fill="none" stroke="#34d399" stroke-width="1" stroke-dasharray="4,4" opacity="0.55"/>
+    <text x="346" y="132" fill="#34d399" font-size="8" letter-spacing="1.4">BACKEND · FASTAPI · UVICORN :8000</text>
+
+    <g>
+      <rect x="346" y="145" width="408" height="54" rx="6" fill="#0f172a"/>
+      <rect x="346" y="145" width="408" height="54" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="360" y="167" fill="#e2e8f0" font-size="12">main.py</text>
+      <text x="360" y="185" fill="#6ee7b7" font-size="9">lifespan: Store + InferenceManager · CORS · /api mount · 42 endpoints</text>
+    </g>
+
+    <g>
+      <rect x="346" y="232" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="346" y="232" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="357" y="253" fill="#e2e8f0" font-size="11">core</text>
+      <text x="357" y="269" fill="#6ee7b7" font-size="8.5">scan · models · hub</text>
+    </g>
+    <g>
+      <rect x="487" y="232" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="487" y="232" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="498" y="253" fill="#e2e8f0" font-size="11">inference</text>
+      <text x="498" y="269" fill="#6ee7b7" font-size="8.5">load · stream</text>
+    </g>
+    <g>
+      <rect x="628" y="232" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="628" y="232" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="639" y="253" fill="#e2e8f0" font-size="11">files_chat</text>
+      <text x="639" y="269" fill="#6ee7b7" font-size="8.5">chats · import/export</text>
+    </g>
+    <g>
+      <rect x="346" y="292" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="346" y="292" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="357" y="313" fill="#e2e8f0" font-size="11">adapters</text>
+      <text x="357" y="329" fill="#6ee7b7" font-size="8.5">import · validate · gguf</text>
+    </g>
+    <g>
+      <rect x="487" y="292" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="487" y="292" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="498" y="313" fill="#e2e8f0" font-size="11">serving</text>
+      <text x="498" y="329" fill="#6ee7b7" font-size="8.5">profiles CRUD</text>
+    </g>
+    <g>
+      <rect x="628" y="292" width="126" height="50" rx="6" fill="#0f172a"/>
+      <rect x="628" y="292" width="126" height="50" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="639" y="313" fill="#e2e8f0" font-size="11">evals</text>
+      <text x="639" y="329" fill="#6ee7b7" font-size="8.5">bench · refusals</text>
+    </g>
+
+    <g>
+      <rect x="346" y="372" width="408" height="92" rx="6" fill="#0f172a"/>
+      <rect x="346" y="372" width="408" height="92" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="360" y="394" fill="#e2e8f0" font-size="12">InferenceManager</text>
+      <text x="360" y="412" fill="#6ee7b7" font-size="9">single active provider · merge_parameters(DEFAULT_PARAMETERS)</text>
+      <text x="360" y="428" fill="#6ee7b7" font-size="9">adapter_slots[] → id / scale · backend switch on load()</text>
+      <text x="360" y="444" fill="#6ee7b7" font-size="9">status(): loaded · backend · parameters · adapters</text>
+      <text x="360" y="458" fill="#475569" font-size="8">port defaults 18081 (llama-server) / 18082 (vLLM)</text>
+    </g>
+
+    <g>
+      <rect x="346" y="480" width="408" height="54" rx="6" fill="#0f172a"/>
+      <rect x="346" y="480" width="408" height="54" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="360" y="502" fill="#e2e8f0" font-size="12">LlamaCppInprocessProvider</text>
+      <text x="360" y="519" fill="#6ee7b7" font-size="9">llama_cpp.Llama · in-process · load-time LoRA only</text>
+    </g>
+    <g>
+      <rect x="346" y="548" width="408" height="54" rx="6" fill="#0f172a"/>
+      <rect x="346" y="548" width="408" height="54" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="360" y="570" fill="#e2e8f0" font-size="12">LlamaServerProvider</text>
+      <text x="360" y="587" fill="#6ee7b7" font-size="9">spawns llama-server · --lora slots · HTTP /completion stream</text>
+    </g>
+    <g>
+      <rect x="346" y="616" width="408" height="54" rx="6" fill="#0f172a"/>
+      <rect x="346" y="616" width="408" height="54" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="360" y="638" fill="#e2e8f0" font-size="12">VllmHttpProvider</text>
+      <text x="360" y="655" fill="#6ee7b7" font-size="9">opt-in (vllm_opt_in) · PEFT safetensors · /v1/chat/completions</text>
+    </g>
+
+    <!-- ============ STORE ============ -->
+    <rect x="806" y="110" width="300" height="290" rx="12" fill="none" stroke="#a78bfa" stroke-width="1" stroke-dasharray="4,4" opacity="0.55"/>
+    <text x="822" y="132" fill="#a78bfa" font-size="8" letter-spacing="1.4">PERSISTENCE · SQLITE (WAL)</text>
+
+    <g>
+      <rect x="822" y="145" width="268" height="62" rx="6" fill="#0f172a"/>
+      <rect x="822" y="145" width="268" height="62" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="836" y="167" fill="#e2e8f0" font-size="12">store.py · 9 tables</text>
+      <text x="836" y="184" fill="#c4b5fd" font-size="8.5">models · profiles · chats · messages</text>
+      <text x="836" y="198" fill="#c4b5fd" font-size="8.5">settings · scan_roots · checksums</text>
+    </g>
+    <g>
+      <rect x="822" y="221" width="268" height="46" rx="6" fill="#0f172a"/>
+      <rect x="822" y="221" width="268" height="46" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="836" y="241" fill="#e2e8f0" font-size="11">adapters</text>
+      <text x="836" y="257" fill="#c4b5fd" font-size="8.5">NEW · format · sha256 · base_model</text>
+    </g>
+    <g>
+      <rect x="822" y="281" width="268" height="46" rx="6" fill="#0f172a"/>
+      <rect x="822" y="281" width="268" height="46" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="836" y="301" fill="#e2e8f0" font-size="11">serving_profiles</text>
+      <text x="836" y="317" fill="#c4b5fd" font-size="8.5">NEW · backend · port · parameters · slots</text>
+    </g>
+    <text x="822" y="348" fill="#64748b" font-size="8">CREATE TABLE IF NOT EXISTS — no migration runner</text>
+    <text x="822" y="364" fill="#64748b" font-size="8">row_factory=dict · parameterised SQL throughout</text>
+    <text x="822" y="380" fill="#64748b" font-size="8">checksums: (path, algo) → digest cache</text>
+
+    <!-- ============ FILESYSTEM ============ -->
+    <rect x="806" y="430" width="300" height="260" rx="12" fill="none" stroke="#fb7185" stroke-width="1" stroke-dasharray="4,4" opacity="0.55"/>
+    <text x="822" y="452" fill="#fb7185" font-size="8" letter-spacing="1.4">LOCAL FILESYSTEM · CONFINED</text>
+
+    <g>
+      <rect x="822" y="465" width="268" height="52" rx="6" fill="#0f172a"/>
+      <rect x="822" y="465" width="268" height="52" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="836" y="486" fill="#e2e8f0" font-size="11">file_tools.confined()</text>
+      <text x="836" y="502" fill="#fda4af" font-size="8.5">every path resolved + checked vs scan_roots</text>
+    </g>
+    <g>
+      <rect x="822" y="525" width="268" height="46" rx="6" fill="#0f172a"/>
+      <rect x="822" y="525" width="268" height="46" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="836" y="545" fill="#e2e8f0" font-size="11">base models · *.gguf</text>
+      <text x="836" y="561" fill="#fda4af" font-size="8.5">~9 GB heretic checkpoints</text>
+    </g>
+    <g>
+      <rect x="822" y="581" width="268" height="46" rx="6" fill="#0f172a"/>
+      <rect x="822" y="581" width="268" height="46" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="836" y="601" fill="#e2e8f0" font-size="11">adapter dirs · PEFT / GGUF</text>
+      <text x="836" y="617" fill="#fda4af" font-size="8.5">convert_lora_to_gguf.py</text>
+    </g>
+    <g>
+      <rect x="822" y="637" width="268" height="46" rx="6" fill="#0f172a"/>
+      <rect x="822" y="637" width="268" height="46" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="836" y="657" fill="#e2e8f0" font-size="11">VERIFICATION.md</text>
+      <text x="836" y="673" fill="#fda4af" font-size="8.5">bench + refusal evidence appended</text>
+    </g>
+
+    <!-- ============ EXTERNAL ============ -->
+    <rect x="330" y="706" width="776" height="118" rx="12" fill="none" stroke="#94a3b8" stroke-width="1" stroke-dasharray="8,4" opacity="0.5"/>
+    <text x="346" y="726" fill="#94a3b8" font-size="8" letter-spacing="1.4">SIBLING PROCESSES · HOST RUNTIME</text>
+
+    <g>
+      <rect x="346" y="738" width="360" height="60" rx="6" fill="#0f172a"/>
+      <rect x="346" y="738" width="360" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="360" y="760" fill="#e2e8f0" font-size="12">llama-server  :18081</text>
+      <text x="360" y="777" fill="#cbd5e1" font-size="8.5">start_new_session=True · health-polled · terminated on stop()</text>
+      <text x="360" y="790" fill="#64748b" font-size="8">flags: -m -c -ngl -t --lora ×N --lora-scaled</text>
+    </g>
+    <g>
+      <rect x="726" y="738" width="360" height="60" rx="6" fill="#0f172a"/>
+      <rect x="726" y="738" width="360" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="740" y="760" fill="#e2e8f0" font-size="12">vLLM  :18082 (opt-in)</text>
+      <text x="740" y="777" fill="#cbd5e1" font-size="8.5">--enable-lora · --lora-modules · quantized only on 16 GB</text>
+      <text x="740" y="790" fill="#64748b" font-size="8">403 unless vllm_opt_in setting is true</text>
+    </g>
+
+    <!-- ============ LEGEND ============ -->
+    <g transform="translate(20, 852)">
+      <rect x="0" y="-12" width="16" height="10" rx="2" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="24" y="-3" fill="#94a3b8" font-size="8">frontend</text>
+      <rect x="98" y="-12" width="16" height="10" rx="2" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="122" y="-3" fill="#94a3b8" font-size="8">backend</text>
+      <rect x="196" y="-12" width="16" height="10" rx="2" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="220" y="-3" fill="#94a3b8" font-size="8">persistence</text>
+      <rect x="312" y="-12" width="16" height="10" rx="2" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="336" y="-3" fill="#94a3b8" font-size="8">local files</text>
+      <rect x="424" y="-12" width="16" height="10" rx="2" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="448" y="-3" fill="#94a3b8" font-size="8">external process</text>
+      <line x1="568" y1="-7" x2="600" y2="-7" stroke="#22d3ee" stroke-width="1.4"/>
+      <text x="608" y="-3" fill="#94a3b8" font-size="8">request</text>
+      <line x1="676" y1="-7" x2="708" y2="-7" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="4,3"/>
+      <text x="716" y="-3" fill="#94a3b8" font-size="8">persist</text>
+      <line x1="784" y1="-7" x2="816" y2="-7" stroke="#fb7185" stroke-width="1.2" stroke-dasharray="4,4"/>
+      <text x="824" y="-3" fill="#94a3b8" font-size="8">path-checked I/O</text>
+    </g>
+  </svg>
+  </div>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-header"><div class="card-dot emerald"></div><h3>Backend surface</h3></div>
+      <ul>
+        <li>• <b>42</b> REST endpoints across 7 routers</li>
+        <li>• <b>3</b> interchangeable providers, one manager</li>
+        <li>• <b>9</b> SQLite tables, no migration runner</li>
+        <li>• <b>51</b> pytest tests, all green</li>
+        <li>• <b>5,300</b> code lines / 72 files</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><div class="card-dot cyan"></div><h3>Serving matrix</h3></div>
+      <ul>
+        <li>• <b>inprocess</b> — llama-cpp-python, LoRA at load time</li>
+        <li>• <b>llama-server</b> — subprocess, live slot scaling</li>
+        <li>• <b>vLLM</b> — opt-in, PEFT safetensors, 16 GB ceiling</li>
+        <li>• Ports <b>18081</b> / <b>18082</b>, health-polled</li>
+        <li>• vLLM gated behind <b>vllm_opt_in</b> setting</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><div class="card-dot rose"></div><h3>Trust boundary</h3></div>
+      <ul>
+        <li>• All paths through <b>file_tools.confined()</b></li>
+        <li>• Parameterised SQL only, <b>no</b> shell=True</li>
+        <li>• No telemetry, no outbound calls in serving</li>
+        <li>• Hub downloads are the only network path</li>
+        <li>• Evidence written to <b>VERIFICATION.md</b></li>
+      </ul>
+    </div>
+  </div>
+
+  <footer>
+    <span>generated from repo @ feat/dual-backend-serving</span>
+    <span>18 modified · 24 untracked</span>
+    <span>single-file HTML · no JS · no external assets</span>
+  </footer>
+</div>
+</body>
+</html>

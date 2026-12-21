@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.inference import InferenceManager
+
+BUILD_ROOT = Path(__file__).resolve().parents[3]
+VERIFICATION_PATH = BUILD_ROOT / "VERIFICATION.md"
+
+
+class BenchRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    adapter_sets: list[dict[str, Any]] = Field(default_factory=list)
+    max_tokens: int = Field(default=64, ge=1, le=2048)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+
+class ExportRequest(BaseModel):
+    write_verification: bool = False
+
+
+def _model_file_facts(model_path: str | None) -> dict[str, Any]:
+    """Size and mtime of the loaded artifact, without hashing multi-GB files."""
+    if not model_path:
+        return {"model_size_bytes": None, "model_mtime": None}
+    target = Path(model_path).expanduser()
+    try:
+        stat = target.stat()
+    except OSError:
+        return {"model_size_bytes": None, "model_mtime": None}
+    return {"model_size_bytes": stat.st_size, "model_mtime": stat.st_mtime}
+
+
+def create_evals_router() -> APIRouter:
+    router = APIRouter(prefix="/api/evals", tags=["evals"])
+
+    def manager(request: Request) -> InferenceManager:
+        return request.app.state.inference
+
+    def require_loaded(active: InferenceManager) -> dict[str, Any]:
+        status = active.status()
+        if not status.get("loaded"):
+            raise HTTPException(status_code=409, detail="No model is loaded")
+        return status
+
+    def collect(
+        active: InferenceManager,
+        prompt: str,
+        adapters: list[dict[str, Any]] | None,
+        max_tokens: int,
+        temperature: float,
+    ) -> tuple[str, int, int, float]:
+        """Stream once; report emitted chunks, characters and wall time.
+
+        Providers stream text deltas, so one chunk is not one model token.
+        Rates are therefore reported as chunks/s and chars/s rather than a
+        mislabelled tokens/s figure.
+        """
+        started = time.perf_counter()
+        chunks: list[str] = []
+        sampling = {"temperature": float(temperature), "max_tokens": int(max_tokens)}
+        for chunk in active.stream(
+            [{"role": "user", "content": prompt}],
+            sampling,
+            adapters=adapters,
+        ):
+            chunks.append(chunk)
+        elapsed = max(time.perf_counter() - started, 1e-6)
+        text = "".join(chunks)
+        return text, len(chunks), len(text), elapsed
+
+    @router.post("/bench")
+    def bench(request: Request, payload: BenchRequest) -> dict[str, Any]:
+        active = manager(request)
+        status = require_loaded(active)
+        sets = payload.adapter_sets or [{"name": "default", "adapters": []}]
+        runs: list[dict[str, Any]] = []
+        total_chunks = 0
+        total_chars = 0
+        total_elapsed = 0.0
+        for item in sets:
+            text, chunk_count, char_count, elapsed = collect(
+                active,
+                payload.prompt,
+                item.get("adapters") or [],
+                payload.max_tokens,
+                payload.temperature,
+            )
+            total_chunks += chunk_count
+            total_chars += char_count
+            total_elapsed += elapsed
+            runs.append(
+                {
+                    "name": item.get("name") or "run",
+                    "adapters": item.get("adapters") or [],
+                    "chunks": chunk_count,
+                    "chars": char_count,
+                    "elapsed_s": elapsed,
+                    "chunks_per_second": chunk_count / elapsed,
+                    "chars_per_second": char_count / elapsed,
+                    "text": text,
+                }
+            )
+        result = {
+            "model_path": status.get("model_path"),
+            "model_backend": status.get("backend"),
+            "max_tokens": payload.max_tokens,
+            "temperature": payload.temperature,
+            "chunks_per_second": total_chunks / max(total_elapsed, 1e-6),
+            "chars_per_second": total_chars / max(total_elapsed, 1e-6),
+            "runs": runs,
+        }
+        request.app.state.last_bench = result
+        return result
+
+    @router.post("/export")
+    def export_results(request: Request, payload: ExportRequest | None = None) -> dict[str, Any]:
+        bench_result = getattr(request.app.state, "last_bench", None) or {}
+        facts = _model_file_facts(bench_result.get("model_path"))
+        lines = [
+            "## Bench export",
+            "",
+            f"- model_path: `{bench_result.get('model_path') or ''}`",
+            f"- backend: `{bench_result.get('model_backend') or ''}`",
+            f"- model_size_bytes: {facts['model_size_bytes'] if facts['model_size_bytes'] is not None else 'n/a'}",
+            f"- max_tokens: {bench_result.get('max_tokens', 'n/a')}",
+            f"- temperature: {bench_result.get('temperature', 'n/a')}",
+            f"- chunks_per_second: {bench_result.get('chunks_per_second', 'n/a')}",
+            f"- chars_per_second: {bench_result.get('chars_per_second', 'n/a')}",
+            "",
+        ]
+        for run in bench_result.get("runs") or []:
+            adapters = ", ".join(str(item.get("name") or item.get("id")) for item in (run.get("adapters") or []))
+            lines.append(
+                f"- run `{run.get('name')}`: {run.get('chunks_per_second', 0):.2f} chunks/s, "
+                f"{run.get('elapsed_s', 0):.2f}s, adapters=[{adapters}]"
+            )
+        lines.append("")
+        markdown = "\n".join(lines)
+        wrote = False
+        if payload and payload.write_verification:
+            with VERIFICATION_PATH.open("a", encoding="utf-8") as handle:
+                handle.write("\n" + markdown + "\n")
+            wrote = True
+        return {"markdown": markdown, "wrote_verification": wrote}
+
+    return router

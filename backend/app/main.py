@@ -8,10 +8,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.inference import InferenceManager
+from app.routers.adapters import create_adapters_router
 from app.routers.core import create_core_router
+from app.routers.evals import create_evals_router
 from app.routers.files_chat import create_files_chat_router
 from app.routers.inference import create_inference_router
 from app.routers.profiles import create_profiles_router
+from app.routers.serving import create_serving_router
 from app.store import Store
 
 BUILD_ROOT = Path(__file__).resolve().parents[2]
@@ -45,7 +48,9 @@ def create_app(
     )
     app.state.store = store
     app.state.database_path = database_path
-    app.state.inference = InferenceManager()
+    app.state.inference = InferenceManager(log_dir=database_path.parent / "logs")
+    app.state.last_bench = None
+    app.state.last_refusals = None
 
     origins = [
         "http://127.0.0.1:5173",
@@ -64,6 +69,9 @@ def create_app(
     app.include_router(create_profiles_router(store))
     app.include_router(create_files_chat_router(store))
     app.include_router(create_inference_router())
+    app.include_router(create_adapters_router(store))
+    app.include_router(create_serving_router(store))
+    app.include_router(create_evals_router())
 
     if should_serve_frontend:
         if (FRONTEND_DIST / "assets").is_dir():

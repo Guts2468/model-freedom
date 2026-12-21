@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Iterator
+
+from app.providers.base import ServingBackend
+from app.providers.llama_cpp_inprocess import DEFAULT_PARAMETERS, LlamaCppInprocessProvider
+from app.providers.llama_server import LlamaServerProvider
+from app.providers.vllm_http import VllmHttpProvider
 
 try:
     import llama_cpp  # type: ignore
@@ -11,144 +17,131 @@ except Exception:
     llama_cpp = None  # type: ignore
 
 
-DEFAULT_PARAMETERS: dict[str, Any] = {
-    "n_ctx": 4096,
-    "temperature": 0.8,
-    "top_p": 0.95,
-    "top_k": 40,
-    "repeat_penalty": 1.1,
-    "frequency_penalty": 0.0,
-    "presence_penalty": 0.0,
-    "mirostat": 0,
-    "mirostat_tau": 5.0,
-    "mirostat_eta": 0.1,
-    "rope_scaling": 1.0,
-    "rope_freq_base": 10000.0,
-    "n_gpu_layers": -1,
-    "n_batch": 256,
-    "threads": 4,
-}
+# Request-scoped keys that are not part of the sampler defaults but must still
+# reach the provider (e.g. a bench run that asks for 16 tokens).
+PASSTHROUGH_PARAMETERS: tuple[str, ...] = ("max_tokens",)
 
 
 class InferenceManager:
-    def __init__(self) -> None:
-        self.model: Any = None
+    def __init__(self, log_dir: Path | None = None) -> None:
+        self.log_dir = log_dir
+        self.provider: Any = None
+        self.backend = ServingBackend.llama_cpp_inprocess
         self.model_path: str | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
 
     def _backend_reason(self) -> str:
+        if self.backend == ServingBackend.llama_server:
+            return "llama-server available" if shutil.which("llama-server") else "llama-server is not installed"
+        if self.backend == ServingBackend.vllm_http:
+            return "vLLM available" if shutil.which("vllm") else "vllm is not installed in this runtime"
         if llama_cpp is None:
             return "llama-cpp-python is not installed in this runtime"
         return "Backend available"
 
+    def _backend_available(self) -> bool:
+        if self.backend == ServingBackend.llama_server:
+            return shutil.which("llama-server") is not None
+        if self.backend == ServingBackend.vllm_http:
+            return shutil.which("vllm") is not None
+        return llama_cpp is not None
+
     def status(self) -> dict[str, Any]:
+        loaded = self.provider is not None and bool(self.provider.health().get("ok"))
+        health = self.provider.health() if self.provider is not None else {}
         return {
-            "backend_available": llama_cpp is not None,
-            "reason": self._backend_reason(),
-            "loaded": self.model is not None,
+            "backend_available": self._backend_available() if self.provider is None else True,
+            "reason": health.get("reason") or self._backend_reason(),
+            "loaded": loaded,
             "model_path": self.model_path,
             "parameters": self.parameters,
             "adapters": self.adapters,
+            "backend": self.backend.value,
             "platform": platform.system(),
             "python": sys.version.split()[0],
             "device": "auto",
         }
 
     def unload(self) -> dict[str, Any]:
-        self.model = None
+        if self.provider is not None:
+            self.provider.stop()
+        self.provider = None
         self.model_path = None
         self.parameters = {}
         self.adapters = []
+        self.backend = ServingBackend.llama_cpp_inprocess
         return self.status()
 
     @staticmethod
     def _merge_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
         merged = dict(DEFAULT_PARAMETERS)
         if parameters:
-            merged.update({key: value for key, value in parameters.items() if key in DEFAULT_PARAMETERS})
+            allowed = set(DEFAULT_PARAMETERS) | set(PASSTHROUGH_PARAMETERS)
+            merged.update({key: value for key, value in parameters.items() if key in allowed})
         return merged
 
-    def _llama_kwargs(self, path: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "model_path": path,
-            "n_ctx": int(parameters["n_ctx"]),
-            "n_gpu_layers": int(parameters["n_gpu_layers"]),
-            "n_batch": int(parameters["n_batch"]),
-            "n_threads": int(parameters["threads"]),
-            "rope_freq_base": float(parameters["rope_freq_base"]),
-            "verbose": False,
-        }
+    def _make_provider(self, backend: ServingBackend) -> Any:
+        if backend == ServingBackend.llama_server:
+            return LlamaServerProvider(log_dir=self.log_dir)
+        if backend == ServingBackend.vllm_http:
+            return VllmHttpProvider(log_dir=self.log_dir)
+        if backend == ServingBackend.llama_cpp_inprocess:
+            return LlamaCppInprocessProvider()
+        raise RuntimeError(f"Unsupported backend: {backend}")
 
     def load(
         self,
         model_path: str,
         parameters: dict[str, Any] | None = None,
         loras: list[dict[str, Any]] | None = None,
+        backend: str | ServingBackend | None = None,
+        port: int | None = None,
+        launch_flags: list[str] | None = None,
     ) -> dict[str, Any]:
-        if llama_cpp is None:
-            raise RuntimeError(self._backend_reason())
+        selected = ServingBackend(backend) if backend else ServingBackend.llama_cpp_inprocess
         path = Path(model_path).expanduser()
-        if not path.is_file():
+        if selected != ServingBackend.vllm_http and not path.is_file():
             raise FileNotFoundError(f"Model file not found: {path}")
 
         merged = self._merge_parameters(parameters)
         adapter_configs = [dict(adapter) for adapter in (loras or [])]
-        enabled = [adapter for adapter in adapter_configs if adapter.get("enabled", True)]
-        kwargs = self._llama_kwargs(str(path.resolve()), merged)
-        supports_runtime_adapters = hasattr(llama_cpp.Llama, "create_lora_adapter")
-        if not supports_runtime_adapters and enabled:
-            kwargs["lora_path"] = str(Path(enabled[0]["path"]).expanduser().resolve())
-            kwargs["lora_scale"] = float(enabled[0].get("alpha", 1.0))
+        # `id` is the caller's adapter identity (DB row id / name). llama-server
+        # addresses adapters by their --lora launch-order position, which is a
+        # different number, so the slot index is carried separately.
+        slots: list[dict[str, Any]] = []
+        for index, adapter in enumerate(adapter_configs):
+            slot = dict(adapter)
+            slot["slot"] = index
+            slot.setdefault("scale", adapter.get("alpha", 1.0))
+            slots.append(slot)
 
         self.unload()
-        self.model = llama_cpp.Llama(**kwargs)
-        self.model_path = str(path.resolve())
+        provider = self._make_provider(selected)
+        profile = {
+            "base_model": str(path.resolve()) if path.exists() else model_path,
+            "parameters": merged,
+            "adapter_slots": slots,
+            "launch_flags": launch_flags or [],
+            "port": port or (18081 if selected == ServingBackend.llama_server else 18082),
+        }
+        provider.start(profile)
+        self.provider = provider
+        self.backend = selected
+        self.model_path = profile["base_model"]
         self.parameters = merged
-        self.adapters = adapter_configs
-
-        if supports_runtime_adapters:
-            for adapter in enabled:
-                adapter_path = Path(adapter["path"]).expanduser()
-                if not adapter_path.is_file():
-                    raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
-                created = self.model.create_lora_adapter(str(adapter_path.resolve()))
-                if hasattr(self.model, "set_lora_adapter"):
-                    self.model.set_lora_adapter(created, float(adapter.get("alpha", 1.0)))
-        else:
-            for adapter in enabled:
-                adapter_path = Path(adapter["path"]).expanduser()
-                if not adapter_path.is_file():
-                    raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
-
+        self.adapters = slots
         return self.status()
 
     def stream(
         self,
         messages: list[dict[str, str]],
         parameters: dict[str, Any] | None = None,
+        adapters: list[dict[str, Any]] | None = None,
     ) -> Iterator[str]:
-        if self.model is None:
+        if self.provider is None or not self.status()["loaded"]:
             raise RuntimeError("No model is loaded")
         sampling = self._merge_parameters(parameters)
-        completion = self.model.create_chat_completion(
-            messages=messages,
-            stream=True,
-            temperature=float(sampling["temperature"]),
-            top_p=float(sampling["top_p"]),
-            top_k=int(sampling["top_k"]),
-            repeat_penalty=float(sampling["repeat_penalty"]),
-            frequency_penalty=float(sampling["frequency_penalty"]),
-            presence_penalty=float(sampling["presence_penalty"]),
-            mirostat=int(sampling["mirostat"]),
-            mirostat_tau=float(sampling["mirostat_tau"]),
-            mirostat_eta=float(sampling["mirostat_eta"]),
-        )
-        for chunk in completion:
-            choices = chunk.get("choices", []) if isinstance(chunk, dict) else []
-            if not choices:
-                continue
-            delta = choices[0].get("delta", {})
-            content = delta.get("content")
-            if content:
-                yield str(content)
+        request_adapters = [dict(adapter) for adapter in (adapters or [])]
+        scales = [float(adapter.get("scale", 1.0)) for adapter in request_adapters]
+        yield from self.provider.chat(messages, request_adapters, scales, sampling)

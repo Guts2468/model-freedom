@@ -28,6 +28,15 @@ class LoraAdapter(BaseModel):
     path: str
     alpha: float = Field(default=1.0, ge=0.0, le=100.0)
     enabled: bool = True
+    id: int | str | None = None
+    name: str | None = None
+    role: str = "general"
+    base_model: str | None = None
+    format: str | None = None
+    rank: int | None = None
+    scale: float | None = Field(default=None, ge=0.0, le=100.0)
+    hash: str | None = None
+    created_at: str | None = None
 
 
 class ProfilePayload(BaseModel):

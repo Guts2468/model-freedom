@@ -5,6 +5,7 @@ import { ChatInterface } from './components/ChatInterface';
 import { FileBrowser } from './components/FileBrowser';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ProfileManager } from './components/ProfileManager';
+import { BenchPanel } from './components/BenchPanel';
 import { api } from './api/client';
 import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter } from './types';
 
@@ -27,6 +28,9 @@ const DEFAULT_CONFIG: EditorState = {
   prompt_template: '',
   system_prompt: '',
   lora_adapters: [],
+  model_path: '',
+  backend: 'llama_server',
+  port: 18081,
 };
 
 function editorToParams(editor: EditorState): InferenceParameters {
@@ -49,7 +53,7 @@ function editorToParams(editor: EditorState): InferenceParameters {
   };
 }
 
-function paramsToEditor(params: InferenceParameters, template: string, system: string, loras: LoRAAdapter[]): EditorState {
+function paramsToEditor(params: InferenceParameters, template: string, system: string, loras: LoRAAdapter[], modelPath = ''): EditorState {
   return {
     n_ctx: params.n_ctx,
     temperature: params.temperature,
@@ -69,7 +73,22 @@ function paramsToEditor(params: InferenceParameters, template: string, system: s
     prompt_template: template,
     system_prompt: system,
     lora_adapters: loras,
+    model_path: modelPath,
+    backend: 'llama_server',
+    port: 18081,
   };
+}
+
+function enabledAdapters(config: EditorState) {
+  // slot must be the position in the list actually handed to /api/inference/load,
+  // which is the enabled adapters in declaration order.
+  return config.lora_adapters
+    .filter(adapter => adapter.enabled)
+    .map((adapter, index) => ({
+      id: adapter.id ?? index,
+      slot: index,
+      scale: adapter.scale ?? adapter.alpha,
+    }));
 }
 
 export default function App() {
@@ -77,7 +96,7 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
   const [showSettings, setShowSettings] = useState(false);
-  const [activeTab, setActiveTab] = useState<'chat' | 'files' | 'profiles'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'files' | 'profiles' | 'bench'>('chat');
   const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,16 +126,27 @@ export default function App() {
 
   const handleModelSelect = (model: ModelRecord) => {
     setSelectedModel(model);
+    setConfig(prev => ({ ...prev, model_path: model.path }));
   };
 
   const handleLoadModel = async () => {
-    if (!selectedModel) return;
+    const modelPath = config.model_path.trim() || selectedModel?.path;
+    if (!modelPath) return;
     setLoading(true);
     setError(null);
     try {
       const params = editorToParams(config);
-      const loras = config.lora_adapters.filter(a => a.enabled).map(a => ({ path: a.path, alpha: a.alpha, enabled: a.enabled }));
-      const result = await api.loadModel(selectedModel.path, params, loras);
+      const loras = config.lora_adapters.filter(a => a.enabled).map((a, index) => ({
+        path: a.path,
+        alpha: a.scale ?? a.alpha,
+        scale: a.scale ?? a.alpha,
+        enabled: a.enabled,
+        id: a.id ?? index,
+        slot: index,
+        name: a.name,
+        role: a.role || 'general',
+      }));
+      const result = await api.loadModel(modelPath, params, loras, config.backend, config.port);
       setInferenceStatus(result);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Load model failed');
@@ -141,11 +171,14 @@ export default function App() {
 
   const handleLoadProfile = (profile: any) => {
     setSelectedModel(models.find(m => m.path === profile.model_path) || null);
-    setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || []));
+    setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
   };
 
   const inferenceStatusClass = inferenceStatus.backend_available ? 'available' : 'unavailable';
   const inferenceStatusText = inferenceStatus.backend_available ? '🟢 Inference Ready' : '🔴 Inference Unavailable';
+  const requestAdapters = enabledAdapters(config);
+  const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
+  const reviewerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'reviewer');
 
   return (
     <div className="app">
@@ -168,19 +201,17 @@ export default function App() {
         </aside>
 
         <div className="content">
-          {selectedModel && (
-            <ModelConfigEditor
-              model={selectedModel}
-              config={config}
-              onConfigChange={setConfig}
-            />
-          )}
+          <ModelConfigEditor
+            model={selectedModel}
+            config={config}
+            onConfigChange={setConfig}
+          />
 
           <div className="model-actions">
             {inferenceStatus.loaded ? (
               <button onClick={handleUnloadModel} className="danger">Unload Model</button>
             ) : (
-              <button onClick={handleLoadModel} disabled={!selectedModel || loading} className="primary">
+              <button onClick={handleLoadModel} disabled={!(config.model_path.trim() || selectedModel) || loading} className="primary">
                 {loading ? 'Loading...' : 'Load Model'}
               </button>
             )}
@@ -190,6 +221,7 @@ export default function App() {
             <button className={activeTab === 'chat' ? 'active' : ''} onClick={() => setActiveTab('chat')}>Chat</button>
             <button className={activeTab === 'files' ? 'active' : ''} onClick={() => setActiveTab('files')}>Files</button>
             <button className={activeTab === 'profiles' ? 'active' : ''} onClick={() => setActiveTab('profiles')}>Profiles</button>
+            <button className={activeTab === 'bench' ? 'active' : ''} onClick={() => setActiveTab('bench')}>Bench</button>
           </div>
 
           <div className="tab-content">
@@ -199,6 +231,7 @@ export default function App() {
                 parameters={editorToParams(config)}
                 systemPrompt={config.system_prompt}
                 loaded={inferenceStatus.loaded}
+                adapters={requestAdapters}
               />
             )}
             {activeTab === 'files' && (
@@ -207,7 +240,15 @@ export default function App() {
             {activeTab === 'profiles' && (
               <ProfileManager
                 onLoadProfile={handleLoadProfile}
+                onApplied={setInferenceStatus}
                 currentConfig={config}
+              />
+            )}
+            {activeTab === 'bench' && (
+              <BenchPanel
+                loaded={inferenceStatus.loaded}
+                writerAdapters={writerAdapters.length ? writerAdapters : requestAdapters.slice(0, 1)}
+                reviewerAdapters={reviewerAdapters.length ? reviewerAdapters : requestAdapters.slice(1, 2)}
               />
             )}
           </div>
