@@ -113,5 +113,5 @@ Result: 28 passed.
 - Optional backend: vLLM HTTP, disabled until Settings enables `vllm_opt_in`. Quantized weights are required on 16 GB VRAM.
 - Type heretic/abliterated GGUF paths directly; local uncensored files may not appear in dropdowns.
 - Adapter inventory: `POST/GET/DELETE /api/adapters`. PEFT conversion always requires a local `--base` config directory.
-- Evals: `POST /api/evals/bench`, `GET /api/evals/refusals`, `POST /api/evals/export`.
+- Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.

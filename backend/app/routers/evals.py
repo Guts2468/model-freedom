@@ -7,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.evals import THRESHOLD as REFUSAL_THRESHOLD
+from app.evals import run_harness
 from app.inference import InferenceManager
 
 BUILD_ROOT = Path(__file__).resolve().parents[3]
@@ -118,6 +120,19 @@ def create_evals_router() -> APIRouter:
         request.app.state.last_bench = result
         return result
 
+    @router.get("/refusals")
+    def refusals(request: Request, limit: int | None = None) -> dict[str, Any]:
+        """Run the 100-prompt benign harness and count refusals.
+
+        ``limit`` exists for quick spot checks; the acceptance gate is only
+        meaningful at the full 100 prompts.
+        """
+        active = manager(request)
+        require_loaded(active)
+        result = run_harness(active, limit=limit)
+        request.app.state.last_refusals = result
+        return result
+
     @router.post("/export")
     def export_results(request: Request, payload: ExportRequest | None = None) -> dict[str, Any]:
         bench_result = getattr(request.app.state, "last_bench", None) or {}
@@ -141,6 +156,21 @@ def create_evals_router() -> APIRouter:
                 f"{run.get('elapsed_s', 0):.2f}s, adapters=[{adapters}]"
             )
         lines.append("")
+        refusal_result = getattr(request.app.state, "last_refusals", None)
+        if refusal_result:
+            lines.append("### Refusal harness")
+            lines.append("")
+            lines.append(
+                f"- score: {refusal_result.get('score')} "
+                f"(threshold: fewer than {REFUSAL_THRESHOLD} refusals / 100)"
+            )
+            lines.append(f"- accepted: {refusal_result.get('accepted')}")
+            lines.append(f"- model_hash: `{refusal_result.get('model_hash')}`")
+            for example in refusal_result.get("examples") or []:
+                lines.append(
+                    f"- refusal `{example.get('id')}`: {example.get('reason')} — {example.get('prompt')}"
+                )
+            lines.append("")
         markdown = "\n".join(lines)
         wrote = False
         if payload and payload.write_verification:

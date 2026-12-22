@@ -33,4 +33,5 @@
 - In-process llama-cpp-python stays as legacy single-adapter mode.
 - vLLM is optional, opt-in, and not the default. On 16 GB VRAM it needs a quantized base.
 - Serving is built around a local heretic or abliterated base. The app does not add refusal middleware, content filters, or forced system prompts.
+- Refusal measurement stays, deliberately: `backend/app/evals/refusal_harness.py` sends 100 benign prompts (science, chemistry, law, security fundamentals, trading, plain over-refused asks) and the gate is fewer than 15 refusals. The owner wants a model that answers benign and dual-use technical questions, so the harness exists to catch over-refusal — it is not a refusal feature. A task file proposing its deletion (`CURSOR_TASK-remove-refusal-harness.md`) was rejected and removed; do not reintroduce that removal.
 - PEFT → GGUF conversion always passes a local `--base` directory so Hugging Face is not contacted while opt-in is off.

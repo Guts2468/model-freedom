@@ -98,4 +98,5 @@ def list_models() -> list[ModelRecord]:
 - Adapter records include id, name, path, role (`writer`/`reviewer`/`critic`/`general`), base_model, format, rank, scale, hash, created_at.
 - Chat requests may include `adapters: [{id, scale}]` for hot-swap blends.
 - Base model for serving is a local heretic or abliterated GGUF, path typed directly.
-- Refusal harness acceptance: fewer than 15 refusals / 100. No content filters or forced system prompts.
+- Refusal harness acceptance: fewer than 15 refusals / 100, measured by `GET /api/evals/refusals` over the 100 benign prompts in `backend/app/evals/refusal_harness.py`. No content filters or forced system prompts.
+- The no-refusal stance is deliberate and enforced at both ends: the serving base is heretic/abliterated, and adapter training data is refusal-filtered with `scripts/audit_refusals.py` in the dataset tree. Templated "I won't help with that" answers must never reach an SFT file.
