@@ -3,7 +3,8 @@ uvicorn
 pydantic
 httpx
 pytest
+platformdirs
+PySide6
 
 # Optional extras (not required for core backend)
 # llama-cpp-python
-# PySide6

@@ -6,6 +6,7 @@ import { FileBrowser } from './components/FileBrowser';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ProfileManager } from './components/ProfileManager';
 import { BenchPanel } from './components/BenchPanel';
+import { SetupWizard } from './components/SetupWizard';
 import { api } from './api/client';
 import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter } from './types';
 
@@ -100,11 +101,22 @@ export default function App() {
   const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showSetup, setShowSetup] = useState(false);
 
   useEffect(() => {
     fetchModels();
     fetchInferenceStatus();
+    checkSetup();
   }, []);
+
+  const checkSetup = async () => {
+    try {
+      const settings = await api.settings();
+      setShowSetup(!settings.setup_complete);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to check setup status');
+    }
+  };
 
   const fetchModels = async () => {
     try {
@@ -255,8 +267,19 @@ export default function App() {
         </div>
       </main>
 
+      {showSetup && (
+        <SetupWizard
+          onComplete={modelPath => {
+            setShowSetup(false);
+            if (modelPath) {
+              setConfig(prev => ({ ...prev, model_path: modelPath }));
+            }
+            void fetchModels();
+          }}
+        />
+      )}
       {showSettings && (
-        <SettingsPanel onClose={() => setShowSettings(false)} />
+        <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); }} />
       )}
       {error && <div className="error-banner">{error}</div>}
     </div>

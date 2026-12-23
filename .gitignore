@@ -3,6 +3,8 @@ backend/.venv/
 **/__pycache__/
 **/.pytest_cache/
 *.pyc
+*.egg-info/
+.eggs/
 
 # Node
 frontend/node_modules/
@@ -29,3 +31,8 @@ AGENT_ZERO_FIX_PROMPT.md
 .env.*
 *.pem
 *.key
+
+# Desktop packaging outputs (keep desktop/*.spec tracked)
+/build/
+/dist/
+*.spec.bak

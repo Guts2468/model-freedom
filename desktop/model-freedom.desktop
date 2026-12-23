@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Model Freedom
+Comment=Local-first desktop application for discovering, configuring, and running local LLMs
+Exec=model-freedom
+Icon=model-freedom
+Terminal=false
+Categories=Development;Science;
+StartupNotify=true

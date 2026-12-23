@@ -20,12 +20,14 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
   settings: () => request<import('../types').Settings>('/settings'),
-  updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
+  updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean; setup_complete?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
 
   scanRoots: () => request<{ roots: string[] }>('/scan-roots'),
   addScanRoot: (root: string) => request<{ roots: string[] }>('/scan-roots', { method: 'POST', body: JSON.stringify({ path: root }) }),
   scan: () => request<{ found: number; total: number }>('/scan', { method: 'POST' }),
   models: () => request<import('../types').ModelRecord[]>('/models'),
+  registerModel: (path: string) => request<{ model: import('../types').ModelRecord; roots: string[] }>('/models/register', { method: 'POST', body: JSON.stringify({ path }) }),
+  browse: (path?: string) => request<{ path: string; parent: string | null; entries: Array<{ name: string; path: string; is_dir: boolean; size_bytes: number }> }>(`/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   deleteModel: (path: string) => request<void>('/models', { method: 'DELETE', body: JSON.stringify({ path }) }),
   verifyModel: (path: string) => request<{ sha256: string }>('/models/verify', { method: 'POST', body: JSON.stringify({ path }) }),
 

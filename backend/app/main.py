@@ -1,4 +1,9 @@
+import ctypes
 import os
+import signal
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.inference import InferenceManager
+from app.resources import bundle_root, default_db_path, frontend_dist, prepare_database
 from app.routers.adapters import create_adapters_router
 from app.routers.core import create_core_router
 from app.routers.evals import create_evals_router
@@ -17,16 +23,33 @@ from app.routers.profiles import create_profiles_router
 from app.routers.serving import create_serving_router
 from app.store import Store
 
-BUILD_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB = BUILD_ROOT / "data" / "model-freedom.db"
-FRONTEND_DIST = BUILD_ROOT / "frontend" / "dist"
+BUILD_ROOT = bundle_root()
+DEFAULT_DB = default_db_path()
+FRONTEND_DIST = frontend_dist()
 
 
 def _resolve_db_path(db_path: str | Path | None) -> Path:
-    if db_path is not None:
-        return Path(db_path).expanduser()
-    configured = os.getenv("MODEL_FREEDOM_DB")
-    return Path(configured).expanduser() if configured else DEFAULT_DB
+    return prepare_database(db_path)
+
+
+def _die_with_parent() -> None:
+    if sys.platform != "linux":
+        return
+    if os.getenv("MODEL_FREEDOM_USE_USER_DATA", "").strip() not in {"1", "true", "yes"}:
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (AttributeError, OSError):
+        return
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    yield
+    inference = getattr(app.state, "inference", None)
+    if inference is not None:
+        inference.unload()
 
 
 def create_app(
@@ -40,11 +63,14 @@ def create_app(
         if serve_frontend is not None
         else os.getenv("MODEL_FREEDOM_SERVE_FRONTEND", "1") != "0"
     )
+    dist_root = frontend_dist()
+    _die_with_parent()
 
     app = FastAPI(
         title="Model Freedom API",
         version="1.0.0",
         description="Local-first model discovery, configuration, and inference API.",
+        lifespan=lifespan,
     )
     app.state.store = store
     app.state.database_path = database_path
@@ -74,20 +100,20 @@ def create_app(
     app.include_router(create_evals_router())
 
     if should_serve_frontend:
-        if (FRONTEND_DIST / "assets").is_dir():
-            app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+        if (dist_root / "assets").is_dir():
+            app.mount("/assets", StaticFiles(directory=dist_root / "assets"), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def frontend_index(full_path: str) -> Any:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found")
-            candidate = (FRONTEND_DIST / full_path).resolve()
-            if (
-                candidate.is_file()
-                and FRONTEND_DIST.resolve() in candidate.parents
+            candidate = (dist_root / full_path).resolve()
+            dist_resolved = dist_root.resolve()
+            if candidate.is_file() and (
+                candidate == dist_resolved or dist_resolved in candidate.parents
             ):
                 return FileResponse(candidate)
-            index = FRONTEND_DIST / "index.html"
+            index = dist_root / "index.html"
             if index.is_file():
                 return FileResponse(index)
             raise HTTPException(status_code=404, detail="Frontend build not found")

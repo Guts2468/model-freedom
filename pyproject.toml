@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-freedom"
+version = "1.0.0"
+description = "Local-first desktop application for discovering, configuring, and running local LLMs with LoRA adapter support."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "httpx",
+    "PySide6",
+    "platformdirs",
+]
+
+[project.optional-dependencies]
+llama = ["llama-cpp-python"]
+dev = ["pytest", "pyinstaller"]
+
+[project.scripts]
+model-freedom = "desktop.model_freedom_desktop:main"
+
+[tool.setuptools]
+package-dir = { "app" = "backend/app", "desktop" = "desktop" }
+packages = [
+    "app",
+    "app.routers",
+    "app.providers",
+    "app.evals",
+    "desktop",
+]

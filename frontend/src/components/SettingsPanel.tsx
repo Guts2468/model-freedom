@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { api } from '../api/client';
 import type { Settings } from '../types';
+import { pickDirectory } from '../desktopBridge';
+import { DirectoryBrowser } from './DirectoryBrowser';
 
 interface SettingsPanelProps {
   onClose: () => void;
@@ -17,6 +19,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [hfQuery, setHfQuery] = useState('');
   const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
+  const [browserOpen, setBrowserOpen] = useState(false);
 
   useEffect(() => {
     fetchSettings();
@@ -176,7 +179,51 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
             placeholder="Absolute path"
           />
           <button onClick={handleAddRoot} disabled={loading}>Add Root</button>
+          <button
+            onClick={async () => {
+              const native = await pickDirectory();
+              if (native) {
+                setNewRoot(native);
+                setLoading(true);
+                try {
+                  await api.addScanRoot(native);
+                  const data = await api.scanRoots();
+                  setScanRoots(data.roots || []);
+                  setNewRoot('');
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : 'Add scan root failed');
+                } finally {
+                  setLoading(false);
+                }
+              } else {
+                setBrowserOpen(true);
+              }
+            }}
+            disabled={loading}
+          >
+            Browse
+          </button>
         </div>
+        {browserOpen && (
+          <DirectoryBrowser
+            title="Choose a scan root"
+            mode="directory"
+            onClose={() => setBrowserOpen(false)}
+            onPick={async path => {
+              setBrowserOpen(false);
+              setLoading(true);
+              try {
+                await api.addScanRoot(path);
+                const data = await api.scanRoots();
+                setScanRoots(data.roots || []);
+              } catch (e) {
+                setError(e instanceof Error ? e.message : 'Add scan root failed');
+              } finally {
+                setLoading(false);
+              }
+            }}
+          />
+        )}
         <button onClick={handleScan} disabled={loading} className="secondary">Scan Now</button>
       </div>
 

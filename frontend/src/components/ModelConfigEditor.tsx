@@ -1,4 +1,8 @@
 import type { ModelRecord, EditorState, LoRAAdapter, AdapterRole, ServingBackend } from '../types';
+import { pickGgufFile } from '../desktopBridge';
+import { api } from '../api/client';
+import { DirectoryBrowser } from './DirectoryBrowser';
+import { useState } from 'react';
 
 interface ModelConfigEditorProps {
   model: ModelRecord | null;
@@ -9,6 +13,7 @@ interface ModelConfigEditorProps {
 const ROLES: AdapterRole[] = ['writer', 'reviewer', 'critic', 'general'];
 
 export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfigEditorProps) {
+  const [browserOpen, setBrowserOpen] = useState(false);
   const handleChange = (key: keyof EditorState, value: unknown) => {
     onConfigChange({ ...config, [key]: value });
   };
@@ -41,13 +46,49 @@ export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfig
       <div className="config-section">
         <h4>Serving</h4>
         <div className="config-row">
-          <label>Model path (type a local heretic/abliterated GGUF)</label>
-          <input
-            type="text"
-            value={config.model_path}
-            onChange={e => handleChange('model_path', e.target.value)}
-            placeholder="/absolute/path/to/heretic-model.gguf"
-          />
+          <label>Model path (browse to a local heretic/abliterated GGUF)</label>
+          <div className="path-picker-row">
+            <input
+              type="text"
+              value={config.model_path}
+              onChange={e => handleChange('model_path', e.target.value)}
+              placeholder="/absolute/path/to/heretic-model.gguf"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const native = await pickGgufFile();
+                if (native) {
+                  try {
+                    const result = await api.registerModel(native);
+                    handleChange('model_path', result.model.path);
+                  } catch {
+                    handleChange('model_path', native);
+                  }
+                } else {
+                  setBrowserOpen(true);
+                }
+              }}
+            >
+              Browse
+            </button>
+          </div>
+          {browserOpen && (
+            <DirectoryBrowser
+              title="Choose a GGUF file"
+              mode="gguf"
+              onClose={() => setBrowserOpen(false)}
+              onPick={async path => {
+                setBrowserOpen(false);
+                try {
+                  const result = await api.registerModel(path);
+                  handleChange('model_path', result.model.path);
+                } catch {
+                  handleChange('model_path', path);
+                }
+              }}
+            />
+          )}
         </div>
         <div className="config-row">
           <label>Backend</label>

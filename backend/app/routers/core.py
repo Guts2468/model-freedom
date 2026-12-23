@@ -8,7 +8,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app import file_tools
-from app.discovery import scan_roots
+from app.discovery import detect_format, parse_gguf_metadata, parse_safetensors_metadata, scan_roots
+from app.resources import gpu_status, llama_server_status
 from app.store import Store
 
 
@@ -20,6 +21,7 @@ class SettingsUpdate(BaseModel):
     hf_opt_in: bool | None = None
     file_tools_enabled: bool | None = None
     vllm_opt_in: bool | None = None
+    setup_complete: bool | None = None
 
 
 class DeleteModelRequest(BaseModel):
@@ -35,6 +37,10 @@ class VerifyModelRequest(BaseModel):
     path: str
 
 
+class RegisterModelRequest(BaseModel):
+    path: str
+
+
 class HubDownloadRequest(BaseModel):
     repo_id: str
     filename: str
@@ -47,15 +53,29 @@ def create_core_router(store: Store) -> APIRouter:
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
         inference = request.app.state.inference.status()
+        roots = store.list_scan_roots()
+        models = store.list_models()
+        database_path = Path(request.app.state.database_path)
+        llama = llama_server_status()
+        gpu = gpu_status()
         return {
             "status": "ok",
             "local_only": True,
             "database": "ok",
             "telemetry": False,
+            "database_path": str(database_path),
+            "data_dir": str(database_path.parent),
+            "scan_roots": roots,
+            "model_count": len(models),
+            "setup_complete": bool(store.get_setting("setup_complete", False)),
+            "llama_server": llama,
+            "gpu": gpu,
             "inference": {
                 "backend_available": inference["backend_available"],
                 "loaded": inference["loaded"],
                 "reason": inference["reason"],
+                "llama_server_available": llama["available"],
+                "gpu": gpu,
             },
         }
 
@@ -65,6 +85,7 @@ def create_core_router(store: Store) -> APIRouter:
             "hf_opt_in": bool(store.get_setting("hf_opt_in", False)),
             "file_tools_enabled": bool(store.get_setting("file_tools_enabled", False)),
             "vllm_opt_in": bool(store.get_setting("vllm_opt_in", False)),
+            "setup_complete": bool(store.get_setting("setup_complete", False)),
         }
 
     @router.post("/settings")
@@ -75,6 +96,8 @@ def create_core_router(store: Store) -> APIRouter:
             store.set_setting("file_tools_enabled", payload.file_tools_enabled)
         if payload.vllm_opt_in is not None:
             store.set_setting("vllm_opt_in", payload.vllm_opt_in)
+        if payload.setup_complete is not None:
+            store.set_setting("setup_complete", payload.setup_complete)
         return get_settings()
 
     @router.get("/scan-roots")
@@ -97,6 +120,65 @@ def create_core_router(store: Store) -> APIRouter:
     @router.get("/models")
     def list_models() -> list[dict[str, Any]]:
         return store.list_models()
+
+    @router.post("/models/register")
+    def register_model(payload: RegisterModelRequest) -> dict[str, Any]:
+        path = Path(payload.path).expanduser()
+        if not path.is_absolute():
+            raise HTTPException(status_code=400, detail="Model path must be absolute")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Model file not found")
+        fmt = detect_format(path)
+        if fmt is None:
+            raise HTTPException(status_code=400, detail="Unsupported model format")
+        parent = str(path.resolve().parent)
+        if parent not in store.list_scan_roots():
+            store.add_scan_root(parent)
+        metadata: dict[str, Any] = {}
+        if fmt == "gguf":
+            metadata = parse_gguf_metadata(path) or {}
+        elif fmt == "safetensors":
+            metadata = parse_safetensors_metadata(path) or {}
+        stat = path.stat()
+        record = {
+            "path": str(path.resolve()),
+            "name": path.name,
+            "format": fmt,
+            "size_bytes": stat.st_size,
+            "modified_at": stat.st_mtime,
+            "metadata": metadata,
+        }
+        store.upsert_model(record)
+        return {"model": record, "roots": store.list_scan_roots()}
+
+    @router.get("/fs/browse")
+    def browse_filesystem(path: str | None = None) -> dict[str, Any]:
+        target = Path(path).expanduser() if path else Path.home()
+        if not target.is_absolute():
+            raise HTTPException(status_code=400, detail="Browse path must be absolute")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        directory = target if target.is_dir() else target.parent
+        entries: list[dict[str, Any]] = []
+        try:
+            children = sorted(directory.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
+        except OSError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        for entry in children:
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            entries.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry.resolve()),
+                    "is_dir": entry.is_dir(),
+                    "size_bytes": stat.st_size,
+                }
+            )
+        parent = str(directory.parent) if directory.parent != directory else None
+        return {"path": str(directory.resolve()), "parent": parent, "entries": entries}
 
     @router.delete("/models")
     def delete_model(payload: DeleteModelRequest) -> dict[str, Any]:

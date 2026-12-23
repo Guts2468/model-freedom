@@ -56,7 +56,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
       </div>
       <div className="model-grid">
         {models.length === 0 ? (
-          <div className="no-models">No models found. Add scan roots in Settings and click Scan.</div>
+          <div className="no-models">No models found. Add a scan root or browse to a GGUF file, then click Scan. Heretic/abliterated bases can be picked with Browse even if they do not appear in dropdowns.</div>
         ) : (
           models.map(model => (
             <div

@@ -17,6 +17,7 @@ export interface Settings {
   hf_opt_in: boolean;
   file_tools_enabled: boolean;
   vllm_opt_in?: boolean;
+  setup_complete?: boolean;
 }
 
 export interface InferenceParameters {
@@ -126,10 +127,31 @@ export interface HealthStatus {
   local_only: boolean;
   database: string;
   telemetry: boolean;
+  database_path?: string;
+  data_dir?: string;
+  scan_roots?: string[];
+  model_count?: number;
+  setup_complete?: boolean;
+  llama_server?: {
+    available: boolean;
+    path: string | null;
+    detail: string;
+  };
+  gpu?: {
+    available: boolean;
+    name: string | null;
+    detail: string;
+  };
   inference: {
     backend_available: boolean;
     loaded: boolean;
     reason: string;
+    llama_server_available?: boolean;
+    gpu?: {
+      available: boolean;
+      name: string | null;
+      detail: string;
+    };
   };
 }
 

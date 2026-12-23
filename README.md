@@ -50,6 +50,14 @@ cd frontend
 npm run build
 # Produces dist/index.html and dist/assets/
 ```
+### Packaged desktop build
+```sh
+python -m pip install -r requirements.txt pyinstaller
+bash scripts/build_desktop.sh
+# Artifact: dist/model-freedom/model-freedom
+```
+See `desktop/README.md` for smoke-test commands, user-data paths, and environment overrides.
+
 ### Run Desktop Launcher
 ```sh
 QT_QPA_PLATFORM=offscreen python desktop/model_freedom_desktop.py --smoke
@@ -63,7 +71,7 @@ python desktop/model_freedom_desktop.py
 cd backend
 PYTHONPATH=. pytest tests -q
 ```
-Result: 28 passed.
+Result: 56 passed.
 
 ## API Endpoints
 | Method | Path | Description |
@@ -111,7 +119,7 @@ Result: 28 passed.
 - Primary backend: `llama-server` with `--lora-init-without-apply` and per-request `"lora": [{"id": N, "scale": S}]`.
 - Legacy backend: in-process `llama-cpp-python` (single-adapter load-time apply).
 - Optional backend: vLLM HTTP, disabled until Settings enables `vllm_opt_in`. Quantized weights are required on 16 GB VRAM.
-- Type heretic/abliterated GGUF paths directly; local uncensored files may not appear in dropdowns.
+- Browse to heretic/abliterated GGUF files with the native picker or directory browser; local uncensored files may not appear in dropdowns.
 - Adapter inventory: `POST/GET/DELETE /api/adapters`. PEFT conversion always requires a local `--base` config directory.
 - Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.
