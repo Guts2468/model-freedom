@@ -108,7 +108,8 @@ button:disabled {
 
 button.primary {
   background: var(--accent);
-  color: white;
+  color: #04220f;
+  font-weight: 600;
 }
 
 button.primary:hover:not(:disabled) {
