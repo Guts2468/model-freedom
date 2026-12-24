@@ -38,7 +38,7 @@ The desktop launcher and `scripts/install_desktop_entry.sh` expect the venv at
 ### Run Backend
 ```sh
 cd backend
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8765 --app-dir .
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8765 --app-dir .
 ```
 ### Run Frontend Dev Server
 ```sh
@@ -55,7 +55,7 @@ npm run build
 ```
 ### Packaged desktop build
 ```sh
-python -m pip install -r requirements.txt pyinstaller
+backend/.venv/bin/python -m pip install pyinstaller
 bash scripts/build_desktop.sh
 # Artifact: dist/model-freedom/model-freedom
 ```
@@ -63,11 +63,11 @@ See `desktop/README.md` for smoke-test commands, user-data paths, and environmen
 
 ### Run Desktop Launcher
 ```sh
-QT_QPA_PLATFORM=offscreen python desktop/model_freedom_desktop.py --smoke
+QT_QPA_PLATFORM=offscreen backend/.venv/bin/python desktop/model_freedom_desktop.py --smoke
 # Normal mode:
-python desktop/model_freedom_desktop.py
-# Or click-to-launch: installs a user desktop entry + icon so the app shows up
-# in the application menu (no terminal needed):
+backend/.venv/bin/python desktop/model_freedom_desktop.py
+# Or click-to-launch: installs a user desktop entry + icon ("Model Freedom (checkout)")
+# so the app shows up in the application menu (no terminal needed):
 bash scripts/install_desktop_entry.sh
 ```
 **Note**: The desktop smoke test requires libEGL.so.1 and X11/Wayland display libraries. In a headless Docker environment without these, the import fails — this is an environmental limitation, not an app defect. On a real desktop Linux/macOS/Windows machine with a display server, the launcher works correctly.
@@ -75,9 +75,9 @@ bash scripts/install_desktop_entry.sh
 ## Tests
 ```sh
 cd backend
-PYTHONPATH=. pytest tests -q
+.venv/bin/python -m pytest tests -q
 ```
-Result: 56 passed.
+Result: 70 passed.
 
 ## API Endpoints
 | Method | Path | Description |

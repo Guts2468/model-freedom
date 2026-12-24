@@ -55,10 +55,17 @@ export function ChatInterface({
     const content = inputValue.trim();
     if (!content || streaming || !loaded) return;
     setInputValue('');
-    await sendMessage(content, parameters, systemPrompt, adapters);
+    const ok = await sendMessage(content, parameters, systemPrompt, adapters);
+    if (!ok) {
+      // Chat creation failed — restore the draft so the message is not lost.
+      setInputValue(content);
+    }
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) {
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       void submit();

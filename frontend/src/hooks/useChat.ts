@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { api } from '../api/client';
 import type { ChatAdapterSelection, ChatSession, InferenceParameters } from '../types';
 
@@ -17,7 +17,7 @@ export interface UseChatResult {
     parameters: InferenceParameters,
     systemPrompt: string,
     adapters?: ChatAdapterSelection[],
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   deleteChat: (id: number) => Promise<void>;
   exportChat: (id: number) => Promise<string>;
   importChat: (json: string) => Promise<ChatSession | null>;
@@ -29,6 +29,9 @@ export function useChat(): UseChatResult {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const currentChatRef = useRef<ChatSession | null>(null);
+  currentChatRef.current = currentChat;
+  const pendingCreateRef = useRef<Promise<ChatSession | null> | null>(null);
 
   const fetchChats = useCallback(async () => {
     setLoading(true);
@@ -45,15 +48,26 @@ export function useChat(): UseChatResult {
 
   const createChat = useCallback(async (title: string) => {
     setError(null);
-    try {
-      const newChat = await api.createChat(title);
-      setChats(prev => [...prev, newChat]);
-      setCurrentChat(newChat);
-      return newChat;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Create chat failed');
-      return null;
-    }
+    const selectionBefore = currentChatRef.current;
+    let promise!: Promise<ChatSession | null>;
+    promise = api.createChat(title)
+      .then(newChat => {
+        setChats(prev => [...prev, newChat]);
+        // Do not steal focus from a conversation the user opened while creating.
+        setCurrentChat(prev => (prev === selectionBefore ? newChat : prev));
+        return newChat;
+      })
+      .catch(e => {
+        setError(e instanceof Error ? e.message : 'Create chat failed');
+        return null;
+      })
+      .finally(() => {
+        if (pendingCreateRef.current === promise) {
+          pendingCreateRef.current = null;
+        }
+      });
+    pendingCreateRef.current = promise;
+    return promise;
   }, []);
 
   const selectChat = useCallback((chat: ChatSession) => {
@@ -75,75 +89,84 @@ export function useChat(): UseChatResult {
     parameters: InferenceParameters,
     systemPrompt: string,
     adapters: ChatAdapterSelection[] = [],
-  ) => {
-    let chat = currentChat;
+  ): Promise<boolean> => {
     setError(null);
     setStreaming(true);
-    if (!chat) {
-      try {
-        const created = await api.createChat('New chat');
-        setChats(prev => [...prev, created]);
-        setCurrentChat(created);
-        chat = created;
-      } catch (e) {
-        setStreaming(false);
-        setError(e instanceof Error ? e.message : 'Create chat failed');
-        return;
-      }
-    }
-    const chatId = chat.id;
-    const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
-    setCurrentChat(prev => prev ? {
-      ...prev,
-      messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }],
-    } : prev);
     try {
-      await api.appendMessage(chatId, 'user', content);
-      const response = await api.chatStream({
-        message: content,
-        system_prompt: systemPrompt,
-        history,
-        parameters,
-        adapters,
-      });
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-      let assistantContent = '';
-      if (reader) {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = decoder.decode(value);
-          for (const line of chunk.split('\n')) {
-            if (!line.startsWith('data: ')) continue;
-            try {
-              const data = JSON.parse(line.slice(6)) as { token?: string };
-              if (data.token) {
-                assistantContent += data.token;
-                const snapshot = assistantContent;
-                setCurrentChat(prev => {
-                  if (!prev) return null;
-                  const messages = [...(prev.messages || [])];
-                  const last = messages[messages.length - 1];
-                  if (last && last.role === 'assistant') {
-                    messages[messages.length - 1] = { ...last, content: snapshot };
-                  }
-                  return { ...prev, messages };
-                });
+      let chat = currentChat;
+      const selectionBefore = currentChat;
+      // Reuse an in-flight New chat creation instead of creating a second chat.
+      if (!chat && pendingCreateRef.current) {
+        chat = await pendingCreateRef.current;
+      }
+      if (!chat) {
+        try {
+          const created = await api.createChat('New chat');
+          setChats(prev => [...prev, created]);
+          // Preserve a chat the user selected while creation was in flight.
+          setCurrentChat(prev => (prev === selectionBefore ? created : prev));
+          chat = created;
+        } catch (e) {
+          setError(e instanceof Error ? e.message : 'Create chat failed');
+          return false;
+        }
+      }
+      const chatId = chat.id;
+      const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
+      setCurrentChat(prev => (prev && prev.id === chatId ? {
+        ...prev,
+        messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }],
+      } : prev));
+      try {
+        await api.appendMessage(chatId, 'user', content);
+        const response = await api.chatStream({
+          message: content,
+          system_prompt: systemPrompt,
+          history,
+          parameters,
+          adapters,
+        });
+        const reader = response.body?.getReader();
+        const decoder = new TextDecoder();
+        let assistantContent = '';
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = decoder.decode(value);
+            for (const line of chunk.split('\n')) {
+              if (!line.startsWith('data: ')) continue;
+              try {
+                const data = JSON.parse(line.slice(6)) as { token?: string };
+                if (data.token) {
+                  assistantContent += data.token;
+                  const snapshot = assistantContent;
+                  setCurrentChat(prev => {
+                    if (!prev || prev.id !== chatId) return prev;
+                    const messages = [...(prev.messages || [])];
+                    const last = messages[messages.length - 1];
+                    if (last && last.role === 'assistant') {
+                      messages[messages.length - 1] = { ...last, content: snapshot };
+                    }
+                    return { ...prev, messages };
+                  });
+                }
+              } catch {
+                // Ignore malformed SSE fragments.
               }
-            } catch {
-              // Ignore malformed SSE fragments.
             }
           }
         }
+        if (assistantContent) {
+          await api.appendMessage(chatId, 'assistant', assistantContent);
+        }
+        const refreshed = await api.getChat(chatId);
+        // Only refresh the selected chat if the user is still viewing it.
+        setCurrentChat(prev => (prev && prev.id === chatId ? refreshed : prev));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Send message failed');
       }
-      if (assistantContent) {
-        await api.appendMessage(chatId, 'assistant', assistantContent);
-      }
-      const refreshed = await api.getChat(chatId);
-      setCurrentChat(refreshed);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Send message failed');
+      return true;
     } finally {
       setStreaming(false);
     }

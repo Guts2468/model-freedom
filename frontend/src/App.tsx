@@ -136,9 +136,12 @@ export default function App() {
 
   const refreshRuntime = async () => {
     try {
-      const [healthData, settingsData] = await Promise.all([api.health(), api.settings()]);
-      setHealth(healthData);
-      setSettings(settingsData);
+      setSettings(await api.settings());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load settings');
+    }
+    try {
+      setHealth(await api.health());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load runtime status');
     }
@@ -220,15 +223,18 @@ export default function App() {
   const toggleFileTools = async () => {
     const next = !(settings?.file_tools_enabled ?? false);
     try {
-      await api.updateSettings({ file_tools_enabled: next });
+      const updated = await api.updateSettings({ file_tools_enabled: next });
+      setSettings(updated);
       await refreshRuntime();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to update access mode');
     }
   };
 
-  const inferenceStatusClass = inferenceStatus.backend_available ? 'available' : 'unavailable';
-  const inferenceStatusText = inferenceStatus.backend_available ? 'Inference ready' : 'Inference unavailable';
+  const backendAvailable = inferenceStatus.loaded
+    || (inferenceStatus.backends ? !!inferenceStatus.backends[config.backend] : inferenceStatus.backend_available);
+  const inferenceStatusClass = backendAvailable ? 'available' : 'unavailable';
+  const inferenceStatusText = backendAvailable ? 'Inference ready' : 'Inference unavailable';
   const loadedModelName = (inferenceStatus.model_path ? String(inferenceStatus.model_path).split('/').pop() : null) || selectedModel?.name || undefined;
   const requestAdapters = enabledAdapters(config);
   const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
@@ -359,7 +365,7 @@ export default function App() {
                 await fetchInferenceStatus();
                 await fetchModels();
               }}
-              onOpenChat={() => setActiveTab('chat')}
+              onOpenChat={() => setActiveTab(prev => (prev === 'hub' ? 'chat' : prev))}
               onSelectPath={path => {
                 const match = models.find(model => model.path === path);
                 if (match) {
@@ -400,7 +406,7 @@ export default function App() {
             </div>
           )}
           {activeTab === 'files' && (
-            <div className="panel-scroll"><FileBrowser /></div>
+            <div className="panel-scroll"><FileBrowser onSettingsChanged={() => void refreshRuntime()} /></div>
           )}
           {activeTab === 'bench' && (
             <div className="panel-scroll">

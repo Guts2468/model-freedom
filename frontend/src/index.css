@@ -1427,6 +1427,7 @@ body {
 .recent-item {
   display: block;
   width: 100%;
+  flex-shrink: 0;
   border: none;
   background: transparent;
   text-align: left;
@@ -1834,9 +1835,13 @@ body {
 }
 
 .composer-model .model-picker-panel {
-  top: auto;
-  bottom: calc(100% + 10px);
   right: 0;
+  top: calc(100% + 8px);
+}
+
+.model-picker-panel.drop-up {
+  top: auto;
+  bottom: calc(100% + 8px);
 }
 
 .composer-model .model-picker .primary {

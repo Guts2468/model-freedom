@@ -47,11 +47,19 @@ class InferenceManager:
             return shutil.which("vllm") is not None
         return llama_cpp is not None
 
+    def _backend_availability(self) -> dict[str, bool]:
+        return {
+            "llama_server": shutil.which("llama-server") is not None,
+            "llama_cpp_inprocess": llama_cpp is not None,
+            "vllm_http": shutil.which("vllm") is not None,
+        }
+
     def status(self) -> dict[str, Any]:
         loaded = self.provider is not None and bool(self.provider.health().get("ok"))
         health = self.provider.health() if self.provider is not None else {}
         return {
             "backend_available": self._backend_available() if self.provider is None else True,
+            "backends": self._backend_availability(),
             "reason": health.get("reason") or self._backend_reason(),
             "loaded": loaded,
             "model_path": self.model_path,
