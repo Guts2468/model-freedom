@@ -286,13 +286,14 @@ export default function App() {
         <div className="recents">
           {chat.chats.length === 0 && <div className="muted recents-empty">No conversations yet</div>}
           {[...chat.chats].reverse().map(item => (
-            <div
+            <button
+              type="button"
               key={item.id}
               className={`recent-item ${chat.currentChat?.id === item.id && activeTab === 'chat' ? 'active' : ''}`}
               onClick={() => { void chat.openChat(item.id); setActiveTab('chat'); }}
             >
               <span className="recent-title">{item.title || 'Untitled'}</span>
-            </div>
+            </button>
           ))}
         </div>
         <div className="sidebar-footer">
@@ -310,7 +311,7 @@ export default function App() {
       <main className="studio-main">
         <header className="studio-topbar">
           <div className="topbar-left">
-            <button className="collapse-btn mobile-only" onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">☰</button>
+            <button className="collapse-btn sidebar-toggle" onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">☰</button>
             <h2>{TAB_TITLES[activeTab]}</h2>
           </div>
           <div className="topbar-right">
@@ -347,29 +348,28 @@ export default function App() {
               onNewChat={handleNewChat}
             />
           )}
-          {activeTab === 'hub' && (
-            <div className="panel-scroll">
-              <ModelHub
-                settings={settings}
-                llamaAvailable={!!health?.llama_server?.available}
-                parameters={editorToParams(config)}
-                onSettingsChanged={refreshRuntime}
-                onLoaded={async () => {
-                  await fetchInferenceStatus();
-                  await fetchModels();
-                }}
-                onOpenChat={() => setActiveTab('chat')}
-                onSelectPath={path => {
-                  const match = models.find(model => model.path === path);
-                  if (match) {
-                    handleModelSelect(match);
-                  } else {
-                    setConfig(prev => ({ ...prev, model_path: path }));
-                  }
-                }}
-              />
-            </div>
-          )}
+          {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
+          <div className="panel-scroll" style={{ display: activeTab === 'hub' ? undefined : 'none' }}>
+            <ModelHub
+              settings={settings}
+              llamaAvailable={!!health?.llama_server?.available}
+              parameters={editorToParams(config)}
+              onSettingsChanged={refreshRuntime}
+              onLoaded={async () => {
+                await fetchInferenceStatus();
+                await fetchModels();
+              }}
+              onOpenChat={() => setActiveTab('chat')}
+              onSelectPath={path => {
+                const match = models.find(model => model.path === path);
+                if (match) {
+                  handleModelSelect(match);
+                } else {
+                  setConfig(prev => ({ ...prev, model_path: path }));
+                }
+              }}
+            />
+          </div>
           {activeTab === 'library' && (
             <div className="panel-scroll advanced-panel">
               <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />

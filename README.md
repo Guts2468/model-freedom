@@ -29,9 +29,12 @@ builds/model-freedom/
 ## Quick Start
 ### Install Dependencies
 ```sh
-python -m pip install -r requirements.txt
+python -m venv backend/.venv
+backend/.venv/bin/python -m pip install -r requirements.txt
 npm --prefix frontend install
 ```
+The desktop launcher and `scripts/install_desktop_entry.sh` expect the venv at
+`backend/.venv`.
 ### Run Backend
 ```sh
 cd backend

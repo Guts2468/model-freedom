@@ -1336,6 +1336,15 @@ body {
   display: none;
 }
 
+.sidebar-toggle {
+  display: none;
+  align-items: center;
+}
+
+.studio.sidebar-collapsed .sidebar-toggle {
+  display: inline-flex;
+}
+
 .new-chat-btn {
   width: 100%;
   text-align: left;
@@ -1416,6 +1425,12 @@ body {
 }
 
 .recent-item {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font: inherit;
   padding: 7px 10px;
   border-radius: 8px;
   color: var(--fg-secondary);
@@ -1505,10 +1520,11 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 20px;
-  height: 52px;
-  flex: 0 0 52px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 20px;
+  min-height: 52px;
+  flex: 0 0 auto;
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border);
 }
@@ -1895,7 +1911,8 @@ body {
 }
 
 @media (max-width: 860px) {
-  .mobile-only {
+  .mobile-only,
+  .sidebar-toggle {
     display: inline-block;
   }
 

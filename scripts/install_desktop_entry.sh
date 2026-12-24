@@ -51,7 +51,7 @@ cat > "$DESKTOP_FILE" <<EOF
 Type=Application
 Name=Model Freedom
 Comment=Local-first desktop app for discovering, configuring, and running local LLMs
-Exec=$LAUNCHER
+Exec="$LAUNCHER"
 Path=$ROOT
 Icon=model-freedom
 Terminal=false

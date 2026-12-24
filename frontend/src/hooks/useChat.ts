@@ -77,6 +77,8 @@ export function useChat(): UseChatResult {
     adapters: ChatAdapterSelection[] = [],
   ) => {
     let chat = currentChat;
+    setError(null);
+    setStreaming(true);
     if (!chat) {
       try {
         const created = await api.createChat('New chat');
@@ -84,12 +86,11 @@ export function useChat(): UseChatResult {
         setCurrentChat(created);
         chat = created;
       } catch (e) {
+        setStreaming(false);
         setError(e instanceof Error ? e.message : 'Create chat failed');
         return;
       }
     }
-    setError(null);
-    setStreaming(true);
     const chatId = chat.id;
     const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
     setCurrentChat(prev => prev ? {
