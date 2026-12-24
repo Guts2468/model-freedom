@@ -57,6 +57,27 @@ export interface LoRAAdapter {
   created_at?: string;
 }
 
+export interface AdapterImportPayload {
+  name: string;
+  path: string;
+  role?: AdapterRole;
+  base_model?: string;
+  format?: AdapterFormat;
+  scale?: number;
+}
+
+export interface AdapterValidatePayload {
+  adapter_id: number;
+  backend: string;
+  base_model?: string;
+}
+
+export interface AdapterValidateResult {
+  ok: boolean;
+  adapter_id: number;
+  backend: string;
+}
+
 export interface ChatAdapterSelection {
   id: number | string;
   scale: number;

@@ -67,7 +67,8 @@ export const api = {
 
   adapters: {
     list: () => request<import('../types').LoRAAdapter[]>('/adapters'),
-    import: (payload: Record<string, unknown>) => request<import('../types').LoRAAdapter>('/adapters', { method: 'POST', body: JSON.stringify(payload) }),
+    import: (payload: import('../types').AdapterImportPayload) => request<import('../types').LoRAAdapter>('/adapters', { method: 'POST', body: JSON.stringify(payload) }),
+    validate: (payload: import('../types').AdapterValidatePayload) => request<import('../types').AdapterValidateResult>('/adapters/validate', { method: 'POST', body: JSON.stringify(payload) }),
     convert: (id: number, payload: { base_config_dir: string; outfile?: string }) => request<import('../types').LoRAAdapter>(`/adapters/${id}/convert`, { method: 'POST', body: JSON.stringify(payload) }),
     remove: (id: number) => request<void>(`/adapters/${id}`, { method: 'DELETE' }),
   },

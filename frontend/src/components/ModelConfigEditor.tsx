@@ -8,11 +8,12 @@ interface ModelConfigEditorProps {
   model: ModelRecord | null;
   config: EditorState;
   onConfigChange: (config: EditorState) => void;
+  inventory?: LoRAAdapter[];
 }
 
 const ROLES: AdapterRole[] = ['writer', 'reviewer', 'critic', 'general'];
 
-export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfigEditorProps) {
+export function ModelConfigEditor({ model, config, onConfigChange, inventory = [] }: ModelConfigEditorProps) {
   const [browserOpen, setBrowserOpen] = useState(false);
   const handleChange = (key: keyof EditorState, value: unknown) => {
     onConfigChange({ ...config, [key]: value });
@@ -219,6 +220,29 @@ export function ModelConfigEditor({ model, config, onConfigChange }: ModelConfig
             <button onClick={() => removeLoRA(index)}>Remove</button>
           </div>
         ))}
+        {inventory.length > 0 && (
+          <div className="inventory-picks">
+            {inventory.map(adapter => (
+              <button
+                key={String(adapter.id ?? adapter.path)}
+                onClick={() => onConfigChange({
+                  ...config,
+                  lora_adapters: [
+                    ...config.lora_adapters,
+                    {
+                      ...adapter,
+                      enabled: true,
+                      alpha: adapter.scale ?? adapter.alpha ?? 1,
+                      scale: adapter.scale ?? adapter.alpha ?? 1,
+                    },
+                  ],
+                })}
+              >
+                Add {adapter.name || adapter.path}
+              </button>
+            ))}
+          </div>
+        )}
         <button onClick={addLoRA}>Add LoRA Adapter</button>
       </div>
     </div>

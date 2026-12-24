@@ -9,8 +9,10 @@ import { BenchPanel } from './components/BenchPanel';
 import { ModelHub } from './components/ModelHub';
 import { ModelPicker } from './components/ModelPicker';
 import { StatusBanner } from './components/StatusBanner';
+import { AdapterManager } from './components/AdapterManager';
+import { RefusalChip } from './components/RefusalChip';
 import { api } from './api/client';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings } from './types';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult } from './types';
 
 const DEFAULT_CONFIG: EditorState = {
   n_ctx: 4096,
@@ -99,17 +101,20 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
   const [showSettings, setShowSettings] = useState(false);
-  const [activeTab, setActiveTab] = useState<'chat' | 'hub' | 'files' | 'profiles' | 'bench' | 'advanced'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'hub' | 'files' | 'profiles' | 'bench' | 'advanced' | 'adapters'>('chat');
   const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [refusalResult, setRefusalResult] = useState<RefusalResult | null>(null);
+  const [inventoryAdapters, setInventoryAdapters] = useState<LoRAAdapter[]>([]);
 
   useEffect(() => {
     fetchModels();
     fetchInferenceStatus();
     void refreshRuntime();
+    api.adapters.list().then(setInventoryAdapters).catch(() => {});
   }, []);
 
   const refreshRuntime = async () => {
@@ -225,6 +230,7 @@ export default function App() {
           {inferenceStatus.loaded && (
             <button className="danger" onClick={() => void handleUnloadModel()} disabled={loading}>Unload</button>
           )}
+          <RefusalChip result={refusalResult} onOpenBench={() => setActiveTab('bench')} />
           <button onClick={() => setShowSettings(true)}>⚙ Settings</button>
         </div>
       </header>
@@ -238,6 +244,7 @@ export default function App() {
             <button className={activeTab === 'files' ? 'active' : ''} onClick={() => setActiveTab('files')}>Files</button>
             <button className={activeTab === 'profiles' ? 'active' : ''} onClick={() => setActiveTab('profiles')}>Profiles</button>
             <button className={activeTab === 'bench' ? 'active' : ''} onClick={() => setActiveTab('bench')}>Bench</button>
+            <button className={activeTab === 'adapters' ? 'active' : ''} onClick={() => setActiveTab('adapters')}>Adapters</button>
             <button className={activeTab === 'advanced' ? 'active' : ''} onClick={() => setActiveTab('advanced')}>Advanced</button>
           </div>
 
@@ -270,6 +277,7 @@ export default function App() {
                   model={selectedModel}
                   config={config}
                   onConfigChange={setConfig}
+                  inventory={inventoryAdapters}
                 />
                 <div className="model-actions">
                   {inferenceStatus.loaded ? (
@@ -306,6 +314,14 @@ export default function App() {
                 loaded={inferenceStatus.loaded}
                 writerAdapters={writerAdapters.length ? writerAdapters : requestAdapters.slice(0, 1)}
                 reviewerAdapters={reviewerAdapters.length ? reviewerAdapters : requestAdapters.slice(1, 2)}
+                onRefusalResult={setRefusalResult}
+              />
+            )}
+            {activeTab === 'adapters' && (
+              <AdapterManager
+                backend={config.backend}
+                baseModel={selectedModel?.path || config.model_path}
+                onInventoryChanged={setInventoryAdapters}
               />
             )}
           </div>

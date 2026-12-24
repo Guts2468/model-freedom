@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
 import { api } from '../api/client';
-import type { ChatSession, InferenceParameters } from '../types';
+import type { ChatAdapterSelection, ChatSession, InferenceParameters } from '../types';
 
 interface UseChatResult {
   chats: ChatSession[];
@@ -11,7 +11,13 @@ interface UseChatResult {
   fetchChats: () => Promise<void>;
   createChat: (title: string) => Promise<ChatSession | null>;
   selectChat: (chat: ChatSession) => void;
-  sendMessage: (content: string, parameters: InferenceParameters, systemPrompt: string) => Promise<void>;
+  openChat: (id: number) => Promise<void>;
+  sendMessage: (
+    content: string,
+    parameters: InferenceParameters,
+    systemPrompt: string,
+    adapters?: ChatAdapterSelection[],
+  ) => Promise<void>;
   deleteChat: (id: number) => Promise<void>;
   exportChat: (id: number) => Promise<string>;
   importChat: (json: string) => Promise<ChatSession | null>;
@@ -54,18 +60,39 @@ export function useChat(): UseChatResult {
     setCurrentChat(chat);
   }, []);
 
-  const sendMessage = useCallback(async (content: string, parameters: InferenceParameters, systemPrompt: string) => {
+  const openChat = useCallback(async (id: number) => {
+    setError(null);
+    try {
+      const chat = await api.getChat(id);
+      setCurrentChat(chat);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Load chat failed');
+    }
+  }, []);
+
+  const sendMessage = useCallback(async (
+    content: string,
+    parameters: InferenceParameters,
+    systemPrompt: string,
+    adapters: ChatAdapterSelection[] = [],
+  ) => {
     if (!currentChat) return;
     setError(null);
     setStreaming(true);
+    const chatId = currentChat.id;
+    const history = (currentChat.messages || []).map(message => ({ role: message.role, content: message.content }));
+    setCurrentChat(prev => prev ? {
+      ...prev,
+      messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }],
+    } : prev);
     try {
-      await api.appendMessage(currentChat.id, 'user', content);
-      const history = (currentChat.messages || []).map(message => ({ role: message.role, content: message.content }));
+      await api.appendMessage(chatId, 'user', content);
       const response = await api.chatStream({
         message: content,
         system_prompt: systemPrompt,
         history,
         parameters,
+        adapters,
       });
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
@@ -78,8 +105,20 @@ export function useChat(): UseChatResult {
           for (const line of chunk.split('\n')) {
             if (!line.startsWith('data: ')) continue;
             try {
-              const data = JSON.parse(line.slice(6));
-              if (data.token) assistantContent += data.token;
+              const data = JSON.parse(line.slice(6)) as { token?: string };
+              if (data.token) {
+                assistantContent += data.token;
+                const snapshot = assistantContent;
+                setCurrentChat(prev => {
+                  if (!prev) return null;
+                  const messages = [...(prev.messages || [])];
+                  const last = messages[messages.length - 1];
+                  if (last && last.role === 'assistant') {
+                    messages[messages.length - 1] = { ...last, content: snapshot };
+                  }
+                  return { ...prev, messages };
+                });
+              }
             } catch {
               // Ignore malformed SSE fragments.
             }
@@ -87,9 +126,9 @@ export function useChat(): UseChatResult {
         }
       }
       if (assistantContent) {
-        await api.appendMessage(currentChat.id, 'assistant', assistantContent);
+        await api.appendMessage(chatId, 'assistant', assistantContent);
       }
-      const refreshed = await api.getChat(currentChat.id);
+      const refreshed = await api.getChat(chatId);
       setCurrentChat(refreshed);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Send message failed');
@@ -126,6 +165,7 @@ export function useChat(): UseChatResult {
       const payload = JSON.parse(json) as { title?: string; messages?: Array<{ role: string; content: string }> };
       const newChat = await api.importChat(payload);
       setChats(prev => [...prev, newChat]);
+      setCurrentChat(newChat);
       return newChat;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import chat failed');
@@ -133,5 +173,19 @@ export function useChat(): UseChatResult {
     }
   }, []);
 
-  return { chats, currentChat, loading, error, streaming, fetchChats, createChat, selectChat, sendMessage, deleteChat, exportChat, importChat };
+  return {
+    chats,
+    currentChat,
+    loading,
+    error,
+    streaming,
+    fetchChats,
+    createChat,
+    selectChat,
+    openChat,
+    sendMessage,
+    deleteChat,
+    exportChat,
+    importChat,
+  };
 }

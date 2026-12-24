@@ -1168,3 +1168,86 @@ button.secondary:hover:not(:disabled) {
   gap: 12px;
   align-items: center;
 }
+
+
+.refusal-chip {
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+  background: var(--bg-tertiary);
+  color: var(--fg-secondary);
+}
+
+.refusal-chip.pass { color: var(--success); }
+.refusal-chip.fail { color: var(--danger); }
+
+.adapter-manager,
+.adapter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.adapter-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.adapter-table th,
+.adapter-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.adapter-path {
+  max-width: 240px;
+  overflow-wrap: anywhere;
+}
+
+.adapter-actions,
+.inventory-picks,
+.chat-import {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chat-import,
+.chat-export {
+  padding: 8px 12px;
+}
+
+.message-content p {
+  margin: 0 0 0.6em;
+}
+
+.message-content p:last-child {
+  margin-bottom: 0;
+}
+
+.message-content ul,
+.message-content ol {
+  margin: 0.4em 0 0.6em 1.2em;
+}
+
+.message-content code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--code-bg);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+
+.message-content pre {
+  background: var(--code-bg);
+  padding: 10px 12px;
+  border-radius: 8px;
+  overflow: auto;
+}
+
+.message-content pre code {
+  padding: 0;
+  background: transparent;
+}

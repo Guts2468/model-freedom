@@ -6,9 +6,10 @@ interface BenchPanelProps {
   loaded: boolean;
   writerAdapters: ChatAdapterSelection[];
   reviewerAdapters: ChatAdapterSelection[];
+  onRefusalResult?: (result: RefusalResult) => void;
 }
 
-export function BenchPanel({ loaded, writerAdapters, reviewerAdapters }: BenchPanelProps) {
+export function BenchPanel({ loaded, writerAdapters, reviewerAdapters, onRefusalResult }: BenchPanelProps) {
   const [prompt, setPrompt] = useState('Say hello in one word.');
   const [maxTokens, setMaxTokens] = useState(64);
   const [temperature, setTemperature] = useState(0);
@@ -43,7 +44,9 @@ export function BenchPanel({ loaded, writerAdapters, reviewerAdapters }: BenchPa
     setBusy(true);
     setError(null);
     try {
-      setRefusals(await api.evals.refusals());
+      const result = await api.evals.refusals();
+      setRefusals(result);
+      onRefusalResult?.(result);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Refusal harness failed');
     } finally {
