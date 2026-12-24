@@ -96,6 +96,10 @@ def test_convert_peft_requires_local_base_config(tmp_path: Path, monkeypatch) ->
         captured["command"] = command
         Path(command[command.index("--outfile") + 1]).write_bytes(b"gguf-lora")
 
+    # Do not depend on convert_lora_to_gguf.py being installed on the host.
+    stub_script = roots / "convert_lora_to_gguf.py"
+    stub_script.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr("app.adapters.find_convert_script", lambda: stub_script)
     monkeypatch.setattr("app.adapters.run_convert", fake_convert)
     base_config = roots / "base-config"
     base_config.mkdir()
