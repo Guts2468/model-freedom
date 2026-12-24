@@ -2,7 +2,7 @@ import { useState, useCallback } from 'react';
 import { api } from '../api/client';
 import type { ChatAdapterSelection, ChatSession, InferenceParameters } from '../types';
 
-interface UseChatResult {
+export interface UseChatResult {
   chats: ChatSession[];
   currentChat: ChatSession | null;
   loading: boolean;
@@ -76,11 +76,22 @@ export function useChat(): UseChatResult {
     systemPrompt: string,
     adapters: ChatAdapterSelection[] = [],
   ) => {
-    if (!currentChat) return;
+    let chat = currentChat;
+    if (!chat) {
+      try {
+        const created = await api.createChat('New chat');
+        setChats(prev => [...prev, created]);
+        setCurrentChat(created);
+        chat = created;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Create chat failed');
+        return;
+      }
+    }
     setError(null);
     setStreaming(true);
-    const chatId = currentChat.id;
-    const history = (currentChat.messages || []).map(message => ({ role: message.role, content: message.content }));
+    const chatId = chat.id;
+    const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
     setCurrentChat(prev => prev ? {
       ...prev,
       messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }],

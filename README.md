@@ -63,6 +63,9 @@ See `desktop/README.md` for smoke-test commands, user-data paths, and environmen
 QT_QPA_PLATFORM=offscreen python desktop/model_freedom_desktop.py --smoke
 # Normal mode:
 python desktop/model_freedom_desktop.py
+# Or click-to-launch: installs a user desktop entry + icon so the app shows up
+# in the application menu (no terminal needed):
+bash scripts/install_desktop_entry.sh
 ```
 **Note**: The desktop smoke test requires libEGL.so.1 and X11/Wayland display libraries. In a headless Docker environment without these, the import fails — this is an environmental limitation, not an app defect. On a real desktop Linux/macOS/Windows machine with a display server, the launcher works correctly.
 
