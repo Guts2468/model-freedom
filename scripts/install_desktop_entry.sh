@@ -18,9 +18,10 @@ LEGACY_DESKTOP_FILE="$APPS_DIR/model-freedom.desktop"
 ICON_FILE="$ICON_DIR/model-freedom.svg"
 LAUNCHER="$ROOT/scripts/launch_desktop.sh"
 
-# Desktop Entry spec: quoted Exec arguments escape \ " ` $ with a backslash.
+# Desktop Entry spec: quoted Exec arguments escape \ " ` $ with a backslash,
+# and literal % must be written %% so it is not interpreted as a field code.
 escape_exec() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
+  printf '%s' "$1" | sed -e 's/%/%%/g' -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
 }
 # Desktop Entry string values escape backslashes.
 escape_string() {

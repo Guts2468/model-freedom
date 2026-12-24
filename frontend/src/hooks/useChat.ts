@@ -94,22 +94,17 @@ export function useChat(): UseChatResult {
     setStreaming(true);
     try {
       let chat = currentChat;
-      const selectionBefore = currentChat;
-      // Reuse an in-flight New chat creation instead of creating a second chat.
-      if (!chat && pendingCreateRef.current) {
-        chat = await pendingCreateRef.current;
+      // A New chat creation in flight wins over the still-selected old chat:
+      // the user clicked New chat and expects the message to go there.
+      if (pendingCreateRef.current) {
+        const pending = await pendingCreateRef.current;
+        if (pending) chat = pending;
       }
       if (!chat) {
-        try {
-          const created = await api.createChat('New chat');
-          setChats(prev => [...prev, created]);
-          // Preserve a chat the user selected while creation was in flight.
-          setCurrentChat(prev => (prev === selectionBefore ? created : prev));
-          chat = created;
-        } catch (e) {
-          setError(e instanceof Error ? e.message : 'Create chat failed');
-          return false;
-        }
+        // Route through createChat so a concurrent New chat shares this request.
+        const created = await createChat('New chat');
+        if (!created) return false;
+        chat = created;
       }
       const chatId = chat.id;
       const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
@@ -165,12 +160,13 @@ export function useChat(): UseChatResult {
         setCurrentChat(prev => (prev && prev.id === chatId ? refreshed : prev));
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Send message failed');
+        return false;
       }
       return true;
     } finally {
       setStreaming(false);
     }
-  }, [currentChat]);
+  }, [currentChat, createChat]);
 
   const deleteChat = useCallback(async (id: number) => {
     setError(null);

@@ -231,8 +231,10 @@ export default function App() {
     }
   };
 
-  const backendAvailable = inferenceStatus.loaded
-    || (inferenceStatus.backends ? !!inferenceStatus.backends[config.backend] : inferenceStatus.backend_available);
+  const backendAvailable = inferenceStatus.backends
+    ? (!!inferenceStatus.backends[config.backend]
+      || (inferenceStatus.loaded && inferenceStatus.backend === config.backend))
+    : (inferenceStatus.loaded || inferenceStatus.backend_available);
   const inferenceStatusClass = backendAvailable ? 'available' : 'unavailable';
   const inferenceStatusText = backendAvailable ? 'Inference ready' : 'Inference unavailable';
   const loadedModelName = (inferenceStatus.model_path ? String(inferenceStatus.model_path).split('/').pop() : null) || selectedModel?.name || undefined;

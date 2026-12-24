@@ -56,12 +56,25 @@ export function ModelPicker({
   const toggleOpen = () => {
     if (!open && containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom - 16;
-      const spaceAbove = rect.top - 16;
+      // Measure the nearest clipping ancestor rather than the viewport: the
+      // chat container clips overflow below the top bar and status banner.
+      let bounds = { top: 0, bottom: window.innerHeight };
+      let node = containerRef.current.parentElement;
+      while (node) {
+        const style = window.getComputedStyle(node);
+        if (/(hidden|auto|scroll|clip)/.test(`${style.overflow} ${style.overflowY}`)) {
+          const nodeRect = node.getBoundingClientRect();
+          bounds = { top: nodeRect.top, bottom: nodeRect.bottom };
+          break;
+        }
+        node = node.parentElement;
+      }
+      const spaceBelow = bounds.bottom - rect.bottom - 8;
+      const spaceAbove = rect.top - bounds.top - 8;
       const dropUp = spaceBelow < 360 && spaceAbove > spaceBelow;
       setPanel({
         dropUp,
-        maxHeight: Math.max(180, Math.min(520, dropUp ? spaceAbove : spaceBelow)),
+        maxHeight: Math.max(0, Math.min(520, dropUp ? spaceAbove : spaceBelow)),
       });
     }
     setOpen(value => !value);

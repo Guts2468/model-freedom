@@ -63,7 +63,9 @@ export function ChatInterface({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) {
+    // keyCode 229 covers Safari/WebKit where the commit Enter can report
+    // isComposing as false.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
       return;
     }
     if (event.key === 'Enter' && !event.shiftKey) {
