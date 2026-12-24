@@ -11,6 +11,7 @@ import { ModelPicker } from './components/ModelPicker';
 import { StatusBanner } from './components/StatusBanner';
 import { AdapterManager } from './components/AdapterManager';
 import { RefusalChip } from './components/RefusalChip';
+import { useChat } from './hooks/useChat';
 import { api } from './api/client';
 import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult } from './types';
 
@@ -36,6 +37,18 @@ const DEFAULT_CONFIG: EditorState = {
   model_path: '',
   backend: 'llama_server',
   port: 18081,
+};
+
+type Tab = 'chat' | 'hub' | 'library' | 'adapters' | 'files' | 'bench' | 'profiles';
+
+const TAB_TITLES: Record<Tab, string> = {
+  chat: 'Chat',
+  hub: 'Model hub',
+  library: 'Library',
+  adapters: 'Adapters',
+  files: 'Files',
+  bench: 'Bench',
+  profiles: 'Profiles',
 };
 
 function editorToParams(editor: EditorState): InferenceParameters {
@@ -101,7 +114,8 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
   const [showSettings, setShowSettings] = useState(false);
-  const [activeTab, setActiveTab] = useState<'chat' | 'hub' | 'files' | 'profiles' | 'bench' | 'advanced' | 'adapters'>('chat');
+  const [activeTab, setActiveTab] = useState<Tab>('chat');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -109,19 +123,25 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [refusalResult, setRefusalResult] = useState<RefusalResult | null>(null);
   const [inventoryAdapters, setInventoryAdapters] = useState<LoRAAdapter[]>([]);
+  const chat = useChat();
 
   useEffect(() => {
     fetchModels();
     fetchInferenceStatus();
     void refreshRuntime();
     api.adapters.list().then(setInventoryAdapters).catch(() => {});
+    void chat.fetchChats();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const refreshRuntime = async () => {
     try {
-      const [healthData, settingsData] = await Promise.all([api.health(), api.settings()]);
-      setHealth(healthData);
-      setSettings(settingsData);
+      setSettings(await api.settings());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load settings');
+    }
+    try {
+      setHealth(await api.health());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load runtime status');
     }
@@ -195,143 +215,227 @@ export default function App() {
     setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
   };
 
-  const inferenceStatusClass = inferenceStatus.backend_available ? 'available' : 'unavailable';
-  const inferenceStatusText = inferenceStatus.backend_available ? '🟢 Inference Ready' : '🔴 Inference Unavailable';
+  const handleNewChat = () => {
+    setActiveTab('chat');
+    void chat.createChat('New chat');
+  };
+
+  const toggleFileTools = async () => {
+    const next = !(settings?.file_tools_enabled ?? false);
+    try {
+      const updated = await api.updateSettings({ file_tools_enabled: next });
+      setSettings(updated);
+      await refreshRuntime();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to update access mode');
+    }
+  };
+
+  const backendAvailable = inferenceStatus.backends
+    ? (!!inferenceStatus.backends[config.backend]
+      || (inferenceStatus.loaded && inferenceStatus.backend === config.backend))
+    : (inferenceStatus.loaded || inferenceStatus.backend_available);
+  const inferenceStatusClass = backendAvailable ? 'available' : 'unavailable';
+  const inferenceStatusText = backendAvailable ? 'Inference ready' : 'Inference unavailable';
+  const loadedModelName = (inferenceStatus.model_path ? String(inferenceStatus.model_path).split('/').pop() : null) || selectedModel?.name || undefined;
   const requestAdapters = enabledAdapters(config);
   const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
   const reviewerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'reviewer');
 
+  const modelPicker = (
+    <ModelPicker
+      models={models}
+      selectedPath={selectedModel?.path}
+      settings={settings}
+      loadedPath={inferenceStatus.model_path}
+      loading={loading}
+      onSelect={handleModelSelect}
+      onLoad={() => void handleLoadModel()}
+      onRefresh={async () => {
+        await fetchModels();
+        await refreshRuntime();
+      }}
+      onOpenHub={() => setActiveTab('hub')}
+      onSettingsChanged={refreshRuntime}
+    />
+  );
+
+  const navItems: Array<{ id: Tab; label: string; icon: string }> = [
+    { id: 'hub', label: 'Model hub', icon: '◈' },
+    { id: 'library', label: 'Library', icon: '▤' },
+    { id: 'adapters', label: 'Adapters', icon: '⧉' },
+    { id: 'files', label: 'Files', icon: '🗀' },
+    { id: 'bench', label: 'Bench', icon: '◎' },
+    { id: 'profiles', label: 'Profiles', icon: '❏' },
+  ];
+
   return (
-    <div className="app">
-      <header className="app-header">
-        <h1>Model Freedom</h1>
-        <div className="header-controls">
-          <ModelPicker
-            models={models}
-            selectedPath={selectedModel?.path}
-            settings={settings}
-            loadedPath={inferenceStatus.model_path}
-            loading={loading}
-            onSelect={handleModelSelect}
-            onLoad={() => void handleLoadModel()}
-            onRefresh={async () => {
-              await fetchModels();
-              await refreshRuntime();
-            }}
-            onOpenHub={() => setActiveTab('hub')}
-            onSettingsChanged={refreshRuntime}
-          />
-          <span className={"inference-status " + inferenceStatusClass}>
-            {inferenceStatusText}
-          </span>
-          {inferenceStatus.loaded && (
-            <span className="model-loaded">📦 {selectedModel?.name || inferenceStatus.model_path?.split('/').pop()}</span>
-          )}
-          {inferenceStatus.loaded && (
-            <button className="danger" onClick={() => void handleUnloadModel()} disabled={loading}>Unload</button>
-          )}
-          <RefusalChip result={refusalResult} onOpenBench={() => setActiveTab('bench')} />
-          <button onClick={() => setShowSettings(true)}>⚙ Settings</button>
+    <div className={`studio ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+      <aside className="studio-sidebar">
+        <div className="studio-brand">
+          <span className="brand-mark">◉</span>
+          <span className="brand-name">Model Freedom</span>
+          <button className="collapse-btn" onClick={() => setSidebarOpen(v => !v)} title="Collapse sidebar">⏴</button>
         </div>
-      </header>
-      <StatusBanner health={health} modelCount={models.length} />
-
-      <main className="app-main chat-first">
-        <div className="content">
-          <div className="tab-bar">
-            <button className={activeTab === 'chat' ? 'active' : ''} onClick={() => setActiveTab('chat')}>Chat</button>
-            <button className={activeTab === 'hub' ? 'active' : ''} onClick={() => setActiveTab('hub')}>Model hub</button>
-            <button className={activeTab === 'files' ? 'active' : ''} onClick={() => setActiveTab('files')}>Files</button>
-            <button className={activeTab === 'profiles' ? 'active' : ''} onClick={() => setActiveTab('profiles')}>Profiles</button>
-            <button className={activeTab === 'bench' ? 'active' : ''} onClick={() => setActiveTab('bench')}>Bench</button>
-            <button className={activeTab === 'adapters' ? 'active' : ''} onClick={() => setActiveTab('adapters')}>Adapters</button>
-            <button className={activeTab === 'advanced' ? 'active' : ''} onClick={() => setActiveTab('advanced')}>Advanced</button>
+        <button className="new-chat-btn" onClick={handleNewChat}>＋ New chat</button>
+        <nav className="studio-nav">
+          {navItems.map(item => (
+            <button
+              key={item.id}
+              className={`nav-item ${activeTab === item.id ? 'active' : ''}`}
+              onClick={() => setActiveTab(item.id)}
+            >
+              <span className="nav-icon">{item.icon}</span>
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-section-label">Recents</div>
+        <div className="recents">
+          {chat.chats.length === 0 && <div className="muted recents-empty">No conversations yet</div>}
+          {[...chat.chats].reverse().map(item => (
+            <button
+              type="button"
+              key={item.id}
+              className={`recent-item ${chat.currentChat?.id === item.id && activeTab === 'chat' ? 'active' : ''}`}
+              onClick={() => { void chat.openChat(item.id); setActiveTab('chat'); }}
+            >
+              <span className="recent-title">{item.title || 'Untitled'}</span>
+            </button>
+          ))}
+        </div>
+        <div className="sidebar-footer">
+          <div className="user-chip">
+            <span className="avatar">H</span>
+            <span>
+              <span className="user-name">Local user</span>
+              <span className="user-sub">Model Freedom</span>
+            </span>
           </div>
+          <button className="gear-btn" onClick={() => setShowSettings(true)} title="Settings">⚙</button>
+        </div>
+      </aside>
 
-          <div className="tab-content">
-            <div hidden={activeTab !== 'hub'}>
-              <ModelHub
-                settings={settings}
-                llamaAvailable={!!health?.llama_server?.available}
-                parameters={editorToParams(config)}
-                onSettingsChanged={refreshRuntime}
-                onLoaded={async () => {
-                  await fetchInferenceStatus();
-                  await fetchModels();
-                }}
-                onOpenChat={() => setActiveTab('chat')}
-                onSelectPath={path => {
-                  const match = models.find(model => model.path === path);
-                  if (match) {
-                    handleModelSelect(match);
-                  } else {
-                    setConfig(prev => ({ ...prev, model_path: path }));
-                  }
-                }}
+      <main className="studio-main">
+        <header className="studio-topbar">
+          <div className="topbar-left">
+            <button className="collapse-btn sidebar-toggle" onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">☰</button>
+            <h2>{TAB_TITLES[activeTab]}</h2>
+          </div>
+          <div className="topbar-right">
+            <span className={`status-pill ${inferenceStatusClass}`}>
+              <span className="dot" /> {inferenceStatusText}
+            </span>
+            {inferenceStatus.loaded && (
+              <span className="model-loaded">▣ {loadedModelName}</span>
+            )}
+            {inferenceStatus.loaded && (
+              <button className="tool-chip danger" onClick={() => void handleUnloadModel()} disabled={loading}>Unload</button>
+            )}
+            <RefusalChip result={refusalResult} onOpenBench={() => setActiveTab('bench')} />
+          </div>
+        </header>
+
+        <StatusBanner health={health} modelCount={models.length} />
+
+        <div className="studio-content">
+          {activeTab === 'chat' && (
+            <ChatInterface
+              chat={chat}
+              parameters={editorToParams(config)}
+              systemPrompt={config.system_prompt}
+              loaded={inferenceStatus.loaded}
+              adapters={requestAdapters}
+              modelName={loadedModelName}
+              modelPicker={modelPicker}
+              fileToolsEnabled={!!settings?.file_tools_enabled}
+              onToggleFileTools={() => void toggleFileTools()}
+              onOpenLibrary={() => setActiveTab('library')}
+              onOpenAdapters={() => setActiveTab('adapters')}
+              adapterCount={requestAdapters.length}
+              onNewChat={handleNewChat}
+            />
+          )}
+          {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
+          <div className="panel-scroll" style={{ display: activeTab === 'hub' ? undefined : 'none' }}>
+            <ModelHub
+              settings={settings}
+              llamaAvailable={!!health?.llama_server?.available}
+              parameters={editorToParams(config)}
+              onSettingsChanged={refreshRuntime}
+              onLoaded={async () => {
+                await fetchInferenceStatus();
+                await fetchModels();
+              }}
+              onOpenChat={() => setActiveTab(prev => (prev === 'hub' ? 'chat' : prev))}
+              onSelectPath={path => {
+                const match = models.find(model => model.path === path);
+                if (match) {
+                  handleModelSelect(match);
+                } else {
+                  setConfig(prev => ({ ...prev, model_path: path }));
+                }
+              }}
+            />
+          </div>
+          {activeTab === 'library' && (
+            <div className="panel-scroll advanced-panel">
+              <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
+              <ModelConfigEditor
+                model={selectedModel}
+                config={config}
+                onConfigChange={setConfig}
+                inventory={inventoryAdapters}
+              />
+              <div className="model-actions">
+                {inferenceStatus.loaded ? (
+                  <button onClick={handleUnloadModel} className="danger">Unload Model</button>
+                ) : (
+                  <button onClick={handleLoadModel} disabled={!(config.model_path.trim() || selectedModel) || loading} className="primary">
+                    {loading ? 'Loading...' : 'Load Model'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {activeTab === 'adapters' && (
+            <div className="panel-scroll">
+              <AdapterManager
+                backend={config.backend}
+                baseModel={selectedModel?.path || config.model_path}
+                onInventoryChanged={setInventoryAdapters}
               />
             </div>
-            {activeTab === 'advanced' && (
-              <div className="advanced-panel">
-                <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
-                <ModelConfigEditor
-                  model={selectedModel}
-                  config={config}
-                  onConfigChange={setConfig}
-                  inventory={inventoryAdapters}
-                />
-                <div className="model-actions">
-                  {inferenceStatus.loaded ? (
-                    <button onClick={handleUnloadModel} className="danger">Unload Model</button>
-                  ) : (
-                    <button onClick={handleLoadModel} disabled={!(config.model_path.trim() || selectedModel) || loading} className="primary">
-                      {loading ? 'Loading...' : 'Load Model'}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-            {activeTab === 'chat' && (
-              <ChatInterface
-                modelPath={inferenceStatus.model_path}
-                parameters={editorToParams(config)}
-                systemPrompt={config.system_prompt}
-                loaded={inferenceStatus.loaded}
-                adapters={requestAdapters}
-              />
-            )}
-            {activeTab === 'files' && (
-              <FileBrowser />
-            )}
-            {activeTab === 'profiles' && (
-              <ProfileManager
-                onLoadProfile={handleLoadProfile}
-                onApplied={setInferenceStatus}
-                currentConfig={config}
-              />
-            )}
-            {activeTab === 'bench' && (
+          )}
+          {activeTab === 'files' && (
+            <div className="panel-scroll"><FileBrowser onSettingsChanged={() => void refreshRuntime()} /></div>
+          )}
+          {activeTab === 'bench' && (
+            <div className="panel-scroll">
               <BenchPanel
                 loaded={inferenceStatus.loaded}
                 writerAdapters={writerAdapters.length ? writerAdapters : requestAdapters.slice(0, 1)}
                 reviewerAdapters={reviewerAdapters.length ? reviewerAdapters : requestAdapters.slice(1, 2)}
                 onRefusalResult={setRefusalResult}
               />
-            )}
-            {activeTab === 'adapters' && (
-              <AdapterManager
-                backend={config.backend}
-                baseModel={selectedModel?.path || config.model_path}
-                onInventoryChanged={setInventoryAdapters}
+            </div>
+          )}
+          {activeTab === 'profiles' && (
+            <div className="panel-scroll">
+              <ProfileManager
+                onLoadProfile={handleLoadProfile}
+                onApplied={setInferenceStatus}
+                currentConfig={config}
               />
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </main>
 
       {showSettings && (
         <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
       )}
-      {error && <div className="error-banner">{error}</div>}
+      {error && <div className="error-banner">{error}<button onClick={() => setError(null)}>×</button></div>}
     </div>
   );
 }

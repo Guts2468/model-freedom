@@ -26,7 +26,7 @@ class InferenceManager:
     def __init__(self, log_dir: Path | None = None) -> None:
         self.log_dir = log_dir
         self.provider: Any = None
-        self.backend = ServingBackend.llama_cpp_inprocess
+        self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
@@ -47,11 +47,19 @@ class InferenceManager:
             return shutil.which("vllm") is not None
         return llama_cpp is not None
 
+    def _backend_availability(self) -> dict[str, bool]:
+        return {
+            "llama_server": shutil.which("llama-server") is not None,
+            "llama_cpp_inprocess": llama_cpp is not None,
+            "vllm_http": shutil.which("vllm") is not None,
+        }
+
     def status(self) -> dict[str, Any]:
         loaded = self.provider is not None and bool(self.provider.health().get("ok"))
         health = self.provider.health() if self.provider is not None else {}
         return {
             "backend_available": self._backend_available() if self.provider is None else True,
+            "backends": self._backend_availability(),
             "reason": health.get("reason") or self._backend_reason(),
             "loaded": loaded,
             "model_path": self.model_path,
@@ -70,7 +78,7 @@ class InferenceManager:
         self.model_path = None
         self.parameters = {}
         self.adapters = []
-        self.backend = ServingBackend.llama_cpp_inprocess
+        self.backend = ServingBackend.llama_server
         return self.status()
 
     @staticmethod

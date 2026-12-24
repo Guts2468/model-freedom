@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
 import type { HFModel, ModelRecord, Settings } from '../types';
@@ -50,6 +50,35 @@ export function ModelPicker({
   const [browser, setBrowser] = useState<'gguf' | 'directory' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [panel, setPanel] = useState<{ dropUp: boolean; maxHeight: number }>({ dropUp: false, maxHeight: 480 });
+
+  const toggleOpen = () => {
+    if (!open && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      // Measure the nearest clipping ancestor rather than the viewport: the
+      // chat container clips overflow below the top bar and status banner.
+      let bounds = { top: 0, bottom: window.innerHeight };
+      let node = containerRef.current.parentElement;
+      while (node) {
+        const style = window.getComputedStyle(node);
+        if (/(hidden|auto|scroll|clip)/.test(`${style.overflow} ${style.overflowY}`)) {
+          const nodeRect = node.getBoundingClientRect();
+          bounds = { top: nodeRect.top, bottom: nodeRect.bottom };
+          break;
+        }
+        node = node.parentElement;
+      }
+      const spaceBelow = bounds.bottom - rect.bottom - 8;
+      const spaceAbove = rect.top - bounds.top - 8;
+      const dropUp = spaceBelow < 360 && spaceAbove > spaceBelow;
+      setPanel({
+        dropUp,
+        maxHeight: Math.max(0, Math.min(520, dropUp ? spaceAbove : spaceBelow)),
+      });
+    }
+    setOpen(value => !value);
+  };
 
   const selected = models.find(model => model.path === selectedPath) || null;
   const filtered = useMemo(() => {
@@ -134,8 +163,8 @@ export function ModelPicker({
   };
 
   return (
-    <div className="model-picker">
-      <button className="secondary model-picker-toggle" onClick={() => setOpen(value => !value)}>
+    <div className="model-picker" ref={containerRef}>
+      <button className="secondary model-picker-toggle" onClick={toggleOpen}>
         {selected ? selected.name : 'Select model'}
       </button>
       {selected && selected.path !== loadedPath && (
@@ -144,7 +173,10 @@ export function ModelPicker({
         </button>
       )}
       {open && (
-        <div className="model-picker-panel">
+        <div
+          className={`model-picker-panel ${panel.dropUp ? 'drop-up' : ''}`}
+          style={{ maxHeight: panel.maxHeight }}
+        >
           <input
             value={query}
             onChange={event => setQuery(event.target.value)}

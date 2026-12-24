@@ -1,54 +1,82 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { useChat } from '../hooks/useChat';
+import type { UseChatResult } from '../hooks/useChat';
 import type { ChatAdapterSelection, InferenceParameters } from '../types';
 
 interface ChatInterfaceProps {
-  modelPath?: string;
+  chat: UseChatResult;
   parameters: InferenceParameters;
   systemPrompt: string;
   loaded: boolean;
   adapters?: ChatAdapterSelection[];
+  modelName?: string;
+  modelPicker: ReactNode;
+  fileToolsEnabled: boolean;
+  onToggleFileTools: () => void;
+  onOpenLibrary: () => void;
+  onOpenAdapters: () => void;
+  adapterCount: number;
+  onNewChat: () => void;
 }
 
-export function ChatInterface({ modelPath, parameters, systemPrompt, loaded, adapters = [] }: ChatInterfaceProps) {
+export function ChatInterface({
+  chat,
+  parameters,
+  systemPrompt,
+  loaded,
+  adapters = [],
+  modelName,
+  modelPicker,
+  fileToolsEnabled,
+  onToggleFileTools,
+  onOpenLibrary,
+  onOpenAdapters,
+  adapterCount,
+  onNewChat,
+}: ChatInterfaceProps) {
   const {
-    chats,
     currentChat,
-    error,
     streaming,
-    fetchChats,
-    createChat,
-    openChat,
     sendMessage,
     exportChat,
     importChat,
-  } = useChat();
+    error,
+  } = chat;
   const [inputValue, setInputValue] = useState('');
-  const [exportText, setExportText] = useState('');
+  const [showTransfer, setShowTransfer] = useState(false);
   const [importText, setImportText] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    void fetchChats();
-  }, [fetchChats]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [currentChat?.messages]);
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputValue.trim() || !currentChat || streaming) return;
-    const content = inputValue;
+  const submit = async () => {
+    const content = inputValue.trim();
+    if (!content || streaming || !loaded) return;
     setInputValue('');
-    await sendMessage(content, parameters, systemPrompt, adapters);
+    const ok = await sendMessage(content, parameters, systemPrompt, adapters);
+    if (!ok) {
+      // Chat creation failed — restore the draft so the message is not lost.
+      setInputValue(content);
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // keyCode 229 covers Safari/WebKit where the commit Enter can report
+    // isComposing as false.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void submit();
+    }
   };
 
   const handleExport = async () => {
     if (!currentChat) return;
     const json = await exportChat(currentChat.id);
-    setExportText(json);
     if (!json) return;
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -60,34 +88,89 @@ export function ChatInterface({ modelPath, parameters, systemPrompt, loaded, ada
   };
 
   const handleImportJson = async (json: string) => {
+    if (!json.trim()) return;
     const imported = await importChat(json);
     if (imported) {
       setImportText('');
+      setShowTransfer(false);
     }
   };
 
+  const composer = (
+    <div className="composer">
+      <div className="composer-box">
+        <textarea
+          value={inputValue}
+          onChange={e => setInputValue(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={loaded ? 'Ask anything…' : 'Select and load a model to start chatting'}
+          disabled={streaming || !loaded}
+          rows={2}
+        />
+        <div className="composer-toolbar">
+          <div className="composer-left">
+            <button type="button" className="tool-chip" onClick={onNewChat} title="New chat">+</button>
+            <button
+              type="button"
+              className={`tool-chip ${fileToolsEnabled ? 'active' : ''}`}
+              onClick={onToggleFileTools}
+              title="Toggle file access for tools"
+            >
+              {fileToolsEnabled ? 'Full access' : 'Restricted access'}
+            </button>
+            <button type="button" className="tool-chip" onClick={onOpenLibrary} title="Model settings and parameters">
+              Tools
+            </button>
+            <button type="button" className="tool-chip" onClick={onOpenAdapters}>
+              Adapters{adapterCount ? ` (${adapterCount})` : ''}
+            </button>
+          </div>
+          <div className="composer-right">
+            <div className="composer-model">{modelPicker}</div>
+            <button
+              type="button"
+              className="send-btn"
+              onClick={() => void submit()}
+              disabled={streaming || !loaded || !inputValue.trim()}
+              title="Send"
+            >
+              {streaming ? '…' : '↑'}
+            </button>
+          </div>
+        </div>
+      </div>
+      {error && <div className="error chat-error">{error}</div>}
+    </div>
+  );
+
   if (!loaded) {
     return (
-      <div className="chat-interface">
-        <div className="chat-placeholder">
-          <h3>Model not loaded</h3>
-          <p>Load a model from the configuration panel to start chatting.</p>
+      <div className="chat-studio">
+        <div className="chat-empty">
+          <h2>What can I help you build today?</h2>
+          <p className="muted">
+            Pick a local GGUF model below, press Load, and start chatting. Everything runs on this machine.
+          </p>
+          <div className="composer-wrapper">{composer}</div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="chat-interface">
-      <div className="chat-sidebar">
-        <div className="chat-header">
-          <h3>Conversations</h3>
-          {modelPath && <div className="chat-model">{modelPath.split("/").pop()}</div>}
-          <button onClick={() => void createChat('New Chat')}>New Chat</button>
-          <button onClick={() => void handleExport()} disabled={!currentChat}>Export</button>
+    <div className="chat-studio">
+      <div className="chat-topbar">
+        <div className="chat-title">
+          {currentChat?.title || 'New chat'}
+          {modelName && <span className="chat-model-chip">{modelName}</span>}
         </div>
-        <div className="chat-import">
-          <label className="muted">Import chat JSON</label>
+        <div className="chat-topbar-actions">
+          <button className="tool-chip" onClick={() => void handleExport()} disabled={!currentChat}>Export</button>
+          <button className="tool-chip" onClick={() => setShowTransfer(v => !v)}>Import</button>
+        </div>
+      </div>
+      {showTransfer && (
+        <div className="chat-transfer">
           <input
             type="file"
             accept="application/json,.json"
@@ -106,57 +189,33 @@ export function ChatInterface({ modelPath, parameters, systemPrompt, loaded, ada
           />
           <button onClick={() => void handleImportJson(importText)} disabled={!importText.trim()}>Import pasted JSON</button>
         </div>
-        {exportText && (
-          <textarea className="chat-export" readOnly value={exportText} rows={6} />
-        )}
-        <div className="chat-list">
-          {chats.map(chat => (
-            <div
-              key={chat.id}
-              className={`chat-item ${currentChat?.id === chat.id ? 'active' : ''}`}
-              onClick={() => { void openChat(chat.id); }}
-            >
-              <span>{chat.title}</span>
-            </div>
-          ))}
-        </div>
-      </div>
-      <div className="chat-main">
-        {currentChat ? (
-          <>
-            <div className="chat-messages">
-              {(currentChat.messages || []).map((msg, idx) => (
-                <div key={idx} className={`message ${msg.role}`}>
-                  <div className="message-role">{msg.role}</div>
-                  <div className="message-content">
-                    <ReactMarkdown>{msg.content}</ReactMarkdown>
-                  </div>
-                </div>
-              ))}
-              {streaming && <div className="message assistant streaming"><div className="message-content"><span className="cursor">▌</span></div></div>}
-              <div ref={messagesEndRef} />
-            </div>
-            <form onSubmit={e => void handleSend(e)} className="chat-input-form">
-              <textarea
-                value={inputValue}
-                onChange={e => setInputValue(e.target.value)}
-                placeholder="Type your message..."
-                disabled={streaming}
-                rows={3}
-              />
-              <button type="submit" disabled={streaming || !inputValue.trim()}>
-                {streaming ? 'Streaming...' : 'Send'}
-              </button>
-            </form>
-          </>
-        ) : (
-          <div className="chat-placeholder">
-            <h3>No conversation selected</h3>
-            <p>Create a new chat to start.</p>
+      )}
+
+      <div className="chat-messages">
+        {(!currentChat || (currentChat.messages || []).length === 0) && (
+          <div className="chat-welcome">
+            <h2>Ready when you are</h2>
+            <p className="muted">Send a message to start a new conversation with {modelName || 'the loaded model'}.</p>
           </div>
         )}
+        {(currentChat?.messages || []).map((msg, idx) => (
+          <div key={idx} className={`message ${msg.role}`}>
+            <div className="message-role">{msg.role === 'user' ? 'You' : msg.role === 'assistant' ? 'Assistant' : msg.role}</div>
+            <div className="message-content">
+              <ReactMarkdown>{msg.content}</ReactMarkdown>
+            </div>
+          </div>
+        ))}
+        {streaming && (
+          <div className="message assistant streaming">
+            <div className="message-role">Assistant</div>
+            <div className="message-content"><span className="cursor">▌</span></div>
+          </div>
+        )}
+        <div ref={messagesEndRef} />
       </div>
-      {error && <div className="error">{error}</div>}
+
+      <div className="composer-wrapper">{composer}</div>
     </div>
   );
 }

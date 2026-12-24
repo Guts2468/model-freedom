@@ -2,7 +2,11 @@ import { useState, useEffect } from 'react';
 import { api } from '../api/client';
 import type { FileEntry } from '../types';
 
-export function FileBrowser() {
+interface FileBrowserProps {
+  onSettingsChanged?: () => void;
+}
+
+export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   const [settings, setSettings] = useState<any>(null);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -83,7 +87,9 @@ export function FileBrowser() {
     const newEnabled = !writeEnabled;
     setWriteEnabled(newEnabled);
     try {
-      await api.updateSettings({ file_tools_enabled: newEnabled });
+      const updated = await api.updateSettings({ file_tools_enabled: newEnabled });
+      setSettings(updated);
+      onSettingsChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Toggle failed');
     }
@@ -91,7 +97,9 @@ export function FileBrowser() {
 
   const handleEnableTools = async () => {
     try {
-      await api.updateSettings({ file_tools_enabled: true });
+      const updated = await api.updateSettings({ file_tools_enabled: true });
+      setSettings(updated);
+      onSettingsChanged?.();
       const data = await api.settings();
       setSettings(data);
       const roots = await api.scanRoots();
