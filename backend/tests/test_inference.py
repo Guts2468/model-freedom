@@ -44,8 +44,11 @@ def reset_fake():
 
 
 def test_status_reports_backend_unavailable(monkeypatch) -> None:
+    from app.providers.base import ServingBackend
+
     monkeypatch.setattr(inference, "llama_cpp", None)
     manager = InferenceManager()
+    manager.backend = ServingBackend.llama_cpp_inprocess
 
     status = manager.status()
 

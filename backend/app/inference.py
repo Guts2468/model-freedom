@@ -26,7 +26,7 @@ class InferenceManager:
     def __init__(self, log_dir: Path | None = None) -> None:
         self.log_dir = log_dir
         self.provider: Any = None
-        self.backend = ServingBackend.llama_cpp_inprocess
+        self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
@@ -70,7 +70,7 @@ class InferenceManager:
         self.model_path = None
         self.parameters = {}
         self.adapters = []
-        self.backend = ServingBackend.llama_cpp_inprocess
+        self.backend = ServingBackend.llama_server
         return self.status()
 
     @staticmethod
