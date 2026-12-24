@@ -8,8 +8,21 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app import file_tools
-from app.discovery import detect_format, parse_gguf_metadata, parse_safetensors_metadata, scan_roots
-from app.resources import gpu_status, llama_server_status
+from app.discovery import (
+    detect_format,
+    model_load_roots,
+    parse_gguf_metadata,
+    parse_safetensors_metadata,
+    prepare_auto_discovery,
+    scan_roots,
+)
+from app.hub import (
+    DownloadManager,
+    fetch_repo_variants,
+    load_recommended_catalog,
+    validate_repo_id,
+)
+from app.resources import device_status, gpu_status, llama_server_status, managed_models_dir, ram_status, vram_status
 from app.store import Store
 
 
@@ -44,11 +57,17 @@ class RegisterModelRequest(BaseModel):
 class HubDownloadRequest(BaseModel):
     repo_id: str
     filename: str
-    destination: str
+    destination: str | None = None
 
 
 def create_core_router(store: Store) -> APIRouter:
     router = APIRouter(prefix="/api")
+
+    def model_file_roots() -> list[str]:
+        return model_load_roots(
+            store.list_scan_roots(),
+            list(store.get_setting("auto_model_dirs", []) or []),
+        )
 
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -58,6 +77,10 @@ def create_core_router(store: Store) -> APIRouter:
         database_path = Path(request.app.state.database_path)
         llama = llama_server_status()
         gpu = gpu_status()
+        ram = ram_status()
+        vram = vram_status()
+        auto_dirs = list(store.get_setting("auto_model_dirs", []) or [])
+        managed = str(managed_models_dir(database_path))
         return {
             "status": "ok",
             "local_only": True,
@@ -66,10 +89,14 @@ def create_core_router(store: Store) -> APIRouter:
             "database_path": str(database_path),
             "data_dir": str(database_path.parent),
             "scan_roots": roots,
+            "auto_model_dirs": auto_dirs,
+            "managed_models_dir": managed,
             "model_count": len(models),
             "setup_complete": bool(store.get_setting("setup_complete", False)),
             "llama_server": llama,
             "gpu": gpu,
+            "ram": ram,
+            "vram": vram,
             "inference": {
                 "backend_available": inference["backend_available"],
                 "loaded": inference["loaded"],
@@ -78,6 +105,10 @@ def create_core_router(store: Store) -> APIRouter:
                 "gpu": gpu,
             },
         }
+
+    @router.get("/device")
+    def device() -> dict[str, Any]:
+        return device_status()
 
     @router.get("/settings")
     def get_settings() -> dict[str, Any]:
@@ -113,7 +144,8 @@ def create_core_router(store: Store) -> APIRouter:
         return {"roots": store.list_scan_roots()}
 
     @router.post("/scan")
-    def scan() -> dict[str, Any]:
+    def scan(request: Request) -> dict[str, Any]:
+        prepare_auto_discovery(store, request.app.state.database_path)
         found = scan_roots(store.list_scan_roots(), store)
         return {"found": found, "total": len(store.list_models())}
 
@@ -131,7 +163,7 @@ def create_core_router(store: Store) -> APIRouter:
         fmt = detect_format(path)
         if fmt is None:
             raise HTTPException(status_code=400, detail="Unsupported model format")
-        parent = str(path.resolve().parent)
+        parent = str(path.expanduser().resolve().parent)
         if parent not in store.list_scan_roots():
             store.add_scan_root(parent)
         metadata: dict[str, Any] = {}
@@ -197,7 +229,7 @@ def create_core_router(store: Store) -> APIRouter:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="confirm=true required to delete the file")
         try:
-            path = file_tools.ensure_within_roots(Path(payload.path), store.list_scan_roots())
+            path = file_tools.ensure_within_roots(Path(payload.path), model_file_roots())
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         model = next(
@@ -214,7 +246,7 @@ def create_core_router(store: Store) -> APIRouter:
     @router.post("/models/verify")
     def verify_model(payload: VerifyModelRequest) -> dict[str, Any]:
         try:
-            path = file_tools.ensure_within_roots(Path(payload.path), store.list_scan_roots())
+            path = file_tools.ensure_within_roots(Path(payload.path), model_file_roots())
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         if not path.is_file():
@@ -227,10 +259,43 @@ def create_core_router(store: Store) -> APIRouter:
         store.set_checksum(str(path), "sha256", value)
         return {"path": str(path), "algorithm": "sha256", "sha256": value}
 
-    @router.get("/hub/search")
-    def hub_search(query: str, limit: int = 20) -> dict[str, Any]:
+    def require_hf_opt_in() -> None:
         if not bool(store.get_setting("hf_opt_in", False)):
             raise HTTPException(status_code=403, detail="Hugging Face access is disabled")
+
+    def downloads(request: Request) -> DownloadManager:
+        manager = getattr(request.app.state, "downloads", None)
+        if manager is None:
+            manager = DownloadManager()
+            request.app.state.downloads = manager
+        return manager
+
+    def resolve_download_target(request: Request, filename: str, destination: str | None) -> Path:
+        managed = managed_models_dir(request.app.state.database_path)
+        if not destination:
+            target = (managed / filename).resolve()
+            managed_resolved = managed.resolve()
+            if managed_resolved not in target.parents and target != managed_resolved:
+                raise HTTPException(status_code=400, detail="Invalid managed download path")
+            return target
+        dest_root = Path(destination).expanduser()
+        if dest_root.resolve() == managed.resolve():
+            target = (managed / filename).resolve()
+            if managed.resolve() not in target.parents:
+                raise HTTPException(status_code=400, detail="Invalid managed download path")
+            return target
+        try:
+            return file_tools.ensure_within_roots(dest_root / filename, store.list_scan_roots())
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @router.get("/hub/recommended")
+    def hub_recommended() -> dict[str, Any]:
+        return {"models": load_recommended_catalog()}
+
+    @router.get("/hub/search")
+    def hub_search(query: str, limit: int = 20) -> dict[str, Any]:
+        require_hf_opt_in()
         response = httpx.get(
             "https://huggingface.co/api/models",
             params={"search": query, "limit": max(1, min(limit, 100))},
@@ -253,33 +318,63 @@ def create_core_router(store: Store) -> APIRouter:
         ]
         return {"models": models}
 
-    @router.post("/hub/download")
-    def hub_download(payload: HubDownloadRequest) -> dict[str, Any]:
-        if not bool(store.get_setting("hf_opt_in", False)):
-            raise HTTPException(status_code=403, detail="Hugging Face access is disabled")
-        if not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*",
-            payload.repo_id,
-        ):
-            raise HTTPException(status_code=400, detail="Invalid repository id")
-        if not payload.filename or Path(payload.filename).name != payload.filename:
-            raise HTTPException(status_code=400, detail="Invalid filename")
+    @router.get("/hub/repo/{repo_id:path}/variants")
+    def hub_variants(repo_id: str) -> dict[str, Any]:
+        require_hf_opt_in()
         try:
-            target = file_tools.ensure_within_roots(
-                Path(payload.destination) / payload.filename,
-                store.list_scan_roots(),
-            )
+            validate_repo_id(repo_id)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        url = f"https://huggingface.co/{payload.repo_id}/resolve/main/{payload.filename}"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        written = 0
-        with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
-            if response.status_code != 200:
-                raise HTTPException(status_code=502, detail="Hugging Face download failed")
-            with target.open("wb") as handle:
-                for chunk in response.iter_bytes(chunk_size=1024 * 1024):
-                    written += handle.write(chunk)
-        return {"path": str(target), "size_bytes": written}
+        try:
+            return fetch_repo_variants(repo_id)
+        except RuntimeError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+    @router.post("/hub/download")
+    def hub_download(payload: HubDownloadRequest, request: Request) -> dict[str, Any]:
+        require_hf_opt_in()
+        try:
+            validate_repo_id(payload.repo_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        relative = Path(payload.filename)
+        if (
+            not payload.filename
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or not payload.filename.lower().endswith(".gguf")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        target = resolve_download_target(request, payload.filename, payload.destination)
+
+        def index_downloaded(path: Path) -> None:
+            scan_roots([str(path.parent)], store)
+
+        try:
+            job = downloads(request).start(
+                repo_id=payload.repo_id,
+                filename=payload.filename,
+                target=target,
+                on_complete=index_downloaded,
+            )
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return job
+
+    @router.get("/hub/downloads/{job_id}")
+    def hub_download_status(job_id: str, request: Request) -> dict[str, Any]:
+        job = downloads(request).snapshot(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Download job not found")
+        job.pop("cancel_requested", None)
+        return job
+
+    @router.post("/hub/downloads/{job_id}/cancel")
+    def hub_download_cancel(job_id: str, request: Request) -> dict[str, Any]:
+        job = downloads(request).cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Download job not found")
+        job.pop("cancel_requested", None)
+        return job
 
     return router

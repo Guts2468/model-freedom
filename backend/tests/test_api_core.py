@@ -44,7 +44,7 @@ def test_settings_default_to_local_and_opt_in_disabled(tmp_path: Path) -> None:
 def test_scan_endpoint_indexes_models_and_delete_removes_one(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     models_dir = tmp_path / "models"
-    models_dir.mkdir()
+    models_dir.mkdir(exist_ok=True)
     write_safetensors(models_dir / "tiny.safetensors")
 
     added = client.post("/api/scan-roots", json={"path": str(models_dir)})

@@ -12,6 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.discovery import prepare_auto_discovery
+from app.hub import DownloadManager
 from app.inference import InferenceManager
 from app.resources import bundle_root, default_db_path, frontend_dist, prepare_database
 from app.routers.adapters import create_adapters_router
@@ -77,6 +79,8 @@ def create_app(
     app.state.inference = InferenceManager(log_dir=database_path.parent / "logs")
     app.state.last_bench = None
     app.state.last_refusals = None
+    app.state.downloads = DownloadManager()
+    prepare_auto_discovery(store, database_path)
 
     origins = [
         "http://127.0.0.1:5173",
@@ -121,4 +125,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app() if "pytest" not in sys.modules else None

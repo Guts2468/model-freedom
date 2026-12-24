@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import file_tools
+from app.discovery import model_load_roots
 from app.inference import InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters, LoraAdapter
@@ -58,9 +59,13 @@ def create_inference_router() -> APIRouter:
                 status_code=403,
                 detail="vLLM is opt-in only. Enable vllm_opt_in in settings; quantized weights are required on 16 GB VRAM.",
             )
+        load_roots = model_load_roots(
+            store.list_scan_roots(),
+            list(store.get_setting("auto_model_dirs", []) or []),
+        )
         try:
             if selected != ServingBackend.vllm_http:
-                file_tools.ensure_within_roots(Path(payload.model_path), store.list_scan_roots())
+                file_tools.ensure_within_roots(Path(payload.model_path), load_roots)
             for adapter in payload.loras:
                 if adapter.enabled:
                     file_tools.ensure_within_roots(Path(adapter.path), store.list_scan_roots())

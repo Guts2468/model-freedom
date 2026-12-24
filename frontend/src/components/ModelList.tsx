@@ -11,10 +11,6 @@ interface ModelListProps {
 export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelListProps) {
   const handleScan = async () => {
     try {
-      const rootsResponse = await api.scanRoots();
-      if (rootsResponse.roots.length === 0) {
-        return;
-      }
       await api.scan();
       onChanged();
     } catch (e) {

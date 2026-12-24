@@ -6,9 +6,11 @@ import { FileBrowser } from './components/FileBrowser';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ProfileManager } from './components/ProfileManager';
 import { BenchPanel } from './components/BenchPanel';
-import { SetupWizard } from './components/SetupWizard';
+import { ModelHub } from './components/ModelHub';
+import { ModelPicker } from './components/ModelPicker';
+import { StatusBanner } from './components/StatusBanner';
 import { api } from './api/client';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter } from './types';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings } from './types';
 
 const DEFAULT_CONFIG: EditorState = {
   n_ctx: 4096,
@@ -97,24 +99,26 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
   const [showSettings, setShowSettings] = useState(false);
-  const [activeTab, setActiveTab] = useState<'chat' | 'files' | 'profiles' | 'bench'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'hub' | 'files' | 'profiles' | 'bench' | 'advanced'>('chat');
   const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showSetup, setShowSetup] = useState(false);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
 
   useEffect(() => {
     fetchModels();
     fetchInferenceStatus();
-    checkSetup();
+    void refreshRuntime();
   }, []);
 
-  const checkSetup = async () => {
+  const refreshRuntime = async () => {
     try {
-      const settings = await api.settings();
-      setShowSetup(!settings.setup_complete);
+      const [healthData, settingsData] = await Promise.all([api.health(), api.settings()]);
+      setHealth(healthData);
+      setSettings(settingsData);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to check setup status');
+      setError(e instanceof Error ? e.message : 'Failed to load runtime status');
     }
   };
 
@@ -197,46 +201,87 @@ export default function App() {
       <header className="app-header">
         <h1>Model Freedom</h1>
         <div className="header-controls">
+          <ModelPicker
+            models={models}
+            selectedPath={selectedModel?.path}
+            settings={settings}
+            loadedPath={inferenceStatus.model_path}
+            loading={loading}
+            onSelect={handleModelSelect}
+            onLoad={() => void handleLoadModel()}
+            onRefresh={async () => {
+              await fetchModels();
+              await refreshRuntime();
+            }}
+            onOpenHub={() => setActiveTab('hub')}
+            onSettingsChanged={refreshRuntime}
+          />
           <span className={"inference-status " + inferenceStatusClass}>
             {inferenceStatusText}
           </span>
           {inferenceStatus.loaded && (
-            <span className="model-loaded">📦 {inferenceStatus.model_path?.split('/').pop()}</span>
+            <span className="model-loaded">📦 {selectedModel?.name || inferenceStatus.model_path?.split('/').pop()}</span>
+          )}
+          {inferenceStatus.loaded && (
+            <button className="danger" onClick={() => void handleUnloadModel()} disabled={loading}>Unload</button>
           )}
           <button onClick={() => setShowSettings(true)}>⚙ Settings</button>
         </div>
       </header>
+      <StatusBanner health={health} modelCount={models.length} />
 
-      <main className="app-main">
-        <aside className="sidebar">
-          <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
-        </aside>
-
+      <main className="app-main chat-first">
         <div className="content">
-          <ModelConfigEditor
-            model={selectedModel}
-            config={config}
-            onConfigChange={setConfig}
-          />
-
-          <div className="model-actions">
-            {inferenceStatus.loaded ? (
-              <button onClick={handleUnloadModel} className="danger">Unload Model</button>
-            ) : (
-              <button onClick={handleLoadModel} disabled={!(config.model_path.trim() || selectedModel) || loading} className="primary">
-                {loading ? 'Loading...' : 'Load Model'}
-              </button>
-            )}
-          </div>
-
           <div className="tab-bar">
             <button className={activeTab === 'chat' ? 'active' : ''} onClick={() => setActiveTab('chat')}>Chat</button>
+            <button className={activeTab === 'hub' ? 'active' : ''} onClick={() => setActiveTab('hub')}>Model hub</button>
             <button className={activeTab === 'files' ? 'active' : ''} onClick={() => setActiveTab('files')}>Files</button>
             <button className={activeTab === 'profiles' ? 'active' : ''} onClick={() => setActiveTab('profiles')}>Profiles</button>
             <button className={activeTab === 'bench' ? 'active' : ''} onClick={() => setActiveTab('bench')}>Bench</button>
+            <button className={activeTab === 'advanced' ? 'active' : ''} onClick={() => setActiveTab('advanced')}>Advanced</button>
           </div>
 
           <div className="tab-content">
+            <div hidden={activeTab !== 'hub'}>
+              <ModelHub
+                settings={settings}
+                llamaAvailable={!!health?.llama_server?.available}
+                parameters={editorToParams(config)}
+                onSettingsChanged={refreshRuntime}
+                onLoaded={async () => {
+                  await fetchInferenceStatus();
+                  await fetchModels();
+                }}
+                onOpenChat={() => setActiveTab('chat')}
+                onSelectPath={path => {
+                  const match = models.find(model => model.path === path);
+                  if (match) {
+                    handleModelSelect(match);
+                  } else {
+                    setConfig(prev => ({ ...prev, model_path: path }));
+                  }
+                }}
+              />
+            </div>
+            {activeTab === 'advanced' && (
+              <div className="advanced-panel">
+                <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
+                <ModelConfigEditor
+                  model={selectedModel}
+                  config={config}
+                  onConfigChange={setConfig}
+                />
+                <div className="model-actions">
+                  {inferenceStatus.loaded ? (
+                    <button onClick={handleUnloadModel} className="danger">Unload Model</button>
+                  ) : (
+                    <button onClick={handleLoadModel} disabled={!(config.model_path.trim() || selectedModel) || loading} className="primary">
+                      {loading ? 'Loading...' : 'Load Model'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {activeTab === 'chat' && (
               <ChatInterface
                 modelPath={inferenceStatus.model_path}
@@ -267,19 +312,8 @@ export default function App() {
         </div>
       </main>
 
-      {showSetup && (
-        <SetupWizard
-          onComplete={modelPath => {
-            setShowSetup(false);
-            if (modelPath) {
-              setConfig(prev => ({ ...prev, model_path: modelPath }));
-            }
-            void fetchModels();
-          }}
-        />
-      )}
       {showSettings && (
-        <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); }} />
+        <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
       )}
       {error && <div className="error-banner">{error}</div>}
     </div>

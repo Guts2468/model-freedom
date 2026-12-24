@@ -48,7 +48,7 @@ def icon_path() -> Path:
 
 
 def repo_data_dir() -> Path:
-    return source_root() / "data"
+    return (source_root() / "data").resolve()
 
 
 def user_data_dir() -> Path:
@@ -131,24 +131,146 @@ def prepare_database(db_path: str | Path | None = None) -> Path:
     return path
 
 
-def gpu_status() -> dict[str, Any]:
-    nvidia_smi = shutil.which("nvidia-smi")
-    if nvidia_smi:
+def parse_meminfo(text: str) -> dict[str, int | None]:
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        parts = raw.strip().split()
+        if not parts:
+            continue
         try:
-            output = subprocess.check_output(
-                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                timeout=2,
-                text=True,
-                stderr=subprocess.STDOUT,
-            )
-            name = output.strip().splitlines()[0] if output.strip() else "NVIDIA GPU"
-            return {"available": True, "name": name, "detail": name}
-        except (OSError, subprocess.SubprocessError) as error:
-            return {"available": False, "name": None, "detail": f"nvidia-smi failed: {error}"}
+            amount = int(parts[0])
+        except ValueError:
+            continue
+        unit = parts[1].lower() if len(parts) > 1 else "kb"
+        multiplier = 1024 if unit in {"kb", "kib"} else 1
+        values[key.strip()] = amount * multiplier
+    total = values.get("MemTotal")
+    available = values.get("MemAvailable", values.get("MemFree"))
+    return {"total_bytes": total, "available_bytes": available}
+
+
+def parse_nvidia_smi_memory(text: str) -> dict[str, Any]:
+    line = next((item.strip() for item in text.splitlines() if item.strip()), "")
+    if not line:
+        return {
+            "available": False,
+            "name": None,
+            "total_bytes": None,
+            "free_bytes": None,
+            "detail": "nvidia-smi returned no GPU rows",
+        }
+    parts = [part.strip() for part in line.split(",")]
+    name = parts[0] if parts else "NVIDIA GPU"
+    total_bytes = _mib_to_bytes(parts[1]) if len(parts) > 1 else None
+    free_bytes = _mib_to_bytes(parts[2]) if len(parts) > 2 else None
+    return {
+        "available": True,
+        "name": name,
+        "total_bytes": total_bytes,
+        "free_bytes": free_bytes,
+        "detail": name,
+    }
+
+
+def _mib_to_bytes(raw: str) -> int | None:
+    cleaned = raw.strip().lower().replace("mib", "").replace("mb", "").strip()
+    if not cleaned or cleaned in {"n/a", "[n/a]"}:
+        return None
+    try:
+        return int(float(cleaned) * 1024 * 1024)
+    except ValueError:
+        return None
+
+
+def ram_status() -> dict[str, int | None]:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            return parse_meminfo(meminfo.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        total_pages = os.sysconf("SC_PHYS_PAGES")
+        avail_pages = os.sysconf("SC_AVPHYS_PAGES")
+        return {
+            "total_bytes": int(page_size * total_pages),
+            "available_bytes": int(page_size * avail_pages),
+        }
+    except (ValueError, OSError, AttributeError):
+        return {"total_bytes": None, "available_bytes": None}
+
+
+def vram_status() -> dict[str, Any]:
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return {
+            "available": False,
+            "name": None,
+            "total_bytes": None,
+            "free_bytes": None,
+            "detail": "nvidia-smi is not available",
+        }
+    try:
+        output = subprocess.check_output(
+            [
+                nvidia_smi,
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=2,
+            text=True,
+            stderr=subprocess.STDOUT,
+        )
+        return parse_nvidia_smi_memory(output)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {
+            "available": False,
+            "name": None,
+            "total_bytes": None,
+            "free_bytes": None,
+            "detail": f"nvidia-smi failed: {error}",
+        }
+
+
+def device_status() -> dict[str, Any]:
+    return {
+        "ram": ram_status(),
+        "vram": vram_status(),
+        "gpu": gpu_status(),
+    }
+
+
+def gpu_status() -> dict[str, Any]:
+    vram = vram_status()
+    if vram.get("available"):
+        name = vram.get("name") or "NVIDIA GPU"
+        return {
+            "available": True,
+            "name": name,
+            "detail": name,
+            "memory_total_bytes": vram.get("total_bytes"),
+            "memory_free_bytes": vram.get("free_bytes"),
+        }
     drm = Path("/dev/dri")
     if drm.is_dir() and any(drm.iterdir()):
         return {"available": True, "name": "DRM GPU", "detail": "/dev/dri is present"}
-    return {"available": False, "name": None, "detail": "No GPU detected"}
+    return {"available": False, "name": None, "detail": vram.get("detail") or "No GPU detected"}
+
+
+def managed_models_dir(database_path: str | Path | None = None) -> Path:
+    if database_path is not None:
+        root = Path(database_path).expanduser().resolve().parent
+    elif use_user_data_dir():
+        root = user_data_dir()
+    else:
+        root = repo_data_dir()
+    path = root / "models"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def llama_server_status() -> dict[str, Any]:

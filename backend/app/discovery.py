@@ -1,4 +1,5 @@
 import json
+import re
 import struct
 from pathlib import Path
 from typing import Any, Protocol
@@ -178,7 +179,66 @@ def _normalize_metadata(fmt: str, metadata: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def scan_roots(roots: list[str], store: ModelStore) -> int:
+QUANT_PATTERN = (
+    r"(?:UD-)?"
+    r"(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|F16|F32|BF16|FP16|FP32)"
+)
+
+
+def parse_quantization_from_name(filename: str) -> str | None:
+    match = re.search(QUANT_PATTERN, Path(filename).stem, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    token = match.group(0)
+    if token.upper().startswith("UD-"):
+        return "UD-" + token[3:].upper()
+    return token.upper()
+
+
+def default_auto_model_dirs(database_path: str | Path) -> list[str]:
+    from app.resources import managed_models_dir, repo_data_dir
+
+    candidates = [
+        managed_models_dir(database_path),
+        Path.home() / ".cache" / "huggingface" / "hub",
+        Path.home() / "models",
+        repo_data_dir() / "models",
+    ]
+    unique: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        resolved = str(Path(candidate).expanduser().resolve())
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(resolved)
+    return unique
+
+
+def model_load_roots(scan_root_list: list[str], auto_model_dirs: list[str]) -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+    for item in [*scan_root_list, *auto_model_dirs]:
+        if item in seen:
+            continue
+        seen.add(item)
+        roots.append(item)
+    return roots
+
+
+def prepare_auto_discovery(store: Any, database_path: str | Path) -> list[str]:
+    dirs = default_auto_model_dirs(database_path)
+    setter = getattr(store, "set_setting", None)
+    if callable(setter):
+        setter("auto_model_dirs", dirs)
+    hf_hub = str((Path.home() / ".cache" / "huggingface" / "hub").expanduser().resolve())
+    for directory in dirs:
+        gguf_only = Path(directory).resolve() == Path(hf_hub)
+        scan_roots([directory], store, gguf_only=gguf_only)
+    return dirs
+
+
+def scan_roots(roots: list[str], store: ModelStore, gguf_only: bool = False) -> int:
     found = 0
     for root in roots:
         root_path = Path(root).expanduser()
@@ -191,6 +251,19 @@ def scan_roots(roots: list[str], store: ModelStore) -> int:
                 fmt = detect_format(path)
                 if fmt is None:
                     continue
+                if gguf_only and fmt != "gguf":
+                    continue
+                if ".no_exist" in path.parts:
+                    continue
+                lowered = path.name.lower()
+                if gguf_only and (
+                    lowered.startswith("mmproj")
+                    or lowered.startswith("mtp-")
+                    or "lora" in lowered
+                ):
+                    continue
+                if path.name.endswith(".part"):
+                    continue
                 metadata: dict[str, Any] = {}
                 if fmt == "gguf":
                     metadata = parse_gguf_metadata(path)
@@ -199,14 +272,24 @@ def scan_roots(roots: list[str], store: ModelStore) -> int:
                 elif fmt == "safetensors":
                     metadata = parse_safetensors_metadata(path)
                 stat = path.stat()
+                normalized = _normalize_metadata(fmt, metadata)
+                filename_quant = parse_quantization_from_name(path.name)
+                if filename_quant and not isinstance(normalized.get("quantization"), str):
+                    normalized["quantization"] = filename_quant
+                # HF hub cache stores models as snapshot symlinks into blobs/<sha>;
+                # keep the snapshot path so the model shows its real filename.
+                if gguf_only and path.is_symlink():
+                    record_path = str(path.absolute())
+                else:
+                    record_path = str(path.resolve())
                 store.upsert_model(
                     {
-                        "path": str(path.resolve()),
+                        "path": record_path,
                         "name": path.name,
                         "format": fmt,
                         "size_bytes": stat.st_size,
                         "modified_at": stat.st_mtime,
-                        "metadata": _normalize_metadata(fmt, metadata),
+                        "metadata": normalized,
                     }
                 )
                 found += 1

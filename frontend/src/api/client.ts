@@ -19,6 +19,7 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
+  device: () => request<import('../types').DeviceStatus>('/device'),
   settings: () => request<import('../types').Settings>('/settings'),
   updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean; setup_complete?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
 
@@ -92,7 +93,15 @@ export const api = {
   },
 
   hf: {
-    search: (query: string) => request<{ models: any[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
-    download: (repoId: string, filename: string, destination: string) => request<{ path: string; size_bytes: number }>('/hub/download', { method: 'POST', body: JSON.stringify({ repo_id: repoId, filename, destination }) }),
+    search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
+    recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
+    variants: (repoId: string) => request<{ repo_id: string; variants: import('../types').HubVariant[] }>(`/hub/repo/${repoId}/variants`),
+    download: (repoId: string, filename: string, destination?: string) =>
+      request<import('../types').DownloadJob>('/hub/download', {
+        method: 'POST',
+        body: JSON.stringify({ repo_id: repoId, filename, destination }),
+      }),
+    downloadStatus: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`),
+    cancelDownload: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}/cancel`, { method: 'POST' }),
   },
 };

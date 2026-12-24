@@ -1,0 +1,32 @@
+[
+  {
+    "repo_id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    "display_name": "Qwen2.5 0.5B Instruct",
+    "description": "Tiny instruct model for CPU or low-memory machines.",
+    "param_size": "0.5B"
+  },
+  {
+    "repo_id": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+    "display_name": "Llama 3.2 1B Instruct",
+    "description": "Small Llama instruct GGUF with several quantization variants.",
+    "param_size": "1B"
+  },
+  {
+    "repo_id": "bartowski/Llama-3.2-3B-Instruct-GGUF",
+    "display_name": "Llama 3.2 3B Instruct",
+    "description": "Compact Llama instruct model that fits many consumer GPUs at Q4.",
+    "param_size": "3B"
+  },
+  {
+    "repo_id": "Qwen/Qwen2.5-7B-Instruct-GGUF",
+    "display_name": "Qwen2.5 7B Instruct",
+    "description": "General-purpose 7B instruct model; pick a quant that fits device memory.",
+    "param_size": "7B"
+  },
+  {
+    "repo_id": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+    "display_name": "Mistral 7B Instruct v0.3",
+    "description": "Widely used 7B instruct GGUF family.",
+    "param_size": "7B"
+  }
+]

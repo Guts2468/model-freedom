@@ -130,6 +130,8 @@ export interface HealthStatus {
   database_path?: string;
   data_dir?: string;
   scan_roots?: string[];
+  auto_model_dirs?: string[];
+  managed_models_dir?: string;
   model_count?: number;
   setup_complete?: boolean;
   llama_server?: {
@@ -141,7 +143,11 @@ export interface HealthStatus {
     available: boolean;
     name: string | null;
     detail: string;
+    memory_total_bytes?: number | null;
+    memory_free_bytes?: number | null;
   };
+  ram?: MemoryStats;
+  vram?: VramStats;
   inference: {
     backend_available: boolean;
     loaded: boolean;
@@ -208,4 +214,52 @@ export interface RefusalResult {
   examples: Array<{ id: string; prompt: string; reason: string | null; response: string }>;
   model_path: string;
   model_hash: string;
+}
+
+export interface MemoryStats {
+  total_bytes: number | null;
+  available_bytes: number | null;
+}
+
+export interface VramStats {
+  available: boolean;
+  name: string | null;
+  total_bytes: number | null;
+  free_bytes: number | null;
+  detail: string;
+}
+
+export interface DeviceStatus {
+  ram: MemoryStats;
+  vram: VramStats;
+  gpu: HealthStatus['gpu'];
+}
+
+export type FitHint = 'fits' | 'tight' | 'too-large';
+
+export interface HubVariant {
+  filename: string;
+  size_bytes: number;
+  quantization: string | null;
+  fit: FitHint;
+}
+
+export interface RecommendedModel {
+  repo_id: string;
+  display_name: string;
+  description: string;
+  param_size: string;
+}
+
+export type DownloadJobStatus = 'queued' | 'running' | 'complete' | 'error' | 'cancelled';
+
+export interface DownloadJob {
+  job_id: string;
+  status: DownloadJobStatus;
+  repo_id: string;
+  filename: string;
+  path: string;
+  bytes_downloaded: number;
+  total_bytes: number | null;
+  error: string | null;
 }

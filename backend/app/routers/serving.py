@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app import file_tools
+from app.discovery import model_load_roots
 from app.inference import InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters
@@ -71,8 +72,12 @@ def create_serving_router(store: Store) -> APIRouter:
 
         loras: list[dict[str, Any]] = []
         try:
+            load_roots = model_load_roots(
+                store.list_scan_roots(),
+                list(store.get_setting("auto_model_dirs", []) or []),
+            )
             if selected != ServingBackend.vllm_http:
-                file_tools.ensure_within_roots(Path(profile["base_model"]), store.list_scan_roots())
+                file_tools.ensure_within_roots(Path(profile["base_model"]), load_roots)
             for adapter in profile.get("adapter_slots") or []:
                 item = dict(adapter)
                 if not item.get("path"):
