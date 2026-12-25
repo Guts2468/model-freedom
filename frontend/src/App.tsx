@@ -11,9 +11,10 @@ import { ModelPicker } from './components/ModelPicker';
 import { StatusBanner } from './components/StatusBanner';
 import { AdapterManager } from './components/AdapterManager';
 import { RefusalChip } from './components/RefusalChip';
+import { SkillsPanel } from './components/SkillsPanel';
 import { useChat } from './hooks/useChat';
 import { api } from './api/client';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult } from './types';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord } from './types';
 
 const DEFAULT_CONFIG: EditorState = {
   n_ctx: 4096,
@@ -39,7 +40,7 @@ const DEFAULT_CONFIG: EditorState = {
   port: 18081,
 };
 
-type Tab = 'chat' | 'hub' | 'library' | 'adapters' | 'files' | 'bench' | 'profiles';
+type Tab = 'chat' | 'hub' | 'library' | 'adapters' | 'files' | 'bench' | 'profiles' | 'skills';
 
 const TAB_TITLES: Record<Tab, string> = {
   chat: 'Chat',
@@ -49,6 +50,7 @@ const TAB_TITLES: Record<Tab, string> = {
   files: 'Files',
   bench: 'Bench',
   profiles: 'Profiles',
+  skills: 'Skills & Hooks',
 };
 
 function editorToParams(editor: EditorState): InferenceParameters {
@@ -123,6 +125,14 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [refusalResult, setRefusalResult] = useState<RefusalResult | null>(null);
   const [inventoryAdapters, setInventoryAdapters] = useState<LoRAAdapter[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const [expandedProjects, setExpandedProjects] = useState<number[]>([]);
+  const [showNewProject, setShowNewProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const chat = useChat();
 
   useEffect(() => {
@@ -130,9 +140,27 @@ export default function App() {
     fetchInferenceStatus();
     void refreshRuntime();
     api.adapters.list().then(setInventoryAdapters).catch(() => {});
+    api.projects.list().then(setProjects).catch(() => {});
+    api.skills.list().then(setSkills).catch(() => {});
     void chat.fetchChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    setSelectedSkills(chat.currentChat?.skills ?? []);
+    // Restore only when the conversation identity changes, not on each token.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat.currentChat?.id]);
+
+  const fetchSkills = async () => {
+    try {
+      const loaded = await api.skills.list();
+      setSkills(loaded);
+      setSelectedSkills(prev => prev.filter(id => loaded.some(skill => skill.id === id)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load skills');
+    }
+  };
 
   const refreshRuntime = async () => {
     try {
@@ -168,6 +196,23 @@ export default function App() {
   const handleModelSelect = (model: ModelRecord) => {
     setSelectedModel(model);
     setConfig(prev => ({ ...prev, model_path: model.path }));
+  };
+
+  const addAdapterToModel = (adapter: LoRAAdapter) => {
+    setConfig(prev => {
+      if (prev.lora_adapters.some(item => item.path === adapter.path)) {
+        return prev;
+      }
+      const scale = adapter.scale ?? adapter.alpha ?? 1;
+      return {
+        ...prev,
+        lora_adapters: [
+          ...prev.lora_adapters,
+          { ...adapter, enabled: true, alpha: scale, scale },
+        ],
+      };
+    });
+    setNotice(`Added "${adapter.name}" to the model config. Open Library and press Load Model to serve it with this adapter.`);
   };
 
   const handleLoadModel = async () => {
@@ -217,7 +262,67 @@ export default function App() {
 
   const handleNewChat = () => {
     setActiveTab('chat');
-    void chat.createChat('New chat');
+    setSelectedSkills([]);
+    void chat.createChat('New chat', selectedProjectId);
+  };
+
+  const createProject = async () => {
+    const name = newProjectName.trim();
+    if (!name) return;
+    try {
+      const project = await api.projects.create(name);
+      setProjects(prev => [...prev, project]);
+      setNewProjectName('');
+      setShowNewProject(false);
+      setExpandedProjects(prev => [...prev, project.id]);
+      setSelectedProjectId(project.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Create project failed');
+    }
+  };
+
+  const deleteProject = async (project: Project) => {
+    if (!window.confirm(`Delete project "${project.name}"? Its chats will move back to Recents.`)) return;
+    try {
+      await api.projects.remove(project.id);
+      setProjects(prev => prev.filter(item => item.id !== project.id));
+      setExpandedProjects(prev => prev.filter(id => id !== project.id));
+      if (selectedProjectId === project.id) setSelectedProjectId(null);
+      await chat.fetchChats();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Delete project failed');
+    }
+  };
+
+  const toggleProjectExpanded = (projectId: number) => {
+    setExpandedProjects(prev => (prev.includes(projectId) ? prev.filter(id => id !== projectId) : [...prev, projectId]));
+  };
+
+  const createChatInProject = async (project: Project) => {
+    setActiveTab('chat');
+    setSelectedSkills([]);
+    const created = await chat.createChat('New chat', project.id);
+    if (created) {
+      setExpandedProjects(prev => (prev.includes(project.id) ? prev : [...prev, project.id]));
+      setSelectedProjectId(project.id);
+    }
+  };
+
+  const openChatInProject = async (chatId: number, projectId: number | null) => {
+    setActiveTab('chat');
+    setSelectedProjectId(projectId);
+    const opened = await chat.openChat(chatId);
+    setSelectedSkills(opened?.skills ?? []);
+  };
+
+  const toggleSkill = (skillId: string) => {
+    const next = selectedSkills.includes(skillId)
+      ? selectedSkills.filter(id => id !== skillId)
+      : [...selectedSkills, skillId];
+    setSelectedSkills(next);
+    if (chat.currentChat) {
+      void chat.patchChat(chat.currentChat.id, { skills: next });
+    }
   };
 
   const toggleFileTools = async () => {
@@ -267,6 +372,7 @@ export default function App() {
     { id: 'files', label: 'Files', icon: '🗀' },
     { id: 'bench', label: 'Bench', icon: '◎' },
     { id: 'profiles', label: 'Profiles', icon: '❏' },
+    { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
   ];
 
   return (
@@ -290,15 +396,99 @@ export default function App() {
             </button>
           ))}
         </nav>
+        <div className="sidebar-projects">
+          <div className="sidebar-section-header">
+            <span className="sidebar-section-label">Projects</span>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => setShowNewProject(v => !v)}
+              title="New project"
+            >＋</button>
+          </div>
+          {showNewProject && (
+            <div className="new-project-row">
+              <input
+                value={newProjectName}
+                onChange={e => setNewProjectName(e.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    void createProject();
+                  }
+                  if (event.key === 'Escape') setShowNewProject(false);
+                }}
+                placeholder="Project name"
+                autoFocus
+              />
+              <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
+            </div>
+          )}
+          {projects.length === 0 && !showNewProject && (
+            <div className="muted recents-empty">＋ creates a project for grouping chats</div>
+          )}
+          {projects.map(project => {
+            const projectChats = chat.chats.filter(item => item.project_id === project.id);
+            const expanded = expandedProjects.includes(project.id);
+            return (
+              <div key={project.id} className="project-block">
+                <div className={`project-row ${selectedProjectId === project.id ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    className="project-name"
+                    onClick={() => {
+                      toggleProjectExpanded(project.id);
+                      setSelectedProjectId(selectedProjectId === project.id ? null : project.id);
+                    }}
+                    title="Select project and show its chats"
+                  >
+                    <span className="project-caret">{expanded ? '▾' : '▸'}</span>
+                    <span className="project-label">{project.name}</span>
+                    <span className="project-count">{projectChats.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title={`New chat in ${project.name}`}
+                    onClick={() => void createChatInProject(project)}
+                  >＋</button>
+                  <button
+                    type="button"
+                    className="mini-btn danger"
+                    title="Delete project"
+                    onClick={() => void deleteProject(project)}
+                  >×</button>
+                </div>
+                {expanded && (
+                  <div className="project-chats">
+                    {projectChats.length === 0 && (
+                      <div className="muted recents-empty">No chats yet</div>
+                    )}
+                    {[...projectChats].reverse().map(item => (
+                      <button
+                        type="button"
+                        key={item.id}
+                        className={`recent-item nested ${chat.currentChat?.id === item.id && activeTab === 'chat' ? 'active' : ''}`}
+                        onClick={() => void openChatInProject(item.id, project.id)}
+                      >
+                        <span className="recent-title">{item.title || 'Untitled'}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
         <div className="sidebar-section-label">Recents</div>
         <div className="recents">
-          {chat.chats.length === 0 && <div className="muted recents-empty">No conversations yet</div>}
-          {[...chat.chats].reverse().map(item => (
+          {chat.chats.filter(item => !item.project_id).length === 0 && <div className="muted recents-empty">No unassigned conversations</div>}
+          {[...chat.chats].filter(item => !item.project_id).reverse().map(item => (
             <button
               type="button"
               key={item.id}
               className={`recent-item ${chat.currentChat?.id === item.id && activeTab === 'chat' ? 'active' : ''}`}
-              onClick={() => { void chat.openChat(item.id); setActiveTab('chat'); }}
+              onClick={() => void openChatInProject(item.id, null)}
             >
               <span className="recent-title">{item.title || 'Untitled'}</span>
             </button>
@@ -354,6 +544,9 @@ export default function App() {
               onOpenAdapters={() => setActiveTab('adapters')}
               adapterCount={requestAdapters.length}
               onNewChat={handleNewChat}
+              skills={skills}
+              selectedSkills={selectedSkills}
+              onToggleSkill={toggleSkill}
             />
           )}
           {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
@@ -404,6 +597,8 @@ export default function App() {
                 backend={config.backend}
                 baseModel={selectedModel?.path || config.model_path}
                 onInventoryChanged={setInventoryAdapters}
+                onAddToModel={addAdapterToModel}
+                attachedPaths={config.lora_adapters.map(item => item.path)}
               />
             </div>
           )}
@@ -429,11 +624,27 @@ export default function App() {
               />
             </div>
           )}
+          {activeTab === 'skills' && (
+            <div className="panel-scroll">
+              <SkillsPanel
+                skills={skills}
+                onSkillsChanged={fetchSkills}
+                selectedSkills={selectedSkills}
+                onToggleSkill={toggleSkill}
+              />
+            </div>
+          )}
         </div>
       </main>
 
       {showSettings && (
         <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
+      )}
+      {notice && (
+        <div className="notice-banner">
+          {notice}
+          <button onClick={() => setNotice(null)}>×</button>
+        </div>
       )}
       {error && <div className="error-banner">{error}<button onClick={() => setError(null)}>×</button></div>}
     </div>

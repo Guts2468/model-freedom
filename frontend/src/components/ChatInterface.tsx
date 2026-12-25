@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { UseChatResult } from '../hooks/useChat';
-import type { ChatAdapterSelection, InferenceParameters } from '../types';
+import { pickDirectory, pickFiles } from '../desktopBridge';
+import type { ChatAdapterSelection, InferenceParameters, SkillRecord } from '../types';
 
 interface ChatInterfaceProps {
   chat: UseChatResult;
@@ -17,6 +18,9 @@ interface ChatInterfaceProps {
   onOpenAdapters: () => void;
   adapterCount: number;
   onNewChat: () => void;
+  skills?: SkillRecord[];
+  selectedSkills?: string[];
+  onToggleSkill?: (skillId: string) => void;
 }
 
 export function ChatInterface({
@@ -33,17 +37,29 @@ export function ChatInterface({
   onOpenAdapters,
   adapterCount,
   onNewChat,
+  skills = [],
+  selectedSkills = [],
+  onToggleSkill,
 }: ChatInterfaceProps) {
   const {
     currentChat,
     streaming,
+    activity,
+    runStatus,
+    pendingAttachments,
     sendMessage,
+    stopStreaming,
     exportChat,
     importChat,
+    attachPaths,
+    removeAttachment,
     error,
   } = chat;
   const [inputValue, setInputValue] = useState('');
   const [showTransfer, setShowTransfer] = useState(false);
+  const [showSkills, setShowSkills] = useState(false);
+  const [showPathInput, setShowPathInput] = useState(false);
+  const [manualPath, setManualPath] = useState('');
   const [importText, setImportText] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -55,7 +71,7 @@ export function ChatInterface({
     const content = inputValue.trim();
     if (!content || streaming || !loaded) return;
     setInputValue('');
-    const ok = await sendMessage(content, parameters, systemPrompt, adapters);
+    const ok = await sendMessage(content, parameters, systemPrompt, adapters, selectedSkills);
     if (!ok) {
       // Chat creation failed — restore the draft so the message is not lost.
       setInputValue(content);
@@ -72,6 +88,32 @@ export function ChatInterface({
       event.preventDefault();
       void submit();
     }
+  };
+
+  const handleAttachFiles = async () => {
+    const paths = await pickFiles();
+    if (paths.length) {
+      await attachPaths(paths);
+      return;
+    }
+    setShowPathInput(true);
+  };
+
+  const handleAttachFolder = async () => {
+    const path = await pickDirectory();
+    if (path) {
+      await attachPaths([path]);
+      return;
+    }
+    setShowPathInput(true);
+  };
+
+  const submitManualPath = async () => {
+    const path = manualPath.trim();
+    if (!path) return;
+    await attachPaths([path]);
+    setManualPath('');
+    setShowPathInput(false);
   };
 
   const handleExport = async () => {
@@ -96,8 +138,54 @@ export function ChatInterface({
     }
   };
 
+  const attachments = currentChat?.attachments || [];
+
   const composer = (
     <div className="composer">
+      {(attachments.length > 0 || pendingAttachments.length > 0) && (
+        <div className="attachment-chips">
+          <span className="attachment-chips-label">Context:</span>
+          {attachments.map(att => (
+            <span key={`saved-${att.id}`} className="attachment-chip">
+              {att.kind === 'folder' ? '📁' : '📄'} {att.name}
+              <button
+                type="button"
+                className="chip-remove"
+                title="Remove from chat context"
+                onClick={() => void removeAttachment(att.id)}
+              >×</button>
+            </span>
+          ))}
+          {pendingAttachments.map((att, index) => (
+            <span key={`pending-${att.path}-${index}`} className="attachment-chip pending">
+              {att.kind === 'folder' ? '📁' : '📄'} {att.name}
+              <button
+                type="button"
+                className="chip-remove"
+                title="Remove"
+                onClick={() => void removeAttachment(-1, att.path)}
+              >×</button>
+            </span>
+          ))}
+        </div>
+      )}
+      {showPathInput && (
+        <div className="attach-path-row">
+          <input
+            value={manualPath}
+            onChange={e => setManualPath(e.target.value)}
+            placeholder="Absolute path to a file or folder"
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                void submitManualPath();
+              }
+            }}
+          />
+          <button type="button" className="primary" onClick={() => void submitManualPath()} disabled={!manualPath.trim()}>Attach</button>
+          <button type="button" onClick={() => { setShowPathInput(false); setManualPath(''); }}>Cancel</button>
+        </div>
+      )}
       <div className="composer-box">
         <textarea
           value={inputValue}
@@ -110,6 +198,8 @@ export function ChatInterface({
         <div className="composer-toolbar">
           <div className="composer-left">
             <button type="button" className="tool-chip" onClick={onNewChat} title="New chat">+</button>
+            <button type="button" className="tool-chip" onClick={() => void handleAttachFiles()} title="Add files to this chat">📎 Files</button>
+            <button type="button" className="tool-chip" onClick={() => void handleAttachFolder()} title="Add a folder to this chat">📁 Folder</button>
             <button
               type="button"
               className={`tool-chip ${fileToolsEnabled ? 'active' : ''}`}
@@ -124,17 +214,46 @@ export function ChatInterface({
             <button type="button" className="tool-chip" onClick={onOpenAdapters}>
               Adapters{adapterCount ? ` (${adapterCount})` : ''}
             </button>
+            <div className="skills-picker">
+              <button
+                type="button"
+                className={`tool-chip ${selectedSkills.length ? 'active' : ''}`}
+                onClick={() => setShowSkills(v => !v)}
+                title="Skills injected into the model's system prompt"
+              >
+                ⚡ Skills{selectedSkills.length ? ` (${selectedSkills.length})` : ''}
+              </button>
+              {showSkills && (
+                <div className="skills-popover">
+                  <div className="skills-popover-title">Skills</div>
+                  {skills.length === 0 && <div className="muted">No skills found. Add one in the Skills tab.</div>}
+                  {skills.map(skill => (
+                    <label key={skill.id} className="skill-option" title={skill.description}>
+                      <input
+                        type="checkbox"
+                        checked={selectedSkills.includes(skill.id)}
+                        onChange={() => onToggleSkill?.(skill.id)}
+                      />
+                      <span>
+                        <strong>{skill.name}</strong>
+                        {skill.description && <span className="skill-desc">{skill.description}</span>}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
           <div className="composer-right">
             <div className="composer-model">{modelPicker}</div>
             <button
               type="button"
-              className="send-btn"
-              onClick={() => void submit()}
-              disabled={streaming || !loaded || !inputValue.trim()}
-              title="Send"
+              className={`send-btn ${streaming ? 'stop' : ''}`}
+              onClick={() => streaming ? stopStreaming() : void submit()}
+              disabled={!streaming && (!loaded || !inputValue.trim())}
+              title={streaming ? 'Stop' : 'Send'}
             >
-              {streaming ? '…' : '↑'}
+              {streaming ? '■' : '↑'}
             </button>
           </div>
         </div>
@@ -209,8 +328,12 @@ export function ChatInterface({
         {streaming && (
           <div className="message assistant streaming">
             <div className="message-role">Assistant</div>
+            {activity && <div className="tool-activity">{activity}</div>}
             <div className="message-content"><span className="cursor">▌</span></div>
           </div>
+        )}
+        {!streaming && runStatus && ['partial', 'blocked', 'failed', 'cancelled'].includes(runStatus) && (
+          <div className="muted run-status" role="status">Run status: {runStatus}</div>
         )}
         <div ref={messagesEndRef} />
       </div>

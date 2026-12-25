@@ -15,6 +15,8 @@ class FileWriteRequest(BaseModel):
 
 class ChatCreateRequest(BaseModel):
     title: str = Field(default="New chat", min_length=1, max_length=200)
+    project_id: int | None = None
+    skills: list[str] = Field(default_factory=list)
 
 
 class ChatMessageRequest(BaseModel):

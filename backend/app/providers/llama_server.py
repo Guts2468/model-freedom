@@ -74,6 +74,7 @@ class LlamaServerProvider:
             str(port),
             "--lora-init-without-apply",
             "--no-cache-prompt",
+            "--jinja",
         ]
         if parameters.get("n_ctx"):
             command.extend(["-c", str(int(parameters["n_ctx"]))])
@@ -180,6 +181,53 @@ class LlamaServerProvider:
         if (params or {}).get("max_tokens"):
             payload["max_tokens"] = int(params["max_tokens"])
         yield from self._iter_chat_tokens(payload)
+
+    def _lora_payload(
+        self, adapters: list[dict[str, Any]], scales: list[float]
+    ) -> list[dict[str, Any]]:
+        lora = []
+        for index, adapter in enumerate(adapters):
+            scale = scales[index] if index < len(scales) else float(adapter.get("scale", 1.0))
+            lora.append({"id": self._resolve_slot(adapter), "scale": float(scale)})
+        return lora
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+    ) -> dict[str, Any]:
+        """One non-streaming chat completion (used for the tool-calling loop)."""
+        if self.process is None:
+            raise RuntimeError("No model is loaded")
+        lora = self._lora_payload(adapters, scales)
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "stream": False,
+            "cache_prompt": False,
+            "temperature": float((params or {}).get("temperature", 0.8)),
+            "top_p": float((params or {}).get("top_p", 0.95)),
+        }
+        if lora:
+            payload["lora"] = lora
+        if tools and tool_choice != "none":
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if (params or {}).get("max_tokens"):
+            payload["max_tokens"] = int(params["max_tokens"])
+        response = self.http.post(self._url("/v1/chat/completions"), json=payload, timeout=300.0)
+        response.raise_for_status()
+        data = response.json()
+        choices = data.get("choices") or []
+        message = (
+            choices[0].get("message") or {"role": "assistant", "content": ""}
+            if choices
+            else {"role": "assistant", "content": ""}
+        )
+        return {"message": message, "timings": data.get("timings")}
 
     def health(self) -> dict[str, Any]:
         running = self.process is not None and self.process.poll() is None

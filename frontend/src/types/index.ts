@@ -131,10 +131,48 @@ export interface ServingProfile {
   created_at?: string;
 }
 
+export interface ChatAttachment {
+  id: number;
+  path: string;
+  kind: 'file' | 'folder';
+  name: string;
+  created_at?: string;
+}
+
 export interface ChatSession {
   id: number;
   title: string;
+  project_id?: number | null;
+  skills?: string[];
+  attachments?: ChatAttachment[];
   messages: ChatMessage[];
+}
+
+export interface Project {
+  id: number;
+  name: string;
+  description: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SkillRecord {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  path?: string;
+}
+
+export type HookEvent = 'pre_prompt' | 'post_response' | 'tool_before' | 'tool_after';
+
+export interface HookRecord {
+  id: string;
+  name: string;
+  event: HookEvent;
+  command: string;
+  enabled: boolean;
+  timeout_s?: number;
 }
 
 export interface ChatMessage {

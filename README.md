@@ -9,6 +9,12 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **LoRA Adapter Support**: Load multiple adapters with alpha scaling
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
+- **Projects**: Group chat sessions into projects in the sidebar
+- **Chat context**: Attach local files and folders to a conversation (injected as bounded context)
+- **Skills**: Markdown instruction packs injected into the system prompt per chat
+- **Hooks**: Local shell hooks on chat events (`pre_prompt`, `post_response`, `tool_before`, `tool_after`)
+- **Tools**: llama-server function calling for confined file tools (`list_directory`, `read_file`, `search_files`, `write_file`)
+- **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
 - **Profiles**: Save/load model+config+LoRA combinations
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
 
@@ -77,7 +83,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 70 passed.
+Result: 96 passed.
 
 ## API Endpoints
 | Method | Path | Description |
@@ -100,7 +106,19 @@ Result: 70 passed.
 | GET | /api/chats | List chat sessions |
 | POST | /api/chats | Create chat session |
 | POST | /api/chats/{id}/messages | Append message to chat |
-| POST | /api/chat/stream | Streaming inference via SSE |
+| POST | /api/chat/stream | Streaming inference via SSE (`chat_id`, `skills`, tool loop when file tools are enabled) |
+| GET | /api/agent/runs/{id} | Get an agent run with ordered events |
+| GET | /api/chats/{id}/runs | List a chat's agent runs, newest first |
+| POST | /api/agent/runs/{id}/stop | Cancel a running agent run |
+| GET/POST | /api/projects | List / create projects |
+| PATCH/DELETE | /api/projects/{id} | Update / delete a project (chats return to Recents) |
+| PATCH | /api/chats/{id} | Update chat title, project, or skills |
+| POST | /api/chats/{id}/attachments | Attach a local file or folder to a chat |
+| DELETE | /api/chats/{id}/attachments/{attachment_id} | Remove an attachment |
+| GET/POST | /api/skills | List / create markdown skills (stored in `<data dir>/skills`) |
+| DELETE | /api/skills/{id} | Delete a skill |
+| GET/POST | /api/hooks | List / create lifecycle hooks |
+| PATCH/DELETE | /api/hooks/{id} | Update / delete a hook |
 | GET | /api/files?path=... | List directory contents (confined to allowed roots) |
 | GET | /api/files/read?path=... | Read file content |
 | POST | /api/files/write | Write file (requires explicit enablement) |

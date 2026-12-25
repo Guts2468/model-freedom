@@ -141,6 +141,33 @@ class InferenceManager:
         self.adapters = slots
         return self.status()
 
+    def supports_tools(self) -> bool:
+        return isinstance(self.provider, LlamaServerProvider)
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        parameters: dict[str, Any] | None = None,
+        adapters: list[dict[str, Any]] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+    ) -> dict[str, Any]:
+        if self.provider is None or not self.status()["loaded"]:
+            raise RuntimeError("No model is loaded")
+        if not hasattr(self.provider, "complete"):
+            raise RuntimeError("Loaded backend does not support tool calling")
+        sampling = self._merge_parameters(parameters)
+        request_adapters = [dict(adapter) for adapter in (adapters or [])]
+        scales = [float(adapter.get("scale", 1.0)) for adapter in request_adapters]
+        return self.provider.complete(
+            messages,
+            request_adapters,
+            scales,
+            sampling,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+
     def stream(
         self,
         messages: list[dict[str, str]],

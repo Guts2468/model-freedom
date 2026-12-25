@@ -17,12 +17,15 @@ from app.hub import DownloadManager
 from app.inference import InferenceManager
 from app.resources import bundle_root, default_db_path, frontend_dist, prepare_database
 from app.routers.adapters import create_adapters_router
+from app.routers.agent import create_agent_router
 from app.routers.core import create_core_router
 from app.routers.evals import create_evals_router
 from app.routers.files_chat import create_files_chat_router
 from app.routers.inference import create_inference_router
 from app.routers.profiles import create_profiles_router
+from app.routers.runs import create_runs_router
 from app.routers.serving import create_serving_router
+from app.skills import seed_builtin_skills
 from app.store import Store
 
 BUILD_ROOT = bundle_root()
@@ -76,7 +79,11 @@ def create_app(
     )
     app.state.store = store
     app.state.database_path = database_path
+    skills_dir = database_path.parent / "skills"
+    seed_builtin_skills(skills_dir, Path(__file__).resolve().parent / "data" / "skills")
+    app.state.skills_dir = skills_dir
     app.state.inference = InferenceManager(log_dir=database_path.parent / "logs")
+    app.state.run_cancellations = {}
     app.state.last_bench = None
     app.state.last_refusals = None
     app.state.downloads = DownloadManager()
@@ -98,6 +105,8 @@ def create_app(
     app.include_router(create_core_router(store))
     app.include_router(create_profiles_router(store))
     app.include_router(create_files_chat_router(store))
+    app.include_router(create_agent_router(store, skills_dir))
+    app.include_router(create_runs_router())
     app.include_router(create_inference_router())
     app.include_router(create_adapters_router(store))
     app.include_router(create_serving_router(store))

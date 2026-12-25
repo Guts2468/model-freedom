@@ -1,6 +1,7 @@
 export interface DesktopBridge {
   pickGgufFile: () => Promise<string> | string;
   pickDirectory: () => Promise<string> | string;
+  pickFiles?: () => Promise<string[]> | string[];
 }
 
 declare global {
@@ -75,4 +76,13 @@ export async function pickDirectory(): Promise<string | null> {
     return path || null;
   }
   return null;
+}
+
+export async function pickFiles(): Promise<string[]> {
+  const bridge = await getDesktopBridge();
+  if (bridge && bridge.pickFiles) {
+    const paths = await Promise.resolve(bridge.pickFiles());
+    return Array.isArray(paths) ? paths.filter(Boolean) : [];
+  }
+  return [];
 }

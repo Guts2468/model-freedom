@@ -107,10 +107,20 @@ class DesktopBridge(QObject):
     def pickDirectory(self) -> str:
         path = QFileDialog.getExistingDirectory(
             self._parent,
-            "Select scan root",
+            "Select folder",
             str(Path.home()),
         )
         return path or ""
+
+    @Slot(result="QVariantList")
+    def pickFiles(self) -> list:
+        paths, _selected = QFileDialog.getOpenFileNames(
+            self._parent,
+            "Attach files",
+            str(Path.home()),
+            "All files (*)",
+        )
+        return list(paths or [])
 
 
 class ModelFreedomLauncher(QMainWindow):

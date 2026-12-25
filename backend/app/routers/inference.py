@@ -1,4 +1,7 @@
+import asyncio
 import json
+from collections.abc import AsyncIterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -7,10 +10,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import file_tools
+from app.agent_runtime import AgentBudget, run_tool_loop
+from app.agent_tools import TOOLS_PROMPT
+from app.attachments import build_context_block
 from app.discovery import model_load_roots
+from app.hooks import combined_output, run_event
 from app.inference import InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters, LoraAdapter
+from app.skills import build_skills_prompt
 
 
 class LoadModelRequest(BaseModel):
@@ -34,6 +42,17 @@ class ChatStreamRequest(BaseModel):
     history: list[dict[str, str]] = Field(default_factory=list)
     parameters: InferenceParameters | None = None
     adapters: list[ChatAdapterSelection] = Field(default_factory=list)
+    chat_id: int | None = None
+    skills: list[str] = Field(default_factory=list)
+    use_tools: bool | None = None
+
+
+def _next_item(iterator: Any) -> tuple[bool, Any]:
+    """Capture StopIteration inside the worker thread, not inside a Future."""
+    try:
+        return True, next(iterator)
+    except StopIteration as stop:
+        return False, stop.value
 
 
 def create_inference_router() -> APIRouter:
@@ -101,22 +120,195 @@ def create_inference_router() -> APIRouter:
         if not active.status()["loaded"]:
             raise HTTPException(status_code=409, detail="No model is loaded")
 
-        messages: list[dict[str, str]] = []
-        if payload.system_prompt:
-            messages.append({"role": "system", "content": payload.system_prompt})
-        messages.extend(payload.history)
-        messages.append({"role": "user", "content": payload.message})
+        store = request.app.state.store
+        skills_dir = Path(request.app.state.skills_dir)
+
+        system_parts: list[str] = []
+        if payload.system_prompt.strip():
+            system_parts.append(payload.system_prompt.strip())
+
+        if payload.chat_id is not None:
+            attachments = store.list_attachments(payload.chat_id)
+            if attachments:
+                attached_block = build_context_block(attachments)
+                if attached_block:
+                    system_parts.append(attached_block)
+
+        if payload.skills:
+            skills_block = build_skills_prompt(skills_dir, payload.skills)
+            if skills_block:
+                system_parts.append(skills_block)
+
+        tools_enabled = (
+            payload.use_tools
+            if payload.use_tools is not None
+            else bool(store.get_setting("file_tools_enabled", False))
+        )
+        roots = store.list_scan_roots()
+        if tools_enabled and roots and active.supports_tools():
+            system_parts.append(TOOLS_PROMPT)
+        else:
+            tools_enabled = False
 
         sampling = payload.parameters.model_dump() if payload.parameters else {}
         adapters = [adapter.model_dump(exclude_none=True) for adapter in payload.adapters]
+        configured_hooks = store.get_setting("hooks", [])
+        configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
 
-        def events():
+        pre_results = run_event(
+            configured_hooks,
+            "pre_prompt",
+            {"chat_id": payload.chat_id, "message": payload.message, "skills": payload.skills},
+        )
+        hook_context = combined_output(pre_results)
+        if hook_context:
+            system_parts.append("## Hook context\n" + hook_context)
+
+        messages: list[dict[str, Any]] = []
+        if system_parts:
+            messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+        messages.extend(payload.history)
+        messages.append({"role": "user", "content": payload.message})
+
+        budget = AgentBudget()
+        budget_data = asdict(budget)
+        if tools_enabled:
+            budget_data["tools_enabled"] = True
+        run_id = store.create_run(payload.chat_id, budget_data)
+        cancel_state = {"disconnected": False}
+
+        def is_cancelled() -> bool:
+            return cancel_state["disconnected"] or bool(
+                request.app.state.run_cancellations.get(run_id, False)
+            )
+
+        def complete(
+            complete_messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            tool_choice: str = "auto",
+        ) -> dict[str, Any]:
+            return active.complete(
+                complete_messages,
+                sampling,
+                adapters=adapters,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
+
+        def sse(event: dict[str, Any]) -> str:
+            return "data: " + json.dumps(event) + "\n\n"
+
+        def error_sse(error: str) -> str:
+            return "event: error\ndata: " + json.dumps({"detail": error}) + "\n\n"
+
+        async def events() -> AsyncIterator[str]:
+            status = "running"
+            final_text = ""
+            error: str | None = None
+            timings: dict[str, Any] | None = None
+            finalized = False
+
+            def finalize(final_status: str, final_error: str | None) -> None:
+                nonlocal finalized
+                if finalized:
+                    return
+                finalized = True
+                store.finish_run(run_id, final_status, final_text, final_error)
+                run_status_payload: dict[str, Any] = {"run_status": final_status}
+                if timings:
+                    run_status_payload["timings"] = timings
+                store.add_run_event(run_id, "run_status", run_status_payload)
+                request.app.state.run_cancellations.pop(run_id, None)
+
             try:
-                for token in active.stream(messages, sampling, adapters=adapters):
-                    yield "data: " + json.dumps({"token": token}) + "\n\n"
-                yield "data: " + json.dumps({"done": True}) + "\n\n"
-            except RuntimeError as error:
-                yield "event: error\ndata: " + json.dumps({"detail": str(error)}) + "\n\n"
+                yield sse({"run_id": run_id})
+                try:
+                    if tools_enabled:
+                        iterator = run_tool_loop(
+                            messages=messages,
+                            complete=complete,
+                            roots=roots,
+                            hooks=configured_hooks,
+                            chat_id=payload.chat_id,
+                            budget=budget,
+                            is_cancelled=is_cancelled,
+                        )
+                        while True:
+                            if await request.is_disconnected():
+                                cancel_state["disconnected"] = True
+                            has_event, value = await asyncio.to_thread(_next_item, iterator)
+                            if not has_event:
+                                if not isinstance(value, dict):
+                                    raise RuntimeError("Agent runtime returned no result")
+                                status = value["status"]
+                                final_text = value["final_text"]
+                                error = value.get("error")
+                                timings = value.get("timings")
+                                break
+                            event = value
+                            if "activity" in event:
+                                store.add_run_event(run_id, "activity", event)
+                            elif "tool_call" in event:
+                                store.add_run_event(run_id, "tool_call", event["tool_call"])
+                            elif "tool_result" in event:
+                                store.add_run_event(run_id, "tool_result", event["tool_result"])
+                            yield sse(event)
+                        if status == "failed" and error:
+                            yield error_sse(error)
+                    else:
+                        iterator = active.stream(messages, sampling, adapters=adapters)
+                        while True:
+                            disconnected = await request.is_disconnected()
+                            if disconnected:
+                                cancel_state["disconnected"] = True
+                            if disconnected or is_cancelled():
+                                status = "cancelled"
+                                error = "Client disconnected" if disconnected else "Cancelled by user"
+                                yield sse({"activity": "Cancelled"})
+                                break
+                            has_token, token = await asyncio.to_thread(_next_item, iterator)
+                            if not has_token:
+                                status = "completed"
+                                break
+                            final_text += str(token)
+                            yield sse({"token": str(token)})
+                        if status == "cancelled":
+                            close = getattr(iterator, "close", None)
+                            if callable(close):
+                                close()
+
+                    if status not in {"cancelled", "failed"}:
+                        post_results = run_event(
+                            configured_hooks,
+                            "post_response",
+                            {"chat_id": payload.chat_id, "message": payload.message},
+                        )
+                        post_note = combined_output(post_results)
+                        if post_note:
+                            note = "\n\n" + post_note
+                            final_text += note
+                            yield sse({"token": note})
+                except Exception as exc:
+                    status = "failed"
+                    error = str(exc)
+                    yield error_sse(error)
+
+                finalize(status, error)
+                run_status: dict[str, Any] = {"run_status": status}
+                if timings:
+                    run_status["timings"] = timings
+                yield sse(run_status)
+                yield sse({"done": True})
+            finally:
+                # If the client closes the stream early, the generator receives
+                # GeneratorExit here; still record a terminal run status.
+                if not finalized:
+                    cancel_state["disconnected"] = True
+                    abandoned_status = "cancelled" if status == "running" else status
+                    abandoned_error = error or (
+                        "Stream closed before completion" if status == "running" else None
+                    )
+                    finalize(abandoned_status, abandoned_error)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 

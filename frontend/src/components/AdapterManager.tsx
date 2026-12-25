@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
 import type { AdapterFormat, AdapterRole, LoRAAdapter } from '../types';
@@ -7,13 +7,17 @@ import { DirectoryBrowser } from './DirectoryBrowser';
 const ROLES: AdapterRole[] = ['writer', 'reviewer', 'critic', 'general'];
 const FORMATS: AdapterFormat[] = ['gguf', 'peft_safetensors'];
 
+type Result = { kind: 'ok' | 'error'; message: string };
+
 interface AdapterManagerProps {
   backend: string;
   baseModel: string;
   onInventoryChanged?: (adapters: LoRAAdapter[]) => void;
+  onAddToModel?: (adapter: LoRAAdapter) => void;
+  attachedPaths?: string[];
 }
 
-export function AdapterManager({ backend, baseModel, onInventoryChanged }: AdapterManagerProps) {
+export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddToModel, attachedPaths = [] }: AdapterManagerProps) {
   const [adapters, setAdapters] = useState<LoRAAdapter[]>([]);
   const [name, setName] = useState('');
   const [role, setRole] = useState<AdapterRole>('general');
@@ -21,7 +25,9 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
   const [path, setPath] = useState('');
   const [adapterBase, setAdapterBase] = useState(baseModel);
   const [overrideValidate, setOverrideValidate] = useState(false);
-  const [validateMessage, setValidateMessage] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<Result | null>(null);
+  const [rowResults, setRowResults] = useState<Record<string, Result>>({});
+  const [validatingKey, setValidatingKey] = useState<string | null>(null);
   const [convertId, setConvertId] = useState<number | null>(null);
   const [baseConfigDir, setBaseConfigDir] = useState('');
   const [outfile, setOutfile] = useState('');
@@ -65,7 +71,7 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
     }
     setBusy(true);
     setError(null);
-    setValidateMessage(null);
+    setImportResult(null);
     try {
       const created = await api.adapters.import({
         name: name.trim(),
@@ -81,10 +87,10 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
           backend,
           base_model: baseModel || adapterBase.trim() || undefined,
         });
-        setValidateMessage(`Validate ok for adapter ${result.adapter_id} on ${result.backend}`);
+        setImportResult({ kind: 'ok', message: `Imported and validated ${created.name} on ${result.backend}. Attach it to a model from the Adapters table or Library.` });
       } catch (e) {
         const detail = e instanceof Error ? e.message : 'Validate failed';
-        setValidateMessage(detail);
+        setImportResult({ kind: 'error', message: detail });
         if (!overrideValidate) {
           await api.adapters.remove(adapterId);
           setError(`Import rolled back: ${detail}. Enable override to keep an adapter that fails validation.`);
@@ -106,7 +112,8 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
     if (adapter.id == null) {
       return;
     }
-    setBusy(true);
+    const key = String(adapter.id);
+    setValidatingKey(key);
     setError(null);
     try {
       const result = await api.adapters.validate({
@@ -114,11 +121,17 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
         backend,
         base_model: baseModel || adapter.base_model || undefined,
       });
-      setValidateMessage(`Validate ok for ${adapter.name || adapter.id} on ${result.backend}`);
+      setRowResults(prev => ({
+        ...prev,
+        [key]: { kind: 'ok', message: `Valid on ${result.backend}. Ready to attach to a model.` },
+      }));
     } catch (e) {
-      setValidateMessage(e instanceof Error ? e.message : 'Validate failed');
+      setRowResults(prev => ({
+        ...prev,
+        [key]: { kind: 'error', message: e instanceof Error ? e.message : 'Validate failed' },
+      }));
     } finally {
-      setBusy(false);
+      setValidatingKey(null);
     }
   };
 
@@ -166,10 +179,14 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
   return (
     <div className="adapter-manager">
       <h2>Adapters</h2>
-      <p className="muted">Inventory metadata only. Roles do not force adapters or filters.</p>
+      <div className="adapter-hint">
+        <strong>How adapters are used:</strong> imported adapters are only an inventory — they are not loaded
+        automatically. To use one, click <em>Add to model</em> on the row below (or go to
+        <em> Library → LoRA Adapters → Add …</em>) and then press <em>Load Model</em>.
+      </div>
 
       {adapters.length === 0 ? (
-        <p className="muted">No adapters imported yet.</p>
+        <p className="muted">No adapters imported yet. Use the Import form below.</p>
       ) : (
         <table className="adapter-table">
           <thead>
@@ -186,25 +203,50 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
             </tr>
           </thead>
           <tbody>
-            {adapters.map(adapter => (
-              <tr key={String(adapter.id ?? adapter.path)}>
-                <td>{adapter.name}</td>
-                <td>{adapter.role || 'general'}</td>
-                <td>{adapter.base_model || '—'}</td>
-                <td>{adapter.format || '—'}</td>
-                <td>{adapter.rank ?? '—'}</td>
-                <td>{adapter.scale ?? adapter.alpha ?? '—'}</td>
-                <td className="adapter-path">{adapter.path}</td>
-                <td>{adapter.created_at || '—'}</td>
-                <td className="adapter-actions">
-                  <button onClick={() => void validateExisting(adapter)} disabled={busy}>Validate</button>
-                  {adapter.format === 'peft_safetensors' && adapter.id != null && (
-                    <button onClick={() => setConvertId(Number(adapter.id))} disabled={busy}>Convert</button>
+            {adapters.map(adapter => {
+              const key = String(adapter.id ?? adapter.path);
+              const attached = attachedPaths.includes(adapter.path);
+              const result = rowResults[key];
+              const validating = validatingKey === key;
+              return (
+                <Fragment key={key}>
+                  <tr>
+                    <td>{adapter.name}</td>
+                    <td>{adapter.role || 'general'}</td>
+                    <td>{adapter.base_model || '—'}</td>
+                    <td>{adapter.format || '—'}</td>
+                    <td>{adapter.rank ?? '—'}</td>
+                    <td>{adapter.scale ?? adapter.alpha ?? '—'}</td>
+                    <td className="adapter-path">{adapter.path}</td>
+                    <td>{adapter.created_at || '—'}</td>
+                    <td className="adapter-actions">
+                      {onAddToModel && (
+                        attached ? (
+                          <span className="attached-badge">In model ✓</span>
+                        ) : (
+                          <button className="primary" onClick={() => onAddToModel(adapter)} disabled={busy}>Add to model</button>
+                        )
+                      )}
+                      <button onClick={() => void validateExisting(adapter)} disabled={validating}>
+                        {validating ? 'Checking…' : 'Validate'}
+                      </button>
+                      {adapter.format === 'peft_safetensors' && adapter.id != null && (
+                        <button onClick={() => setConvertId(Number(adapter.id))} disabled={busy}>Convert</button>
+                      )}
+                      <button className="danger" onClick={() => void remove(adapter)} disabled={busy}>Delete</button>
+                    </td>
+                  </tr>
+                  {result && (
+                    <tr className={`adapter-result ${result.kind}`}>
+                      <td colSpan={9}>
+                        {result.kind === 'ok' ? '✓ ' : '✗ '}
+                        {result.message}
+                      </td>
+                    </tr>
                   )}
-                  <button className="danger" onClick={() => void remove(adapter)} disabled={busy}>Delete</button>
-                </td>
-              </tr>
-            ))}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       )}
@@ -240,8 +282,13 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged }: Adapt
           <input type="checkbox" checked={overrideValidate} onChange={e => setOverrideValidate(e.target.checked)} />
           Keep the adapter if validation fails
         </label>
-        <button className="primary" onClick={() => void importAdapter()} disabled={busy}>Validate and import</button>
-        {validateMessage && <p className="muted">{validateMessage}</p>}
+        <button className="primary" onClick={() => void importAdapter()} disabled={busy}>Import adapter</button>
+        {importResult && (
+          <div className={`adapter-result ${importResult.kind}`}>
+            {importResult.kind === 'ok' ? '✓ ' : '✗ '}
+            {importResult.message}
+          </div>
+        )}
       </section>
 
       <section className="adapter-form">

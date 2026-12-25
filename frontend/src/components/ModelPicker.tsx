@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
 import type { HFModel, ModelRecord, Settings } from '../types';
@@ -79,6 +79,27 @@ export function ModelPicker({
     }
     setOpen(value => !value);
   };
+
+  // Close the picker when clicking anywhere outside it or pressing Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
 
   const selected = models.find(model => model.path === selectedPath) || null;
   const filtered = useMemo(() => {

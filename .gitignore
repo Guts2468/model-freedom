@@ -14,6 +14,7 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 data/logs/
+data/skills/
 
 # Model weights — never commit (16GB+ GGUF/safetensors)
 data/models/

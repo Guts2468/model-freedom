@@ -9,6 +9,7 @@ BACKEND = ROOT / "backend"
 datas = [
     (str(ROOT / "frontend" / "dist"), "frontend/dist"),
     (str(ROOT / "frontend" / "public" / "icon.svg"), "frontend/public"),
+    (str(BACKEND / "app" / "data"), "app/data"),
 ]
 binaries = []
 hiddenimports = collect_submodules("app") + [

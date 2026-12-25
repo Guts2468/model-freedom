@@ -38,12 +38,35 @@ export const api = {
   deleteProfile: (id: number) => request<void>(`/profiles/${id}`, { method: 'DELETE' }),
 
   chats: () => request<import('../types').ChatSession[]>('/chats'),
-  createChat: (title: string) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title }) }),
+  createChat: (title: string, projectId?: number | null) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title, project_id: projectId ?? null }) }),
   getChat: (id: number) => request<import('../types').ChatSession>(`/chats/${id}`),
+  updateChat: (id: number, fields: { title?: string; project_id?: number | null; skills?: string[] }) => request<import('../types').ChatSession>(`/chats/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
   appendMessage: (id: number, role: string, content: string) => request<import('../types').ChatSession>(`/chats/${id}/messages`, { method: 'POST', body: JSON.stringify({ role, content }) }),
   exportChat: (id: number) => request<{ title: string; messages: any[] }>(`/chats/${id}/export`),
   importChat: (payload: any) => request<import('../types').ChatSession>('/chats/import', { method: 'POST', body: JSON.stringify(payload) }),
   deleteChat: (id: number) => request<void>(`/chats/${id}`, { method: 'DELETE' }),
+  addAttachment: (chatId: number, path: string) => request<import('../types').ChatAttachment>(`/chats/${chatId}/attachments`, { method: 'POST', body: JSON.stringify({ path }) }),
+  removeAttachment: (chatId: number, attachmentId: number) => request<void>(`/chats/${chatId}/attachments/${attachmentId}`, { method: 'DELETE' }),
+
+  projects: {
+    list: () => request<import('../types').Project[]>('/projects'),
+    create: (name: string, description = '') => request<import('../types').Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description }) }),
+    update: (id: number, fields: { name?: string; description?: string }) => request<import('../types').Project>(`/projects/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
+    remove: (id: number) => request<void>(`/projects/${id}`, { method: 'DELETE' }),
+  },
+
+  skills: {
+    list: () => request<import('../types').SkillRecord[]>('/skills'),
+    save: (payload: { id?: string; name: string; description: string; content: string }) => request<import('../types').SkillRecord>('/skills', { method: 'POST', body: JSON.stringify(payload) }),
+    remove: (id: string) => request<void>(`/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+
+  hooks: {
+    list: () => request<import('../types').HookRecord[]>('/hooks'),
+    create: (payload: { name?: string; event: string; command: string; enabled?: boolean; timeout_s?: number }) => request<import('../types').HookRecord>('/hooks', { method: 'POST', body: JSON.stringify(payload) }),
+    update: (id: string, fields: Partial<{ name: string; event: string; command: string; enabled: boolean; timeout_s: number }>) => request<import('../types').HookRecord>(`/hooks/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
+    remove: (id: string) => request<void>(`/hooks/${id}`, { method: 'DELETE' }),
+  },
 
   loadModel: (modelPath: string, parameters: any, loras: any[], backend?: string, port?: number) =>
     request<import('../types').InferenceStatus>('/inference/load', {
@@ -52,11 +75,12 @@ export const api = {
     }),
   unloadModel: () => request<{ unloaded: boolean }>('/inference/unload', { method: 'POST' }),
   inferenceStatus: () => request<import('../types').InferenceStatus>('/inference/status'),
-  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }> }) => {
+  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean }, signal?: AbortSignal) => {
     const response = await fetch(`${BASE_URL}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: response.statusText }));

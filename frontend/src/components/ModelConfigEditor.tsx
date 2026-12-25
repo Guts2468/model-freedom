@@ -201,6 +201,40 @@ export function ModelConfigEditor({ model, config, onConfigChange, inventory = [
 
       <div className="config-section">
         <h4>LoRA Adapters</h4>
+        <p className="section-hint">
+          Attach adapters to this model below. Pick from your imported inventory (each button adds that adapter
+          with Enabled ticked), set its Scale (0.1 – 1.0; 0.33 balances several adapters), then press
+          <strong> Load Model</strong>. Adapters are served by llama-server alongside the base model.
+        </p>
+        {inventory.length > 0 ? (
+          <div className="inventory-picks">
+            <span className="inventory-picks-label">Add from adapter inventory:</span>
+            {inventory.map(adapter => (
+              <button
+                key={String(adapter.id ?? adapter.path)}
+                type="button"
+                onClick={() => onConfigChange({
+                  ...config,
+                  lora_adapters: [
+                    ...config.lora_adapters,
+                    {
+                      ...adapter,
+                      enabled: true,
+                      alpha: adapter.scale ?? adapter.alpha ?? 1,
+                      scale: adapter.scale ?? adapter.alpha ?? 1,
+                    },
+                  ],
+                })}
+              >
+                ＋ Add {adapter.name || adapter.path}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <p className="muted">
+            No adapters in your inventory yet. Import one in the <strong>Adapters</strong> tab first.
+          </p>
+        )}
         {config.lora_adapters.map((adapter, index) => (
           <div key={index} className="lora-adapter">
             <input type="text" value={adapter.name || ''} onChange={e => handleLoRAChange(index, 'name', e.target.value)} placeholder="Adapter name" />
@@ -220,30 +254,7 @@ export function ModelConfigEditor({ model, config, onConfigChange, inventory = [
             <button onClick={() => removeLoRA(index)}>Remove</button>
           </div>
         ))}
-        {inventory.length > 0 && (
-          <div className="inventory-picks">
-            {inventory.map(adapter => (
-              <button
-                key={String(adapter.id ?? adapter.path)}
-                onClick={() => onConfigChange({
-                  ...config,
-                  lora_adapters: [
-                    ...config.lora_adapters,
-                    {
-                      ...adapter,
-                      enabled: true,
-                      alpha: adapter.scale ?? adapter.alpha ?? 1,
-                      scale: adapter.scale ?? adapter.alpha ?? 1,
-                    },
-                  ],
-                })}
-              >
-                Add {adapter.name || adapter.path}
-              </button>
-            ))}
-          </div>
-        )}
-        <button onClick={addLoRA}>Add LoRA Adapter</button>
+        <button onClick={addLoRA}>Add LoRA Adapter manually</button>
       </div>
     </div>
   );

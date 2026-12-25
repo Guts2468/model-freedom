@@ -212,3 +212,52 @@ def test_llama_server_stop_terminates_process(tmp_path: Path) -> None:
     provider.stop()
     assert process.terminated is True
     assert provider.health()["ok"] is False
+
+
+class FakeCompleteHttp(FakeHttp):
+    def post(self, url: str, json: Any = None, timeout: float = 5.0) -> Any:
+        if url.endswith("/v1/chat/completions"):
+            self.calls.append(("POST", url, json))
+            return FakeResponse(
+                200,
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "done"}}],
+                    "timings": {"predicted_ms": 12},
+                },
+            )
+        return super().post(url, json, timeout)
+
+
+def complete_provider(http: FakeCompleteHttp) -> LlamaServerProvider:
+    provider = LlamaServerProvider(http=http)
+    provider.process = FakeProcess()
+    return provider
+
+
+def test_complete_synthesis_omits_tools_and_returns_timings() -> None:
+    http = FakeCompleteHttp()
+    provider = complete_provider(http)
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+    result = provider.complete([], [], [], {}, tools=tools, tool_choice="none")
+
+    payload = http.calls[-1][2]
+    assert "tools" not in payload and "tool_choice" not in payload
+    assert result == {
+        "message": {"role": "assistant", "content": "done"},
+        "timings": {"predicted_ms": 12},
+    }
+
+
+def test_complete_tool_call_sends_tools_and_auto_choice() -> None:
+    http = FakeCompleteHttp()
+    provider = complete_provider(http)
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+    result = provider.complete([], [], [], {}, tools=tools, tool_choice="auto")
+
+    payload = http.calls[-1][2]
+    assert payload["tools"] == tools
+    assert payload["tool_choice"] == "auto"
+    assert result["message"]["content"] == "done"
+    assert result["timings"] == {"predicted_ms": 12}
