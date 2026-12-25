@@ -10,8 +10,11 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
 - **Projects**: Group chat sessions into projects in the sidebar
-- **Chat context**: Attach local files and folders to a conversation (injected as bounded context)
-- **Skills**: Markdown instruction packs injected into the system prompt per chat
+- **Chat context**: Attach local files and folders; small attachments are injected whole and larger ones use relevant excerpts
+- **Context compiler**: Token-budgeted prompts with server-authoritative dialogue, pinned editable task state, and two-stage rolling summaries
+- **FTS5 retrieval**: Ranked local retrieval over earlier messages, attachment chunks, and tool results
+- **Context meter**: Live prompt-budget chip and a Task panel for goal, constraints, definition of done, and next action
+- **Skills**: Markdown instruction packs injected into the system prompt per chat, with a compact catalog for unselected skills
 - **Hooks**: Local shell hooks on chat events (`pre_prompt`, `post_response`, `tool_before`, `tool_after`)
 - **Tools**: llama-server function calling for confined file tools (`list_directory`, `read_file`, `search_files`, `write_file`)
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
@@ -83,7 +86,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 96 passed.
+Result: 121 passed.
 
 ## API Endpoints
 | Method | Path | Description |
@@ -106,7 +109,11 @@ Result: 96 passed.
 | GET | /api/chats | List chat sessions |
 | POST | /api/chats | Create chat session |
 | POST | /api/chats/{id}/messages | Append message to chat |
-| POST | /api/chat/stream | Streaming inference via SSE (`chat_id`, `skills`, tool loop when file tools are enabled) |
+| GET | /api/chats/{id}/state | Get pinned task state (empty defaults when absent) |
+| PATCH | /api/chats/{id}/state | Edit any subset of pinned task-state fields |
+| POST | /api/chats/{id}/compact | Compact the eligible older dialogue prefix and merge safe task-state updates |
+| GET | /api/chats/{id}/context?message=... | Preview compiled sections, token total, and budget without writing summaries |
+| POST | /api/chat/stream | Streaming inference via SSE with compiled context, metrics, `chat_id`, `skills`, and the tool loop when enabled |
 | GET | /api/agent/runs/{id} | Get an agent run with ordered events |
 | GET | /api/chats/{id}/runs | List a chat's agent runs, newest first |
 | POST | /api/agent/runs/{id}/stop | Cancel a running agent run |

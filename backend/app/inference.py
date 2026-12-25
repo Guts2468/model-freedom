@@ -66,6 +66,7 @@ class InferenceManager:
             "parameters": self.parameters,
             "adapters": self.adapters,
             "backend": self.backend.value,
+            "port": health.get("port"),
             "platform": platform.system(),
             "python": sys.version.split()[0],
             "device": "auto",

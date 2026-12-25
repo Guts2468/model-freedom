@@ -2,7 +2,17 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { UseChatResult } from '../hooks/useChat';
 import { pickDirectory, pickFiles } from '../desktopBridge';
-import type { ChatAdapterSelection, InferenceParameters, SkillRecord } from '../types';
+import { api } from '../api/client';
+import type { ChatAdapterSelection, CompiledContext, InferenceParameters, SkillRecord, TaskState } from '../types';
+
+function taskDraftFromState(state: TaskState) {
+  return {
+    goal: state.goal,
+    constraints: state.constraints.join('\n'),
+    definitionOfDone: state.definition_of_done.join('\n'),
+    nextAction: state.next_action,
+  };
+}
 
 interface ChatInterfaceProps {
   chat: UseChatResult;
@@ -61,11 +71,50 @@ export function ChatInterface({
   const [showPathInput, setShowPathInput] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [importText, setImportText] = useState('');
+  const [contextMeter, setContextMeter] = useState<CompiledContext | null>(null);
+  const [contextRefresh, setContextRefresh] = useState(0);
+  const [showTask, setShowTask] = useState(false);
+  const [taskState, setTaskState] = useState<TaskState | null>(null);
+  const [taskDraft, setTaskDraft] = useState({ goal: '', constraints: '', definitionOfDone: '', nextAction: '' });
+  const [taskError, setTaskError] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [currentChat?.messages]);
+
+  useEffect(() => {
+    const chatId = currentChat?.id;
+    if (!chatId || streaming) {
+      if (!chatId) setContextMeter(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api.getChatContext(chatId, inputValue)
+        .then(result => { if (!cancelled) setContextMeter(result); })
+        .catch(() => { if (!cancelled) setContextMeter(null); });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentChat?.id, currentChat?.messages?.length, inputValue, streaming, contextRefresh]);
+
+  useEffect(() => {
+    const chatId = currentChat?.id;
+    if (!chatId || !showTask) return;
+    let cancelled = false;
+    void api.getChatState(chatId)
+      .then(state => {
+        if (cancelled) return;
+        setTaskState(state);
+        setTaskDraft(taskDraftFromState(state));
+        setTaskError('');
+      })
+      .catch(error => { if (!cancelled) setTaskError(error instanceof Error ? error.message : 'Failed to load task state'); });
+    return () => { cancelled = true; };
+  }, [currentChat?.id, showTask]);
 
   const submit = async () => {
     const content = inputValue.trim();
@@ -116,6 +165,24 @@ export function ChatInterface({
     setShowPathInput(false);
   };
 
+  const saveTask = async () => {
+    if (!currentChat) return;
+    setTaskError('');
+    try {
+      const updated = await api.patchChatState(currentChat.id, {
+        goal: taskDraft.goal.trim(),
+        constraints: taskDraft.constraints.split('\n').map(value => value.trim()).filter(Boolean),
+        definition_of_done: taskDraft.definitionOfDone.split('\n').map(value => value.trim()).filter(Boolean),
+        next_action: taskDraft.nextAction.trim(),
+      });
+      setTaskState(updated);
+      setTaskDraft(taskDraftFromState(updated));
+      setContextRefresh(value => value + 1);
+    } catch (error) {
+      setTaskError(error instanceof Error ? error.message : 'Failed to save task state');
+    }
+  };
+
   const handleExport = async () => {
     if (!currentChat) return;
     const json = await exportChat(currentChat.id);
@@ -139,6 +206,9 @@ export function ChatInterface({
   };
 
   const attachments = currentChat?.attachments || [];
+  const contextMeterClass = !contextMeter ? ''
+    : contextMeter.total_tokens > contextMeter.budget_tokens ? 'danger'
+      : contextMeter.total_tokens > contextMeter.budget_tokens * 0.8 ? 'warning' : '';
 
   const composer = (
     <div className="composer">
@@ -258,6 +328,11 @@ export function ChatInterface({
           </div>
         </div>
       </div>
+      {currentChat && contextMeter && (
+        <div className={`context-meter muted ${contextMeterClass}`} role="status">
+          Context: {contextMeter.total_tokens} / {contextMeter.budget_tokens} tokens
+        </div>
+      )}
       {error && <div className="error chat-error">{error}</div>}
     </div>
   );
@@ -284,6 +359,45 @@ export function ChatInterface({
           {modelName && <span className="chat-model-chip">{modelName}</span>}
         </div>
         <div className="chat-topbar-actions">
+          <div className="task-picker">
+            <button
+              type="button"
+              className={`tool-chip ${showTask ? 'active' : ''}`}
+              onClick={() => setShowTask(value => !value)}
+              disabled={!currentChat}
+            >Task</button>
+            {showTask && currentChat && (
+              <div className="skills-popover task-panel">
+                <div className="skills-popover-title">Task state</div>
+                <label className="task-field">Goal
+                  <textarea rows={2} value={taskDraft.goal} onChange={event => setTaskDraft(prev => ({ ...prev, goal: event.target.value }))} />
+                </label>
+                <label className="task-field">Constraints (one per line)
+                  <textarea rows={3} value={taskDraft.constraints} onChange={event => setTaskDraft(prev => ({ ...prev, constraints: event.target.value }))} />
+                </label>
+                <label className="task-field">Definition of done (one per line)
+                  <textarea rows={3} value={taskDraft.definitionOfDone} onChange={event => setTaskDraft(prev => ({ ...prev, definitionOfDone: event.target.value }))} />
+                </label>
+                <label className="task-field">Next action
+                  <textarea rows={2} value={taskDraft.nextAction} onChange={event => setTaskDraft(prev => ({ ...prev, nextAction: event.target.value }))} />
+                </label>
+                <button type="button" className="primary" onClick={() => void saveTask()}>Save</button>
+                {taskError && <div className="error">{taskError}</div>}
+                {([
+                  ['decisions', 'Decisions'],
+                  ['completed', 'Completed'],
+                  ['open_questions', 'Open questions'],
+                ] as const).map(([field, label]) => (
+                  <div key={field} className="task-readonly">
+                    <div className="skills-popover-title">{label}</div>
+                    {taskState?.[field].length ? (
+                      <ul>{taskState[field].map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
+                    ) : <div className="muted">None</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
           <button className="tool-chip" onClick={() => void handleExport()} disabled={!currentChat}>Export</button>
           <button className="tool-chip" onClick={() => setShowTransfer(v => !v)}>Import</button>
         </div>

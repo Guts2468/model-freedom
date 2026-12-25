@@ -1,4 +1,4 @@
-import type { InferenceParameters } from '../types';
+import type { CompiledContext, InferenceParameters, TaskState } from '../types';
 
 const BASE_URL = '/api';
 
@@ -47,6 +47,10 @@ export const api = {
   deleteChat: (id: number) => request<void>(`/chats/${id}`, { method: 'DELETE' }),
   addAttachment: (chatId: number, path: string) => request<import('../types').ChatAttachment>(`/chats/${chatId}/attachments`, { method: 'POST', body: JSON.stringify({ path }) }),
   removeAttachment: (chatId: number, attachmentId: number) => request<void>(`/chats/${chatId}/attachments/${attachmentId}`, { method: 'DELETE' }),
+  getChatState: (chatId: number) => request<TaskState>(`/chats/${chatId}/state`),
+  patchChatState: (chatId: number, fields: Partial<TaskState>) => request<TaskState>(`/chats/${chatId}/state`, { method: 'PATCH', body: JSON.stringify(fields) }),
+  compactChat: (chatId: number) => request<{ summary: { content: string; tokens: number } | null; state: TaskState; summary_updated: boolean; tokens: number; reason?: string }>(`/chats/${chatId}/compact`, { method: 'POST' }),
+  getChatContext: (chatId: number, message = '') => request<CompiledContext>(`/chats/${chatId}/context?message=${encodeURIComponent(message)}`),
 
   projects: {
     list: () => request<import('../types').Project[]>('/projects'),

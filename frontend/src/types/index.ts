@@ -181,6 +181,31 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface TaskState {
+  goal: string;
+  constraints: string[];
+  definition_of_done: string[];
+  decisions: string[];
+  completed: string[];
+  open_questions: string[];
+  next_action: string;
+  artifacts: string[];
+}
+
+export interface CompiledContext {
+  sections: Array<{ name: string; tokens: number }>;
+  budget_tokens: number;
+  total_tokens: number;
+  truncated: boolean;
+  compacted: boolean;
+  summary_updated?: boolean;
+  retrieved: {
+    messages: number;
+    chunks: number;
+    tool_results: number;
+  };
+}
+
 export interface HealthStatus {
   status: string;
   local_only: boolean;

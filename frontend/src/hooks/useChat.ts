@@ -242,6 +242,10 @@ export function useChat(): UseChatResult {
         const created = await createChat('New chat');
         if (!created) return false;
         chat = created;
+        if (skills.length > 0) {
+          const updated = await patchChat(chat.id, { skills });
+          if (updated) chat = updated;
+        }
       }
       if (controller.signal.aborted) return true;
       const chatId = chat.id;
@@ -380,7 +384,7 @@ export function useChat(): UseChatResult {
       setStreaming(false);
       setActivity(null);
     }
-  }, [currentChat, createChat, applyAttachment, updateRunStatus]);
+  }, [currentChat, createChat, patchChat, applyAttachment, updateRunStatus]);
 
   const deleteChat = useCallback(async (id: number) => {
     setError(null);

@@ -9,6 +9,33 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+CHAT_STATE_FIELDS = (
+    "goal",
+    "constraints",
+    "definition_of_done",
+    "decisions",
+    "completed",
+    "open_questions",
+    "next_action",
+    "artifacts",
+)
+CHAT_STATE_LIST_FIELDS = {
+    "constraints",
+    "definition_of_done",
+    "decisions",
+    "completed",
+    "open_questions",
+    "artifacts",
+}
+
+
+def empty_chat_state() -> dict[str, Any]:
+    return {
+        field: ([] if field in CHAT_STATE_LIST_FIELDS else "")
+        for field in CHAT_STATE_FIELDS
+    }
+
+
 class Store:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -152,6 +179,82 @@ class Store:
                     kind TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_state (
+                    chat_id INTEGER PRIMARY KEY,
+                    goal TEXT NOT NULL DEFAULT '',
+                    constraints_json TEXT NOT NULL DEFAULT '[]',
+                    definition_of_done_json TEXT NOT NULL DEFAULT '[]',
+                    decisions_json TEXT NOT NULL DEFAULT '[]',
+                    completed_json TEXT NOT NULL DEFAULT '[]',
+                    open_questions_json TEXT NOT NULL DEFAULT '[]',
+                    next_action TEXT NOT NULL DEFAULT '',
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_summaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    first_message_id INTEGER NOT NULL,
+                    last_message_id INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    tokens INTEGER NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    message_id UNINDEXED,
+                    chat_id UNINDEXED,
+                    content,
+                    tokenize='trigram'
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS attachment_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    attachment_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS attachment_chunks_fts USING fts5(
+                    chunk_id UNINDEXED,
+                    chat_id UNINDEXED,
+                    content,
+                    tokenize='trigram'
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS tool_results_fts USING fts5(
+                    event_id UNINDEXED,
+                    chat_id UNINDEXED,
+                    content,
+                    tokenize='trigram'
                 )
                 """
             )
@@ -323,6 +426,105 @@ class Store:
             ],
         }
 
+    def get_chat_state(self, chat_id: int) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        if row is None:
+            return empty_chat_state()
+        state = empty_chat_state()
+        for field in CHAT_STATE_FIELDS:
+            column = f"{field}_json" if field in CHAT_STATE_LIST_FIELDS else field
+            value = row[column]
+            state[field] = json.loads(value or "[]") if field in CHAT_STATE_LIST_FIELDS else (value or "")
+        return state
+
+    def upsert_chat_state(self, chat_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+        unknown = set(fields) - set(CHAT_STATE_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown chat state fields: {', '.join(sorted(unknown))}")
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO chat_state (chat_id, updated_at) VALUES (?, ?)",
+                (chat_id, utc_now()),
+            )
+            if fields:
+                assignments = ["updated_at = ?"]
+                values: list[Any] = [utc_now()]
+                for field, value in fields.items():
+                    column = f"{field}_json" if field in CHAT_STATE_LIST_FIELDS else field
+                    assignments.append(f"{column} = ?")
+                    values.append(
+                        json.dumps(value) if field in CHAT_STATE_LIST_FIELDS else str(value)
+                    )
+                values.append(chat_id)
+                connection.execute(
+                    f"UPDATE chat_state SET {', '.join(assignments)} WHERE chat_id = ?",
+                    values,
+                )
+        return self.get_chat_state(chat_id)
+
+    def chat_state_exists(self, chat_id: int) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        return row is not None
+
+    def get_active_summary(self, chat_id: int) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM chat_summaries WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_summary(
+        self,
+        chat_id: int,
+        first_message_id: int,
+        last_message_id: int,
+        content: str,
+        tokens: int,
+        source_hash: str,
+    ) -> dict[str, Any]:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+            connection.execute(
+                """
+                INSERT INTO chat_summaries (
+                    chat_id, first_message_id, last_message_id, content,
+                    tokens, source_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_id,
+                    first_message_id,
+                    last_message_id,
+                    content,
+                    tokens,
+                    source_hash,
+                    utc_now(),
+                ),
+            )
+        summary = self.get_active_summary(chat_id)
+        if summary is None:
+            raise RuntimeError("Summary could not be read")
+        return summary
+
+    def list_summary_ranges(self, chat_id: int) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, chat_id, first_message_id, last_message_id,
+                       source_hash, created_at
+                FROM chat_summaries WHERE chat_id = ? ORDER BY id
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_chats(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -377,10 +579,151 @@ class Store:
         if chat is None:
             return False
         with self._connect() as connection:
+            for table in (
+                "chat_state",
+                "chat_summaries",
+                "attachment_chunks",
+                "attachment_chunks_fts",
+                "messages_fts",
+                "tool_results_fts",
+            ):
+                connection.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
             connection.execute("DELETE FROM chat_attachments WHERE chat_id = ?", (chat_id,))
             connection.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             connection.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
         return True
+
+    def sync_message_fts(self, chat_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM messages_fts WHERE chat_id = ?", (chat_id,))
+            connection.execute(
+                """
+                INSERT INTO messages_fts (message_id, chat_id, content)
+                SELECT id, chat_id, content FROM messages WHERE chat_id = ?
+                """,
+                (chat_id,),
+            )
+
+    def attachment_chunk_hashes(self, chat_id: int, attachment_id: int) -> dict[str, str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT path, source_hash FROM attachment_chunks
+                WHERE chat_id = ? AND attachment_id = ?
+                """,
+                (chat_id, attachment_id),
+            ).fetchall()
+        return {row["path"]: row["source_hash"] for row in rows}
+
+    def replace_attachment_chunks(
+        self,
+        chat_id: int,
+        attachment_id: int,
+        path: str,
+        source_hash: str,
+        chunks: list[dict[str, Any]],
+    ) -> None:
+        with self._connect() as connection:
+            old_ids = connection.execute(
+                """
+                SELECT id FROM attachment_chunks
+                WHERE chat_id = ? AND attachment_id = ? AND path = ?
+                """,
+                (chat_id, attachment_id, path),
+            ).fetchall()
+            connection.executemany(
+                "DELETE FROM attachment_chunks_fts WHERE chunk_id = ?",
+                [(row["id"],) for row in old_ids],
+            )
+            connection.execute(
+                """
+                DELETE FROM attachment_chunks
+                WHERE chat_id = ? AND attachment_id = ? AND path = ?
+                """,
+                (chat_id, attachment_id, path),
+            )
+            for chunk in chunks:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO attachment_chunks (
+                        chat_id, attachment_id, path, chunk_index, start_line,
+                        end_line, content, source_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chat_id,
+                        attachment_id,
+                        path,
+                        chunk["chunk_index"],
+                        chunk["start_line"],
+                        chunk["end_line"],
+                        chunk["content"],
+                        source_hash,
+                        utc_now(),
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO attachment_chunks_fts (chunk_id, chat_id, content) VALUES (?, ?, ?)",
+                    (int(cursor.lastrowid), chat_id, chunk["content"]),
+                )
+
+    def prune_attachment_chunks(self, chat_id: int, valid: dict[int, set[str]]) -> None:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, attachment_id, path FROM attachment_chunks WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchall()
+            stale = [
+                row["id"]
+                for row in rows
+                if row["path"] not in valid.get(int(row["attachment_id"]), set())
+            ]
+            connection.executemany(
+                "DELETE FROM attachment_chunks_fts WHERE chunk_id = ?",
+                [(chunk_id,) for chunk_id in stale],
+            )
+            connection.executemany(
+                "DELETE FROM attachment_chunks WHERE id = ?",
+                [(chunk_id,) for chunk_id in stale],
+            )
+
+    def list_attachment_chunks(self, chat_id: int) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, chat_id, attachment_id, path, chunk_index, start_line,
+                       end_line, content, source_hash, created_at
+                FROM attachment_chunks WHERE chat_id = ?
+                ORDER BY attachment_id, path, chunk_index
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def sync_tool_result_fts(self, chat_id: int) -> None:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT events.id, events.payload_json
+                FROM agent_events AS events
+                JOIN agent_runs AS runs ON runs.id = events.run_id
+                WHERE runs.chat_id = ? AND events.kind = 'tool_result'
+                ORDER BY events.id
+                """,
+                (chat_id,),
+            ).fetchall()
+            connection.execute("DELETE FROM tool_results_fts WHERE chat_id = ?", (chat_id,))
+            for row in rows:
+                payload = json.loads(row["payload_json"] or "{}")
+                content = (
+                    payload.get("content")
+                    or payload.get("content_preview")
+                    or json.dumps(payload, sort_keys=True)
+                )
+                connection.execute(
+                    "INSERT INTO tool_results_fts (event_id, chat_id, content) VALUES (?, ?, ?)",
+                    (row["id"], chat_id, str(content)),
+                )
 
     # ------------------------------------------------------------- agent runs
 

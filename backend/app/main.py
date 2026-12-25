@@ -19,6 +19,7 @@ from app.resources import bundle_root, default_db_path, frontend_dist, prepare_d
 from app.routers.adapters import create_adapters_router
 from app.routers.agent import create_agent_router
 from app.routers.core import create_core_router
+from app.routers.context import create_context_router
 from app.routers.evals import create_evals_router
 from app.routers.files_chat import create_files_chat_router
 from app.routers.inference import create_inference_router
@@ -105,6 +106,7 @@ def create_app(
     app.include_router(create_core_router(store))
     app.include_router(create_profiles_router(store))
     app.include_router(create_files_chat_router(store))
+    app.include_router(create_context_router(store, skills_dir))
     app.include_router(create_agent_router(store, skills_dir))
     app.include_router(create_runs_router())
     app.include_router(create_inference_router())

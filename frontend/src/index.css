@@ -2305,6 +2305,67 @@ tr.adapter-result.error td {
   margin-bottom: 6px;
 }
 
+.context-meter {
+  margin: 6px 2px 0;
+  font-size: 0.75rem;
+  text-align: right;
+}
+
+.context-meter.warning {
+  color: #f59e0b;
+}
+
+.context-meter.danger {
+  color: var(--danger, #ef4444);
+}
+
+.task-picker {
+  position: relative;
+}
+
+.task-picker .task-panel {
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: auto;
+  right: 0;
+  width: min(420px, 90vw);
+  max-height: 70vh;
+}
+
+.task-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  color: var(--fg-secondary);
+  font-size: 0.78rem;
+}
+
+.task-field textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-tertiary);
+  color: var(--fg-primary);
+  font: inherit;
+}
+
+.task-panel .primary {
+  margin: 4px 0 8px;
+}
+
+.task-readonly {
+  margin-top: 10px;
+  font-size: 0.8rem;
+}
+
+.task-readonly ul {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
 .skill-option {
   display: flex;
   align-items: flex-start;

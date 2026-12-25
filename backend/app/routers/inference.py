@@ -11,14 +11,12 @@ from pydantic import BaseModel, Field
 
 from app import file_tools
 from app.agent_runtime import AgentBudget, run_tool_loop
-from app.agent_tools import TOOLS_PROMPT
-from app.attachments import build_context_block
+from app.context_compiler import compile_context
 from app.discovery import model_load_roots
 from app.hooks import combined_output, run_event
 from app.inference import InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters, LoraAdapter
-from app.skills import build_skills_prompt
 
 
 class LoadModelRequest(BaseModel):
@@ -117,58 +115,44 @@ def create_inference_router() -> APIRouter:
     @router.post("/chat/stream")
     def chat_stream(request: Request, payload: ChatStreamRequest) -> StreamingResponse:
         active = manager(request)
-        if not active.status()["loaded"]:
+        provider_status = active.status()
+        if not provider_status["loaded"]:
             raise HTTPException(status_code=409, detail="No model is loaded")
 
         store = request.app.state.store
         skills_dir = Path(request.app.state.skills_dir)
-
-        system_parts: list[str] = []
-        if payload.system_prompt.strip():
-            system_parts.append(payload.system_prompt.strip())
-
-        if payload.chat_id is not None:
-            attachments = store.list_attachments(payload.chat_id)
-            if attachments:
-                attached_block = build_context_block(attachments)
-                if attached_block:
-                    system_parts.append(attached_block)
-
-        if payload.skills:
-            skills_block = build_skills_prompt(skills_dir, payload.skills)
-            if skills_block:
-                system_parts.append(skills_block)
-
+        configured_hooks = store.get_setting("hooks", [])
+        configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
         tools_enabled = (
             payload.use_tools
             if payload.use_tools is not None
             else bool(store.get_setting("file_tools_enabled", False))
         )
         roots = store.list_scan_roots()
-        if tools_enabled and roots and active.supports_tools():
-            system_parts.append(TOOLS_PROMPT)
-        else:
-            tools_enabled = False
+        tools_enabled = bool(tools_enabled and roots and active.supports_tools())
+        loaded_parameters = provider_status.get("parameters") or {}
+        loaded_n_ctx = loaded_parameters.get("n_ctx") if isinstance(loaded_parameters, dict) else None
+        try:
+            compiled = compile_context(
+                store,
+                provider_status,
+                loaded_n_ctx,
+                payload,
+                skills_dir,
+                configured_hooks,
+                payload.message,
+                payload.history,
+                payload.chat_id,
+                inference=active,
+                allow_compaction=True,
+                tools_enabled=tools_enabled,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="Chat not found") from error
+        messages: list[dict[str, Any]] = compiled["messages"]
 
         sampling = payload.parameters.model_dump() if payload.parameters else {}
         adapters = [adapter.model_dump(exclude_none=True) for adapter in payload.adapters]
-        configured_hooks = store.get_setting("hooks", [])
-        configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
-
-        pre_results = run_event(
-            configured_hooks,
-            "pre_prompt",
-            {"chat_id": payload.chat_id, "message": payload.message, "skills": payload.skills},
-        )
-        hook_context = combined_output(pre_results)
-        if hook_context:
-            system_parts.append("## Hook context\n" + hook_context)
-
-        messages: list[dict[str, Any]] = []
-        if system_parts:
-            messages.append({"role": "system", "content": "\n\n".join(system_parts)})
-        messages.extend(payload.history)
-        messages.append({"role": "user", "content": payload.message})
 
         budget = AgentBudget()
         budget_data = asdict(budget)
@@ -294,7 +278,13 @@ def create_inference_router() -> APIRouter:
                     yield error_sse(error)
 
                 finalize(status, error)
-                run_status: dict[str, Any] = {"run_status": status}
+                run_status: dict[str, Any] = {
+                    "run_status": status,
+                    "prompt_tokens": compiled["total_tokens"],
+                    "context_budget": compiled["budget_tokens"],
+                    "compacted": compiled["compacted"],
+                    "retrieved": compiled["retrieved"],
+                }
                 if timings:
                     run_status["timings"] = timings
                 yield sse(run_status)
