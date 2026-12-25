@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import platform
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -30,6 +32,10 @@ class InferenceManager:
         self.model_path: str | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
+        # Serializes load/unload so two clicks (or two browser tabs) cannot
+        # race each other on the same port and kill each other's server.
+        self._lock = threading.RLock()
+        self._load_signature: str | None = None
 
     def _backend_reason(self) -> str:
         if self.backend == ServingBackend.llama_server:
@@ -73,13 +79,16 @@ class InferenceManager:
         }
 
     def unload(self) -> dict[str, Any]:
-        if self.provider is not None:
-            self.provider.stop()
-        self.provider = None
-        self.model_path = None
-        self.parameters = {}
-        self.adapters = []
-        self.backend = ServingBackend.llama_server
+        with self._lock:
+            provider = self.provider
+            self.provider = None
+            self.model_path = None
+            self.parameters = {}
+            self.adapters = []
+            self.backend = ServingBackend.llama_server
+            self._load_signature = None
+            if provider is not None:
+                provider.stop()
         return self.status()
 
     @staticmethod
@@ -125,21 +134,53 @@ class InferenceManager:
             slot.setdefault("scale", adapter.get("alpha", 1.0))
             slots.append(slot)
 
-        self.unload()
-        provider = self._make_provider(selected)
-        profile = {
-            "base_model": str(path.resolve()) if path.exists() else model_path,
-            "parameters": merged,
-            "adapter_slots": slots,
-            "launch_flags": launch_flags or [],
-            "port": port or (18081 if selected == ServingBackend.llama_server else 18082),
-        }
-        provider.start(profile)
-        self.provider = provider
-        self.backend = selected
-        self.model_path = profile["base_model"]
-        self.parameters = merged
-        self.adapters = slots
+        resolved_model = str(path.resolve()) if path.exists() else model_path
+        resolved_port = port or (18081 if selected == ServingBackend.llama_server else 18082)
+        signature = json.dumps(
+            {
+                "backend": selected.value,
+                "model": resolved_model,
+                "parameters": merged,
+                "adapters": [[slot.get("path"), slot.get("scale"), slot.get("slot")] for slot in slots],
+                "port": resolved_port,
+                "launch_flags": list(launch_flags or []),
+            },
+            sort_keys=True,
+            default=str,
+        )
+        with self._lock:
+            if (
+                self.provider is not None
+                and self._load_signature == signature
+                and bool(self.provider.health().get("ok"))
+            ):
+                # Duplicate load of the exact same configuration: keep the
+                # already-running server instead of restarting it.
+                return self.status()
+            self.unload()
+            provider = self._make_provider(selected)
+            profile = {
+                "base_model": resolved_model,
+                "parameters": merged,
+                "adapter_slots": slots,
+                "launch_flags": launch_flags or [],
+                "port": resolved_port,
+            }
+            try:
+                provider.start(profile)
+            except Exception:
+                # Never leave an orphaned server behind after a failed start.
+                try:
+                    provider.stop()
+                except Exception:
+                    pass
+                raise
+            self.provider = provider
+            self.backend = selected
+            self.model_path = profile["base_model"]
+            self.parameters = merged
+            self.adapters = slots
+            self._load_signature = signature
         return self.status()
 
     def supports_tools(self) -> bool:

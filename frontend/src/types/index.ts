@@ -4,6 +4,8 @@ export interface ModelRecord {
   format: 'gguf' | 'safetensors' | 'pytorch' | 'unknown';
   size_bytes: number;
   modified_at: number;
+  fit?: FitHint;
+  exists?: boolean;
   metadata?: {
     quantization?: string;
     architecture?: string;

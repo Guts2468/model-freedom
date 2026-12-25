@@ -80,11 +80,16 @@ class LlamaServerProvider:
             command.extend(["-c", str(int(parameters["n_ctx"]))])
         if parameters.get("n_gpu_layers") is not None:
             command.extend(["-ngl", str(int(parameters["n_gpu_layers"]))])
+        lora_paths: list[str] = []
         for slot in slots:
             adapter_path = Path(str(slot["path"])).expanduser()
             if not adapter_path.is_file():
                 raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
-            command.extend(["--lora", str(adapter_path.resolve())])
+            lora_paths.append(str(adapter_path.resolve()))
+        if lora_paths:
+            # llama.cpp deprecated repeated --lora flags: only the last one is
+            # honored. Pass every adapter as one comma-separated list instead.
+            command.extend(["--lora", ",".join(lora_paths)])
         command.extend(str(flag) for flag in (profile.get("launch_flags") or []))
 
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -289,12 +294,21 @@ class LlamaServerProvider:
         response = self.http.post(self._url("/lora-adapters"), json=scales, timeout=10.0)
         response.raise_for_status()
 
-    def _wait_until_healthy(self, timeout_s: float = 30.0) -> None:
+    def _log_tail(self, limit: int = 700) -> str:
+        if not self.log_path or not self.log_path.is_file():
+            return ""
+        try:
+            data = self.log_path.read_text(errors="replace")[-limit:].strip()
+        except OSError:
+            return ""
+        return f" (log tail: {data})" if data else ""
+
+    def _wait_until_healthy(self, timeout_s: float = 300.0) -> None:
         deadline = time.time() + timeout_s
         last_error = "llama-server did not become healthy"
         while time.time() < deadline:
             if self.process is not None and self.process.poll() is not None:
-                raise RuntimeError("llama-server exited during startup")
+                raise RuntimeError(f"llama-server exited during startup{self._log_tail()}")
             try:
                 response = self.http.get(self._url("/health"), timeout=1.0)
                 if response.status_code == 200:
@@ -304,4 +318,6 @@ class LlamaServerProvider:
                 last_error = str(error)
             time.sleep(0.05 if self.runner is not default_runner else 0.2)
         self.stop()
-        raise RuntimeError(last_error)
+        raise RuntimeError(
+            f"llama-server did not become healthy within {timeout_s:.0f}s ({last_error}){self._log_tail()}"
+        )

@@ -18,6 +18,7 @@ from app.discovery import (
 )
 from app.hub import (
     DownloadManager,
+    classify_fit,
     fetch_repo_variants,
     load_recommended_catalog,
     validate_repo_id,
@@ -52,6 +53,49 @@ class VerifyModelRequest(BaseModel):
 
 class RegisterModelRequest(BaseModel):
     path: str
+
+
+_SHARD_GGUF = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def resolve_model_folder(folder: Path) -> Path:
+    """Resolve a model folder to the GGUF file llama-server should load.
+
+    Picks the single loadable GGUF (first shard of a split set). Raises a
+    ValueError with an actionable message when the folder has several models,
+    only safetensors, or nothing usable.
+    """
+    candidates: list[Path] = []
+    for path in sorted(folder.rglob("*.gguf")):
+        if not path.is_file():
+            continue
+        lowered = path.name.lower()
+        if (
+            lowered.startswith("mmproj")
+            or lowered.startswith("mtp-")
+            or "lora" in lowered
+            or lowered.endswith(".part")
+        ):
+            continue
+        match = _SHARD_GGUF.search(path.name)
+        if match and int(match.group(1)) > 1:
+            continue  # llama-server loads the split set from its first shard
+        candidates.append(path)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        names = ", ".join(item.name for item in candidates[:6])
+        more = f" (+{len(candidates) - 6} more)" if len(candidates) > 6 else ""
+        raise ValueError(
+            f"Folder contains {len(candidates)} GGUF models: {names}{more}. "
+            "Pick a specific file, or point at a folder with one model."
+        )
+    if any(folder.rglob("*.safetensors")):
+        raise ValueError(
+            "This folder is a Hugging Face safetensors model. llama-server only serves GGUF files; "
+            "convert it first with llama.cpp's convert_hf_to_gguf.py, then load the resulting .gguf."
+        )
+    raise ValueError("No loadable GGUF model file found in that folder")
 
 
 class HubDownloadRequest(BaseModel):
@@ -147,17 +191,35 @@ def create_core_router(store: Store) -> APIRouter:
     def scan(request: Request) -> dict[str, Any]:
         prepare_auto_discovery(store, request.app.state.database_path)
         found = scan_roots(store.list_scan_roots(), store)
-        return {"found": found, "total": len(store.list_models())}
+        # Drop records whose files disappeared so stale paths do not linger in
+        # the model picker.
+        removed = 0
+        for model in store.list_models():
+            if not Path(str(model["path"])).exists():
+                store.delete_model(str(model["path"]))
+                removed += 1
+        return {"found": found, "removed": removed, "total": len(store.list_models())}
 
     @router.get("/models")
     def list_models() -> list[dict[str, Any]]:
-        return store.list_models()
+        device = device_status()
+        models = store.list_models()
+        for model in models:
+            path = Path(str(model["path"]))
+            model["exists"] = path.exists()
+            model["fit"] = classify_fit(int(model.get("size_bytes") or 0), device)
+        return models
 
     @router.post("/models/register")
     def register_model(payload: RegisterModelRequest) -> dict[str, Any]:
         path = Path(payload.path).expanduser()
         if not path.is_absolute():
             raise HTTPException(status_code=400, detail="Model path must be absolute")
+        if path.is_dir():
+            try:
+                path = resolve_model_folder(path)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Model file not found")
         fmt = detect_format(path)

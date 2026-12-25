@@ -82,6 +82,15 @@ def create_inference_router() -> APIRouter:
         )
         try:
             if selected != ServingBackend.vllm_http:
+                if Path(payload.model_path).suffix.lower() != ".gguf":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "llama-server only loads GGUF files (got "
+                            f"{Path(payload.model_path).suffix or 'no extension'}). "
+                            "Convert the Hugging Face safetensors model to GGUF first."
+                        ),
+                    )
                 file_tools.ensure_within_roots(Path(payload.model_path), load_roots)
             for adapter in payload.loras:
                 if adapter.enabled:

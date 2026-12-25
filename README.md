@@ -86,7 +86,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 121 passed.
+Result: 129 passed.
 
 ## API Endpoints
 | Method | Path | Description |

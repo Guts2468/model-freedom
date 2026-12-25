@@ -127,10 +127,16 @@ def create_app(
             if candidate.is_file() and (
                 candidate == dist_resolved or dist_resolved in candidate.parents
             ):
-                return FileResponse(candidate)
+                response = FileResponse(candidate)
+                response.headers["Cache-Control"] = "no-store, max-age=0"
+                return response
             index = dist_root / "index.html"
             if index.is_file():
-                return FileResponse(index)
+                # Never cache the HTML shell: it names the hashed JS/CSS bundle,
+                # and a stale copy keeps a rebuilt app on old code.
+                response = FileResponse(index)
+                response.headers["Cache-Control"] = "no-store, max-age=0"
+                return response
             raise HTTPException(status_code=404, detail="Frontend build not found")
 
     return app

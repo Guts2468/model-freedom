@@ -116,7 +116,9 @@ def test_llama_server_start_uses_lora_init_without_apply_and_zeros_scales(tmp_pa
     command = launched["command"]
     assert command[0] == "llama-server"
     assert "-m" in command and str(model) in command
-    assert command.count("--lora") == 2
+    assert command.count("--lora") == 1
+    lora_arg = command[command.index("--lora") + 1]
+    assert lora_arg == f"{adapter_a},{adapter_b}"
     assert "--lora-init-without-apply" in command
     assert "--port" in command and "18081" in command
     assert "--no-cache-prompt" in command

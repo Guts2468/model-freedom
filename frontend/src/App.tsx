@@ -215,6 +215,35 @@ export default function App() {
     setNotice(`Added "${adapter.name}" to the model config. Open Library and press Load Model to serve it with this adapter.`);
   };
 
+  const toggleAdapterInModel = (adapter: LoRAAdapter) => {
+    setConfig(prev => {
+      if (prev.lora_adapters.some(item => item.path === adapter.path)) {
+        return {
+          ...prev,
+          lora_adapters: prev.lora_adapters.filter(item => item.path !== adapter.path),
+        };
+      }
+      const scale = adapter.scale ?? adapter.alpha ?? 1;
+      return {
+        ...prev,
+        lora_adapters: [
+          ...prev.lora_adapters,
+          { ...adapter, enabled: true, alpha: scale, scale },
+        ],
+      };
+    });
+  };
+
+  const setAdapterScaleInModel = (path: string, scale: number) => {
+    const value = Number.isFinite(scale) ? Math.min(2, Math.max(0, scale)) : 1;
+    setConfig(prev => ({
+      ...prev,
+      lora_adapters: prev.lora_adapters.map(adapter =>
+        adapter.path === path ? { ...adapter, scale: value, alpha: value } : adapter,
+      ),
+    }));
+  };
+
   const handleLoadModel = async () => {
     const modelPath = config.model_path.trim() || selectedModel?.path;
     if (!modelPath) return;
@@ -354,6 +383,8 @@ export default function App() {
       settings={settings}
       loadedPath={inferenceStatus.model_path}
       loading={loading}
+      adapters={inventoryAdapters}
+      attachedAdapters={config.lora_adapters}
       onSelect={handleModelSelect}
       onLoad={() => void handleLoadModel()}
       onRefresh={async () => {
@@ -362,6 +393,8 @@ export default function App() {
       }}
       onOpenHub={() => setActiveTab('hub')}
       onSettingsChanged={refreshRuntime}
+      onToggleAdapter={toggleAdapterInModel}
+      onSetAdapterScale={setAdapterScaleInModel}
     />
   );
 
