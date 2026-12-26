@@ -1,0 +1,45 @@
+{
+  "name": "baseline",
+  "model": "synthetic-offline-baseline",
+  "adapter_scales": [{"id": 0, "scale": 0.5}],
+  "context": {"n_ctx": 2048},
+  "sampling": {"temperature": 0.0, "top_p": 1.0},
+  "warmup": [
+    {
+      "task_id": "exact_json",
+      "sse": "data: {\"token\": \"{\\\"ok\\\": true, \\\"n\\\": 2}\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.05,
+      "ttft_s": 0.02,
+      "completion_tokens": 8
+    }
+  ],
+  "measured": [
+    {
+      "task_id": "exact_json",
+      "sse": "data: {\"run_id\": 1}\n\ndata: {\"token\": \"{\\\"ok\\\": true, \\\"n\\\": 2}\"}\n\ndata: {\"run_status\": \"completed\", \"prompt_tokens\": 24}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.12,
+      "ttft_s": 0.04,
+      "completion_tokens": 10
+    },
+    {
+      "task_id": "code_answer",
+      "sse": "data: {\"token\": \"```python\\n\"}\n\ndata: {\"token\": \"def add(a, b):\\n    return a + b\\n\"}\n\ndata: {\"token\": \"```\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.18,
+      "ttft_s": 0.05,
+      "completion_tokens": 16
+    },
+    {
+      "task_id": "relevant_file_retrieval",
+      "sse": "data: {\"token\": \"The relevant file is notes/alpha.txt \"}\n\ndata: {\"token\": \"and the marker is ALPHA-17.\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.16,
+      "ttft_s": 0.06
+    },
+    {
+      "task_id": "retained_constraints",
+      "sse": "data: {\"reasoning\": \"remember the prefix\"}\n\ndata: {\"token\": \"KEEP: 4\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.11,
+      "ttft_s": 0.03,
+      "completion_tokens": 4
+    }
+  ]
+}

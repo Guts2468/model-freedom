@@ -2,13 +2,27 @@ import { useState, useEffect } from 'react';
 import { api } from '../api/client';
 import type { LayoutConfig, NavTab, Settings } from '../types';
 import { pickDirectory } from '../desktopBridge';
+import {
+  ADVISORY_CACHE_TYPES,
+  UNSET,
+  buildAdvisoryPatch,
+  draftsFromSettings,
+  type AdvisoryDirty,
+  type AdvisoryDrafts,
+  type AdvisoryErrors,
+  type AdvisorySettingKey,
+} from '../lib/settingsAssumptions';
 import { DirectoryBrowser } from './DirectoryBrowser';
 
 interface SettingsPanelProps {
   onClose: () => void;
   layout: LayoutConfig;
   onLayoutChange: (patch: Partial<LayoutConfig>) => void;
+  onSettingsChanged?: () => Promise<void> | void;
 }
+
+const ADVISORY_EXPLANATION =
+  'Advisory assumptions only: these values feed the offline memory estimate when no matching launch flags are available. They never change model launch settings. Load Model uses the actual provider/config flags (for example --cache-type-k/-ctk and --cache-type-v/-ctv), which take precedence for a loaded model. Blank means unset (the estimate stays unknown); 0 is an explicit zero-byte assumption. While a model is resident in VRAM, free VRAM already includes its allocation, so the backend withholds a headroom verdict until you unload it.';
 
 const NAV_OPTIONS: Array<{ id: NavTab; label: string }> = [
   { id: 'hub', label: 'Model hub' },
@@ -20,13 +34,16 @@ const NAV_OPTIONS: Array<{ id: NavTab; label: string }> = [
   { id: 'skills', label: 'Skills & Hooks' },
 ];
 
-export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanelProps) {
+export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChanged }: SettingsPanelProps) {
   const [, setSettings] = useState<Settings | null>(null);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState<string>('');
   const [hfOptIn, setHfOptIn] = useState(false);
   const [fileToolsEnabled, setFileToolsEnabled] = useState(false);
   const [vllmOptIn, setVllmOptIn] = useState(false);
+  const [advisoryDrafts, setAdvisoryDrafts] = useState<AdvisoryDrafts>(() => draftsFromSettings(null));
+  const [advisoryDirty, setAdvisoryDirty] = useState<AdvisoryDirty>({});
+  const [advisoryErrors, setAdvisoryErrors] = useState<AdvisoryErrors>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hfQuery, setHfQuery] = useState('');
@@ -34,8 +51,8 @@ export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanel
   const [browserOpen, setBrowserOpen] = useState(false);
 
   useEffect(() => {
-    fetchSettings();
-    fetchScanRoots();
+    void fetchSettings();
+    void fetchScanRoots();
   }, []);
 
   const fetchSettings = async () => {
@@ -45,9 +62,23 @@ export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanel
       setHfOptIn(!!data.hf_opt_in);
       setFileToolsEnabled(!!data.file_tools_enabled);
       setVllmOptIn(!!data.vllm_opt_in);
+      setAdvisoryDrafts(draftsFromSettings(data));
+      setAdvisoryDirty({});
+      setAdvisoryErrors({});
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch settings');
     }
+  };
+
+  const setAdvisoryField = (key: AdvisorySettingKey, value: string) => {
+    setAdvisoryDrafts(prev => ({ ...prev, [key]: value }));
+    setAdvisoryDirty(prev => ({ ...prev, [key]: true }));
+    setAdvisoryErrors(prev => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const fetchScanRoots = async () => {
@@ -74,13 +105,28 @@ export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanel
   };
 
   const handleSaveSettings = async () => {
+    const { patch, errors } = buildAdvisoryPatch(advisoryDrafts, advisoryDirty);
+    if (Object.keys(errors).length > 0) {
+      setAdvisoryErrors(errors);
+      setError('Fix the highlighted advisory inputs before saving.');
+      return;
+    }
     setLoading(true);
     setError(null);
+    setAdvisoryErrors({});
     try {
-      await api.updateSettings({ hf_opt_in: hfOptIn, file_tools_enabled: fileToolsEnabled, vllm_opt_in: vllmOptIn });
-      const data = await api.settings();
-      setSettings(data);
+      const updated = await api.updateSettings({
+        hf_opt_in: hfOptIn,
+        file_tools_enabled: fileToolsEnabled,
+        vllm_opt_in: vllmOptIn,
+        ...patch,
+      });
+      setSettings(updated);
+      setAdvisoryDrafts(draftsFromSettings(updated));
+      setAdvisoryDirty({});
+      await onSettingsChanged?.();
     } catch (e) {
+      // Keep dirty drafts and errors intact so a failed save never discards edits.
       setError(e instanceof Error ? e.message : 'Save settings failed');
     } finally {
       setLoading(false);
@@ -304,6 +350,119 @@ export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanel
         >
           Reset layout
         </button>
+      </div>
+
+      <div className="settings-section advisory-settings">
+        <h4>Memory Advisory Assumptions</h4>
+        <p className="muted advisory-settings-explanation">{ADVISORY_EXPLANATION}</p>
+        <div className="advisory-setting-row">
+          <label htmlFor="advisory-cache-k">KV cache type K</label>
+          <select
+            id="advisory-cache-k"
+            value={advisoryDrafts.memory_estimate_cache_type_k}
+            onChange={e => setAdvisoryField('memory_estimate_cache_type_k', e.target.value)}
+            disabled={loading}
+          >
+            <option value={UNSET}>Unset (no assumption)</option>
+            {ADVISORY_CACHE_TYPES.map(type => (
+              <option key={type} value={type}>{type}</option>
+            ))}
+            {advisoryDrafts.memory_estimate_cache_type_k !== UNSET &&
+              !ADVISORY_CACHE_TYPES.includes(advisoryDrafts.memory_estimate_cache_type_k as typeof ADVISORY_CACHE_TYPES[number]) && (
+                <option value={advisoryDrafts.memory_estimate_cache_type_k}>
+                  {advisoryDrafts.memory_estimate_cache_type_k} (from server)
+                </option>
+              )}
+          </select>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => setAdvisoryField('memory_estimate_cache_type_k', UNSET)}
+            disabled={loading || advisoryDrafts.memory_estimate_cache_type_k === UNSET}
+          >
+            Clear
+          </button>
+          {advisoryErrors.memory_estimate_cache_type_k && (
+            <span className="error">{advisoryErrors.memory_estimate_cache_type_k}</span>
+          )}
+        </div>
+        <div className="advisory-setting-row">
+          <label htmlFor="advisory-cache-v">KV cache type V</label>
+          <select
+            id="advisory-cache-v"
+            value={advisoryDrafts.memory_estimate_cache_type_v}
+            onChange={e => setAdvisoryField('memory_estimate_cache_type_v', e.target.value)}
+            disabled={loading}
+          >
+            <option value={UNSET}>Unset (no assumption)</option>
+            {ADVISORY_CACHE_TYPES.map(type => (
+              <option key={type} value={type}>{type}</option>
+            ))}
+            {advisoryDrafts.memory_estimate_cache_type_v !== UNSET &&
+              !ADVISORY_CACHE_TYPES.includes(advisoryDrafts.memory_estimate_cache_type_v as typeof ADVISORY_CACHE_TYPES[number]) && (
+                <option value={advisoryDrafts.memory_estimate_cache_type_v}>
+                  {advisoryDrafts.memory_estimate_cache_type_v} (from server)
+                </option>
+              )}
+          </select>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => setAdvisoryField('memory_estimate_cache_type_v', UNSET)}
+            disabled={loading || advisoryDrafts.memory_estimate_cache_type_v === UNSET}
+          >
+            Clear
+          </button>
+          {advisoryErrors.memory_estimate_cache_type_v && (
+            <span className="error">{advisoryErrors.memory_estimate_cache_type_v}</span>
+          )}
+        </div>
+        <div className="advisory-setting-row">
+          <label htmlFor="advisory-overhead">Runtime overhead (MiB)</label>
+          <input
+            id="advisory-overhead"
+            type="text"
+            inputMode="decimal"
+            value={advisoryDrafts.memory_estimate_runtime_overhead_bytes}
+            onChange={e => setAdvisoryField('memory_estimate_runtime_overhead_bytes', e.target.value)}
+            placeholder="Unset (blank)"
+            disabled={loading}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => setAdvisoryField('memory_estimate_runtime_overhead_bytes', '')}
+            disabled={loading || advisoryDrafts.memory_estimate_runtime_overhead_bytes === ''}
+          >
+            Clear
+          </button>
+          {advisoryErrors.memory_estimate_runtime_overhead_bytes && (
+            <span className="error">{advisoryErrors.memory_estimate_runtime_overhead_bytes}</span>
+          )}
+        </div>
+        <div className="advisory-setting-row">
+          <label htmlFor="advisory-reserve">Reserve (MiB)</label>
+          <input
+            id="advisory-reserve"
+            type="text"
+            inputMode="decimal"
+            value={advisoryDrafts.memory_estimate_reserve_bytes}
+            onChange={e => setAdvisoryField('memory_estimate_reserve_bytes', e.target.value)}
+            placeholder="Unset (blank)"
+            disabled={loading}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => setAdvisoryField('memory_estimate_reserve_bytes', '')}
+            disabled={loading || advisoryDrafts.memory_estimate_reserve_bytes === ''}
+          >
+            Clear
+          </button>
+          {advisoryErrors.memory_estimate_reserve_bytes && (
+            <span className="error">{advisoryErrors.memory_estimate_reserve_bytes}</span>
+          )}
+        </div>
       </div>
 
       <div className="settings-section">

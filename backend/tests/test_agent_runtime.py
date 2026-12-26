@@ -598,3 +598,27 @@ def test_blocked_run_with_raw_tool_tag_synthesis_uses_fallback_text(tmp_path: Pa
     text = "".join(event.get("token", "") for event in events)
     assert "<tool_call" not in text
     assert "Stopped before completing" in text
+
+
+def test_tool_loop_streams_reasoning_events(tmp_path: Path):
+    from app.agent_runtime import AgentBudget, run_tool_loop
+
+    def handler(call, messages, tools, tool_choice):
+        message = text_message("Final answer")
+        message["reasoning_content"] = "step-by-step thinking"
+        return message
+
+    fake = FakeInference(handler)
+    events, result = drain(
+        run_tool_loop(
+            messages=[{"role": "user", "content": "hi"}],
+            complete=fake.complete,
+            roots=[str(tmp_path)],
+            hooks=[],
+            chat_id=None,
+            budget=AgentBudget(),
+        )
+    )
+    assert any("step-by-step thinking" in str(event.get("reasoning", "")) for event in events)
+    assert result["status"] == "completed"
+    assert result["final_text"] == "Final answer"

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from app.agent_runtime import AgentBudget, run_tool_loop
 from app.context_compiler import compile_context
 from app.discovery import model_load_roots
 from app.hooks import combined_output, run_event
-from app.inference import InferenceManager
+from app.inference import InferenceBusyError, InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters, LoraAdapter
 
@@ -51,6 +52,67 @@ def _next_item(iterator: Any) -> tuple[bool, Any]:
         return True, next(iterator)
     except StopIteration as stop:
         return False, stop.value
+
+
+async def _finish_cleanup(awaitable: Any) -> None:
+    """Wait for worker cleanup even if the surrounding task was cancelled."""
+    task = asyncio.ensure_future(awaitable)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            pass
+    task.result()
+
+
+class _IteratorDriver:
+    """Own one synchronous iterator on a single dedicated worker thread.
+
+    next() and close() run on the same thread, so a running generator is never
+    closed from another thread and closing waits for an in-flight next() to
+    finish before the provider reservation is released.
+    """
+
+    def __init__(self, iterator: Any) -> None:
+        self._iterator = iterator
+        self._loop = asyncio.get_running_loop()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-stream")
+
+    async def next(self) -> tuple[bool, Any]:
+        return await self._loop.run_in_executor(self._executor, _next_item, self._iterator)
+
+    async def aclose(self) -> None:
+        try:
+            await _finish_cleanup(
+                self._loop.run_in_executor(self._executor, self._close)
+            )
+        finally:
+            self._executor.shutdown(wait=True)
+
+    def _close(self) -> None:
+        close = getattr(self._iterator, "close", None)
+        if callable(close):
+            close()
+
+
+class PinnedStreamingResponse(StreamingResponse):
+    """StreamingResponse that closes its generator and releases a provider pin."""
+
+    def __init__(self, content: Any, *, pin: Any = None, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._pin = pin
+
+    async def stream_response(self, send: Any) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            try:
+                aclose = getattr(self.body_iterator, "aclose", None)
+                if callable(aclose):
+                    await _finish_cleanup(aclose())
+            finally:
+                if self._pin is not None:
+                    self._pin.release()
 
 
 def create_inference_router() -> APIRouter:
@@ -119,55 +181,71 @@ def create_inference_router() -> APIRouter:
 
     @router.post("/inference/unload")
     def unload(request: Request) -> dict[str, Any]:
-        return manager(request).unload()
+        try:
+            return manager(request).unload()
+        except InferenceBusyError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
 
     @router.post("/chat/stream")
     def chat_stream(request: Request, payload: ChatStreamRequest) -> StreamingResponse:
         active = manager(request)
-        provider_status = active.status()
-        if not provider_status["loaded"]:
-            raise HTTPException(status_code=409, detail="No model is loaded")
-
-        store = request.app.state.store
-        skills_dir = Path(request.app.state.skills_dir)
-        configured_hooks = store.get_setting("hooks", [])
-        configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
-        tools_enabled = (
-            payload.use_tools
-            if payload.use_tools is not None
-            else bool(store.get_setting("file_tools_enabled", False))
-        )
-        roots = store.list_scan_roots()
-        tools_enabled = bool(tools_enabled and roots and active.supports_tools())
-        loaded_parameters = provider_status.get("parameters") or {}
-        loaded_n_ctx = loaded_parameters.get("n_ctx") if isinstance(loaded_parameters, dict) else None
+        pin_fn = getattr(active, "pin", None)
+        pinned = None
+        if callable(pin_fn):
+            try:
+                pinned, provider_status = active.pin()
+            except RuntimeError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
+        else:
+            provider_status = active.status()
         try:
-            compiled = compile_context(
-                store,
-                provider_status,
-                loaded_n_ctx,
-                payload,
-                skills_dir,
-                configured_hooks,
-                payload.message,
-                payload.history,
-                payload.chat_id,
-                inference=active,
-                allow_compaction=True,
-                tools_enabled=tools_enabled,
+            if not provider_status["loaded"]:
+                raise HTTPException(status_code=409, detail="No model is loaded")
+
+            store = request.app.state.store
+            skills_dir = Path(request.app.state.skills_dir)
+            configured_hooks = store.get_setting("hooks", [])
+            configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
+            tools_enabled = (
+                payload.use_tools
+                if payload.use_tools is not None
+                else bool(store.get_setting("file_tools_enabled", False))
             )
-        except KeyError as error:
-            raise HTTPException(status_code=404, detail="Chat not found") from error
-        messages: list[dict[str, Any]] = compiled["messages"]
+            roots = store.list_scan_roots()
+            tools_enabled = bool(tools_enabled and roots and active.supports_tools())
+            loaded_parameters = provider_status.get("parameters") or {}
+            loaded_n_ctx = loaded_parameters.get("n_ctx") if isinstance(loaded_parameters, dict) else None
+            try:
+                compiled = compile_context(
+                    store,
+                    provider_status,
+                    loaded_n_ctx,
+                    payload,
+                    skills_dir,
+                    configured_hooks,
+                    payload.message,
+                    payload.history,
+                    payload.chat_id,
+                    inference=active,
+                    allow_compaction=True,
+                    tools_enabled=tools_enabled,
+                )
+            except KeyError as error:
+                raise HTTPException(status_code=404, detail="Chat not found") from error
+            messages: list[dict[str, Any]] = compiled["messages"]
+            pin_kwargs = {"pin": pinned} if pinned is not None else {}
+            sampling = payload.parameters.model_dump() if payload.parameters else {}
+            adapters = [adapter.model_dump(exclude_none=True) for adapter in payload.adapters]
 
-        sampling = payload.parameters.model_dump() if payload.parameters else {}
-        adapters = [adapter.model_dump(exclude_none=True) for adapter in payload.adapters]
-
-        budget = AgentBudget()
-        budget_data = asdict(budget)
-        if tools_enabled:
-            budget_data["tools_enabled"] = True
-        run_id = store.create_run(payload.chat_id, budget_data)
+            budget = AgentBudget()
+            budget_data = asdict(budget)
+            if tools_enabled:
+                budget_data["tools_enabled"] = True
+            run_id = store.create_run(payload.chat_id, budget_data)
+        except BaseException:
+            if pinned is not None:
+                pinned.release()
+            raise
         cancel_state = {"disconnected": False}
 
         def is_cancelled() -> bool:
@@ -186,6 +264,7 @@ def create_inference_router() -> APIRouter:
                 adapters=adapters,
                 tools=tools,
                 tool_choice=tool_choice,
+                **pin_kwargs,
             )
 
         def sse(event: dict[str, Any]) -> str:
@@ -197,9 +276,11 @@ def create_inference_router() -> APIRouter:
         async def events() -> AsyncIterator[str]:
             status = "running"
             final_text = ""
+            reasoning_text = ""
             error: str | None = None
             timings: dict[str, Any] | None = None
             finalized = False
+            driver: _IteratorDriver | None = None
 
             def finalize(final_status: str, final_error: str | None) -> None:
                 nonlocal finalized
@@ -226,10 +307,11 @@ def create_inference_router() -> APIRouter:
                             budget=budget,
                             is_cancelled=is_cancelled,
                         )
+                        driver = _IteratorDriver(iterator)
                         while True:
                             if await request.is_disconnected():
                                 cancel_state["disconnected"] = True
-                            has_event, value = await asyncio.to_thread(_next_item, iterator)
+                            has_event, value = await driver.next()
                             if not has_event:
                                 if not isinstance(value, dict):
                                     raise RuntimeError("Agent runtime returned no result")
@@ -239,7 +321,10 @@ def create_inference_router() -> APIRouter:
                                 timings = value.get("timings")
                                 break
                             event = value
-                            if "activity" in event:
+                            if "reasoning" in event:
+                                reasoning_text += str(event["reasoning"])
+                                store.add_run_event(run_id, "reasoning", {"text": event["reasoning"]})
+                            elif "activity" in event:
                                 store.add_run_event(run_id, "activity", event)
                             elif "tool_call" in event:
                                 store.add_run_event(run_id, "tool_call", event["tool_call"])
@@ -249,7 +334,15 @@ def create_inference_router() -> APIRouter:
                         if status == "failed" and error:
                             yield error_sse(error)
                     else:
-                        iterator = active.stream(messages, sampling, adapters=adapters)
+                        deltas_fn = getattr(active, "stream_deltas", None)
+                        if callable(deltas_fn):
+                            iterator = deltas_fn(messages, sampling, adapters=adapters, **pin_kwargs)
+                        else:
+                            iterator = (
+                                ("content", token)
+                                for token in active.stream(messages, sampling, adapters=adapters, **pin_kwargs)
+                            )
+                        driver = _IteratorDriver(iterator)
                         while True:
                             disconnected = await request.is_disconnected()
                             if disconnected:
@@ -259,16 +352,17 @@ def create_inference_router() -> APIRouter:
                                 error = "Client disconnected" if disconnected else "Cancelled by user"
                                 yield sse({"activity": "Cancelled"})
                                 break
-                            has_token, token = await asyncio.to_thread(_next_item, iterator)
+                            has_token, item = await driver.next()
                             if not has_token:
                                 status = "completed"
                                 break
-                            final_text += str(token)
-                            yield sse({"token": str(token)})
-                        if status == "cancelled":
-                            close = getattr(iterator, "close", None)
-                            if callable(close):
-                                close()
+                            kind, text = item
+                            if kind == "reasoning":
+                                reasoning_text += text
+                                yield sse({"reasoning": text})
+                            else:
+                                final_text += text
+                                yield sse({"token": text})
 
                     if status not in {"cancelled", "failed"}:
                         post_results = run_event(
@@ -299,6 +393,10 @@ def create_inference_router() -> APIRouter:
                 yield sse(run_status)
                 yield sse({"done": True})
             finally:
+                # Close on the owning worker thread before releasing the pin so
+                # no provider can be stopped while its generator is still active.
+                if driver is not None:
+                    await _finish_cleanup(driver.aclose())
                 # If the client closes the stream early, the generator receives
                 # GeneratorExit here; still record a terminal run status.
                 if not finalized:
@@ -308,7 +406,9 @@ def create_inference_router() -> APIRouter:
                         "Stream closed before completion" if status == "running" else None
                     )
                     finalize(abandoned_status, abandoned_error)
+                if pinned is not None:
+                    pinned.release()
 
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return PinnedStreamingResponse(events(), pin=pinned, media_type="text/event-stream")
 
     return router

@@ -58,6 +58,8 @@ export function ChatInterface({
   const {
     currentChat,
     streaming,
+    streamingChatId,
+    openChat,
     activity,
     runStatus,
     pendingAttachments,
@@ -242,6 +244,10 @@ export function ChatInterface({
   for (let i = chatMessages.length - 1; i >= 0; i -= 1) {
     if (chatMessages[i].role === 'assistant') { lastAssistantIndex = i; break; }
   }
+  const streamingElsewhere = streaming && streamingChatId != null && currentChat?.id !== streamingChatId;
+  const streamingElsewhereChat = streamingElsewhere
+    ? chat.chats.find(item => item.id === streamingChatId)
+    : null;
 
   const composer = (
     <div className="composer">
@@ -540,6 +546,21 @@ export function ChatInterface({
       )}
 
       <div className="chat-messages">
+        {streamingElsewhere && (
+          <div className="foreign-stream-banner" role="status">
+            <span>
+              Response streaming in “{streamingElsewhereChat?.title || 'another chat'}”…
+            </span>
+            <button
+              type="button"
+              className="tool-chip"
+              onClick={() => { if (streamingChatId != null) void openChat(streamingChatId); }}
+            >
+              Switch
+            </button>
+            <button type="button" className="tool-chip danger" onClick={stopStreaming}>Stop</button>
+          </div>
+        )}
         {(!currentChat || (currentChat.messages || []).length === 0) && (
           <div className="chat-welcome">
             <h2>Ready when you are</h2>
@@ -552,6 +573,19 @@ export function ChatInterface({
             <div className="message-content">
               <ReactMarkdown>{msg.content}</ReactMarkdown>
             </div>
+            {msg.role === 'assistant' && msg.reasoning && (
+              <details
+                className={`thinking-block ${streaming && idx === lastAssistantIndex && !streamingElsewhere ? 'live' : ''}`}
+                open={streaming && idx === lastAssistantIndex && !streamingElsewhere ? true : undefined}
+              >
+                <summary>
+                  {streaming && idx === lastAssistantIndex && !streamingElsewhere ? 'Thinking…' : 'Thinking process'}
+                </summary>
+                <div className="thinking-content">
+                  <ReactMarkdown>{msg.reasoning}</ReactMarkdown>
+                </div>
+              </details>
+            )}
             {msg.role === 'assistant' && (
               <div className="message-actions">
                 <button
@@ -577,7 +611,7 @@ export function ChatInterface({
             )}
           </div>
         ))}
-        {streaming && (
+        {streaming && !streamingElsewhere && (
           <div className="message assistant streaming">
             <div className="message-role">Assistant</div>
             {activity && <div className="tool-activity">{activity}</div>}

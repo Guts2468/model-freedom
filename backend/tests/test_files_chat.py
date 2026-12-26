@@ -97,3 +97,22 @@ def test_truncate_messages_from_message_id(tmp_path: Path) -> None:
     assert response.status_code == 204
     assert [m["content"] for m in client.get(f"/api/chats/{chat_id}").json()["messages"]] == ["first"]
     assert client.delete(f"/api/chats/{chat_id}/messages/99999").status_code == 404
+
+
+def test_append_message_persists_reasoning(tmp_path: Path) -> None:
+    from app.store import Store
+
+    client = make_client(tmp_path)
+    chat_id = client.post("/api/chats", json={"title": "Thinking"}).json()["id"]
+    response = client.post(
+        f"/api/chats/{chat_id}/messages",
+        json={"role": "assistant", "content": "Answer", "reasoning": "Because 2 + 2 = 4"},
+    )
+    assert response.status_code == 201
+    message = response.json()["messages"][-1]
+    assert message["content"] == "Answer"
+    assert message["reasoning"] == "Because 2 + 2 = 4"
+
+    store = Store(tmp_path / "model-freedom.db")
+    store.append_message(chat_id, "assistant", "No reasoning here")
+    assert store.get_chat(chat_id)["messages"][-1]["reasoning"] == ""

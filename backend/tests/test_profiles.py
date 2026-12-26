@@ -64,3 +64,29 @@ def test_profile_api_rejects_invalid_sampling_values(tmp_path: Path) -> None:
     response = client.post("/api/profiles", json=payload)
 
     assert response.status_code == 422
+
+
+def test_profile_api_update_description_icon_skills_temperature(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    created = client.post("/api/profiles", json=profile_payload()).json()
+    profile_id = created["id"]
+
+    payload = profile_payload()
+    payload.update(
+        {
+            "name": "Research Assistant",
+            "description": "Long-form research with citations",
+            "icon": "🔬",
+            "skills": ["code-review", "debugging"],
+            "temperature": 0.35,
+        }
+    )
+    updated = client.patch(f"/api/profiles/{profile_id}", json=payload)
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["name"] == "Research Assistant"
+    assert body["description"] == "Long-form research with citations"
+    assert body["icon"] == "🔬"
+    assert body["skills"] == ["code-review", "debugging"]
+    assert body["parameters"]["temperature"] == 0.35
+    assert client.patch("/api/profiles/99999", json=payload).status_code == 404

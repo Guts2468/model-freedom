@@ -21,7 +21,14 @@ export interface Settings {
   vllm_opt_in?: boolean;
   setup_complete?: boolean;
   skill_router_enabled?: boolean;
+  /** Advisory-only assumptions for /api/models/memory-estimate; null means unset. */
+  memory_estimate_cache_type_k: string | null;
+  memory_estimate_cache_type_v: string | null;
+  memory_estimate_runtime_overhead_bytes: number | null;
+  memory_estimate_reserve_bytes: number | null;
 }
+
+export type SettingsUpdate = Partial<Settings>;
 
 export interface InferenceParameters {
   n_ctx: number;
@@ -118,6 +125,9 @@ export interface Profile {
   model_path: string;
   system_prompt: string;
   prompt_template: string;
+  description?: string;
+  icon?: string;
+  skills?: string[];
   parameters: InferenceParameters;
   loras: LoRAAdapter[];
 }
@@ -183,6 +193,7 @@ export interface ChatMessage {
   id?: number;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  reasoning?: string;
 }
 
 export interface TaskState {
@@ -254,9 +265,49 @@ export interface InferenceStatus {
   backend_available: boolean;
   loaded: boolean;
   model_path?: string;
+  parameters?: Partial<InferenceParameters> | null;
   adapters: unknown[];
   reason?: string;
   backend?: string;
+}
+
+export type MemoryEstimateStatus =
+  | 'unknown'
+  | 'insufficient_memory'
+  | 'advisory_within_reported_budget';
+
+export interface MemoryEstimateComponents {
+  estimated_total_bytes: number | null;
+  kv_cache_bytes: number | null;
+  weight_proxy_bytes?: number | null;
+  adapter_bytes?: number | null;
+  runtime_overhead_bytes?: number | null;
+  reserve_bytes?: number | null;
+}
+
+export interface MemoryEstimateTraced {
+  n_ctx?: number | null;
+  n_gpu_layers?: number | null;
+  cache_type_k?: string | null;
+  cache_type_v?: string | null;
+  runtime_overhead_bytes?: number | null;
+  reserve_bytes?: number | null;
+  n_parallel?: number | null;
+  free_vram_bytes?: number | null;
+  adapter_bytes?: number | null;
+}
+
+/** Shared contract: POST /api/models/memory-estimate. Advisory only. */
+export interface MemoryEstimate {
+  status: MemoryEstimateStatus;
+  reasons: string[];
+  components: MemoryEstimateComponents;
+  free_vram_bytes: number | null;
+  advisory_headroom_bytes: number | null;
+  allocated_kv_tokens?: number | null;
+  assumptions?: string[];
+  disclaimer?: string;
+  traced?: MemoryEstimateTraced | null;
 }
 
 export interface FileEntry {

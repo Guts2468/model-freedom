@@ -22,6 +22,7 @@ class ChatCreateRequest(BaseModel):
 class ChatMessageRequest(BaseModel):
     role: str = Field(pattern="^(user|assistant|system)$")
     content: str
+    reasoning: str = ""
 
 
 class ChatImport(BaseModel):
@@ -88,7 +89,7 @@ def create_files_chat_router(store: Store) -> APIRouter:
     def append_message(chat_id: int, payload: ChatMessageRequest) -> dict[str, Any]:
         if store.get_chat(chat_id) is None:
             raise HTTPException(status_code=404, detail="Chat not found")
-        store.append_message(chat_id, payload.role, payload.content)
+        store.append_message(chat_id, payload.role, payload.content, payload.reasoning)
         chat = store.get_chat(chat_id)
         if chat is None:
             raise HTTPException(status_code=500, detail="Chat could not be read")

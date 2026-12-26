@@ -2,7 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
-import type { HFModel, LoRAAdapter, ModelRecord, Settings } from '../types';
+import { useMemoryEstimate } from '../hooks/useMemoryEstimate';
+import {
+  ADVISORY_ASSUMPTIONS_NOTE,
+  RESIDENT_MODEL_NOTE,
+  advisoryDisplay,
+  formatBinaryBytes,
+  isResidentModelBlocked,
+  modelKind,
+} from '../lib/advisory';
+import type { HealthStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 
 interface ModelPickerProps {
@@ -10,7 +19,14 @@ interface ModelPickerProps {
   selectedPath?: string;
   settings: Settings | null;
   loadedPath?: string;
+  /** Increments on settings changes and model load/unload, even with identical path/config. */
+  refreshKey?: number | string;
   loading: boolean;
+  /** Effective n_ctx / n_gpu_layers from the loaded or configured runtime. */
+  nCtx: number | null;
+  nGpuLayers: number | null;
+  health?: HealthStatus | null;
+  loadedAdapterCount?: number;
   adapters: LoRAAdapter[];
   attachedAdapters: LoRAAdapter[];
   onSelect: (model: ModelRecord) => void;
@@ -29,38 +45,95 @@ interface PanelPosition {
   maxHeight: number;
 }
 
-function formatSize(bytes: number): string {
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) {
-    return `${gb.toFixed(2)} GB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fitLabel(fit?: string): string {
-  if (fit === 'fits') return 'Fits GPU';
-  if (fit === 'too-large') return 'Too large';
-  return 'Tight fit';
-}
-
-type ModelKind = 'model' | 'safetensors' | 'adapter' | 'projector' | 'extra-shard';
-
-function modelKind(model: ModelRecord): ModelKind {
-  if (model.format !== 'gguf') {
-    return 'safetensors';
-  }
-  const lower = model.name.toLowerCase();
-  if (lower.startsWith('mmproj') || lower.startsWith('mtp-')) {
-    return 'projector';
-  }
-  if (lower.includes('lora') || lower.includes('adapter')) {
-    return 'adapter';
-  }
-  const shard = lower.match(/-(\d{5})-of-(\d{5})\.gguf$/);
-  if (shard && Number(shard[1]) > 1) {
-    return 'extra-shard';
-  }
-  return 'model';
+function AdvisoryBreakdown({ estimate, health }: { estimate: MemoryEstimate; health?: HealthStatus | null }) {
+  const display = advisoryDisplay(estimate, health);
+  const components = estimate.components || { estimated_total_bytes: null, kv_cache_bytes: null };
+  const headroomText = display.headroomBytes === null
+    ? 'unknown'
+    : formatBinaryBytes(display.headroomBytes);
+  const extraComponents: Array<{ label: string; value: number | null | undefined }> = [
+    { label: 'Weight proxy (file size only)', value: components.weight_proxy_bytes },
+    { label: 'KV cache', value: components.kv_cache_bytes },
+    { label: 'Adapter bytes', value: components.adapter_bytes },
+    { label: 'Runtime overhead', value: components.runtime_overhead_bytes },
+    { label: 'Reserve', value: components.reserve_bytes },
+  ];
+  return (
+    <div className="advisory-breakdown" role="status">
+      <div className="advisory-headline">
+        <span className={`fit-badge ${display.statusClass}`}>{display.statusLabel}</span>
+      </div>
+      <dl className="advisory-grid">
+        <div>
+          <dt>Advisory memory</dt>
+          <dd>{formatBinaryBytes(components.estimated_total_bytes)}</dd>
+        </div>
+        <div>
+          <dt>Free VRAM</dt>
+          <dd>{formatBinaryBytes(estimate.free_vram_bytes)}</dd>
+        </div>
+        {display.headroomLabel && (
+          <div>
+            <dt>{display.headroomLabel}</dt>
+            <dd>{headroomText}</dd>
+          </div>
+        )}
+      </dl>
+      <dl className="advisory-grid advisory-components">
+        {extraComponents
+          .filter(item => item.value !== undefined && item.value !== null)
+          .map(item => (
+            <div key={item.label}>
+              <dt>{item.label}</dt>
+              <dd>{formatBinaryBytes(item.value)}</dd>
+            </div>
+          ))}
+      </dl>
+      {display.reasons.length > 0 && (
+        <ul className="advisory-reasons">
+          {display.reasons.map(reason => <li key={reason}>{reason}</li>)}
+        </ul>
+      )}
+      {isResidentModelBlocked(estimate) && (
+        <p className="muted advisory-note">{RESIDENT_MODEL_NOTE}</p>
+      )}
+      {estimate.traced && (
+        <details className="advisory-details">
+          <summary>Assumptions used (traced)</summary>
+          <dl className="advisory-grid">
+            <div>
+              <dt>Cache K / V</dt>
+              <dd>{estimate.traced.cache_type_k ?? 'unknown'} / {estimate.traced.cache_type_v ?? 'unknown'}</dd>
+            </div>
+            <div>
+              <dt>Runtime overhead</dt>
+              <dd>{formatBinaryBytes(estimate.traced.runtime_overhead_bytes)}</dd>
+            </div>
+            <div>
+              <dt>Reserve</dt>
+              <dd>{formatBinaryBytes(estimate.traced.reserve_bytes)}</dd>
+            </div>
+            <div>
+              <dt>n_parallel</dt>
+              <dd>{estimate.traced.n_parallel ?? 'unknown'}</dd>
+            </div>
+          </dl>
+        </details>
+      )}
+      {Array.isArray(estimate.assumptions) && estimate.assumptions.length > 0 && (
+        <details className="advisory-details">
+          <summary>Modeling assumptions</summary>
+          <ul className="advisory-reasons">
+            {estimate.assumptions.map(item => <li key={item}>{item}</li>)}
+          </ul>
+        </details>
+      )}
+      <p className="muted advisory-disclaimer">
+        {estimate.disclaimer || 'Advisory estimate only; not a guarantee that the model will fit, load, or run.'}
+        {' '}Load stays a manual action. {ADVISORY_ASSUMPTIONS_NOTE}
+      </p>
+    </div>
+  );
 }
 
 export function ModelPicker({
@@ -68,7 +141,12 @@ export function ModelPicker({
   selectedPath,
   settings,
   loadedPath,
+  refreshKey = 0,
   loading,
+  nCtx,
+  nGpuLayers,
+  health,
+  loadedAdapterCount = 0,
   adapters,
   attachedAdapters,
   onSelect,
@@ -159,6 +237,15 @@ export function ModelPicker({
   }, [open]);
 
   const selected = models.find(model => model.path === selectedPath) || null;
+  const advisory = useMemoryEstimate({
+    model: selected,
+    nCtx,
+    nGpuLayers,
+    attachedAdapters,
+    loadedAdapterCount,
+    refreshKey,
+    enabled: open,
+  });
   const present = useMemo(() => models.filter(model => model.exists !== false), [models]);
   const loadable = useMemo(() => present.filter(model => modelKind(model) === 'model'), [present]);
   const hiddenSafetensors = present.filter(model => modelKind(model) === 'safetensors').length;
@@ -276,6 +363,24 @@ export function ModelPicker({
         placeholder="Search local models"
       />
 
+      <section className="advisory-section" aria-label="Memory advisory">
+        <h4>
+          Memory advisory · {selected ? selected.path : 'selected local GGUF'}
+          {' '}({loadedPath ? `resident model: ${loadedPath}` : 'no resident model'})
+        </h4>
+        {!selected ? (
+          <p className="muted">Select a local GGUF model to see an advisory memory breakdown.</p>
+        ) : advisory.skipReason ? (
+          <p className="muted advisory-reason">{advisory.skipReason}</p>
+        ) : advisory.loading ? (
+          <p className="muted">Computing advisory estimate…</p>
+        ) : advisory.error ? (
+          <div className="error advisory-error">{advisory.error}</div>
+        ) : advisory.estimate ? (
+          <AdvisoryBreakdown estimate={advisory.estimate} health={health} />
+        ) : null}
+      </section>
+
       <section>
         <h4>Local models</h4>
         {filtered.length === 0 ? (
@@ -292,12 +397,16 @@ export function ModelPicker({
             >
               <span>{model.name}</span>
               <span className="muted picker-meta">
-                <span className={`fit-badge ${model.fit || 'tight'}`}>{fitLabel(model.fit)}</span>
-                {model.metadata?.quantization || model.format} · {formatSize(model.size_bytes)}
+                <span title="File size is a weight proxy only, not a fit verdict.">
+                  {model.metadata?.quantization || model.format} · {formatBinaryBytes(model.size_bytes)} file
+                </span>
               </span>
             </button>
           ))
         )}
+        <p className="muted picker-hidden-note">
+          File size is a weight proxy only, not a fit verdict. Use the memory advisory above for projected memory and headroom.
+        </p>
         {(hiddenSafetensors > 0 || hiddenOther > 0) && (
           <p className="muted picker-hidden-note">
             {hiddenSafetensors > 0 && `${hiddenSafetensors} safetensors file${hiddenSafetensors === 1 ? '' : 's'} hidden — llama-server needs GGUF. `}
@@ -402,9 +511,13 @@ export function ModelPicker({
     document.body,
   ) : null;
 
+  const advisoryTitle = advisory.estimate
+    ? `${advisoryDisplay(advisory.estimate, health).statusLabel} · advisory memory ${formatBinaryBytes(advisory.estimate.components?.estimated_total_bytes)} · free VRAM ${formatBinaryBytes(advisory.estimate.free_vram_bytes)}`
+    : advisory.skipReason || advisory.error || 'Open for memory advisory';
+
   return (
     <div className="model-picker" ref={containerRef}>
-      <button className="secondary model-picker-toggle" onClick={toggleOpen}>
+      <button className="secondary model-picker-toggle" onClick={toggleOpen} title={advisoryTitle}>
         {selected ? selected.name : 'Select model'}
       </button>
       {selected && selected.path !== loadedPath && (

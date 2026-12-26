@@ -102,6 +102,7 @@ class Store:
                     chat_id INTEGER NOT NULL,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    reasoning TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY(chat_id) REFERENCES chats(id)
                 )
                 """
@@ -267,6 +268,9 @@ class Store:
             project_columns = {row["name"] for row in connection.execute("PRAGMA table_info(projects)")}
             if "path" not in project_columns:
                 connection.execute("ALTER TABLE projects ADD COLUMN path TEXT NOT NULL DEFAULT ''")
+            message_columns = {row["name"] for row in connection.execute("PRAGMA table_info(messages)")}
+            if "reasoning" not in message_columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
 
     def upsert_model(self, record: dict[str, Any]) -> None:
         with self._connect() as connection:
@@ -317,6 +321,10 @@ class Store:
                 """,
                 (key, json.dumps(value)),
             )
+
+    def delete_setting(self, key: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM settings WHERE key = ?", (key,))
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._connect() as connection:
@@ -371,6 +379,19 @@ class Store:
             profiles.append(profile)
         return profiles
 
+    def update_profile(self, profile_id: int, config: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_profile(profile_id)
+        if existing is None:
+            return None
+        merged = {**existing, **config}
+        merged.pop("id", None)
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE profiles SET name = ?, config_json = ? WHERE id = ?",
+                (merged.get("name", existing.get("name", "")), json.dumps(merged), profile_id),
+            )
+        return self.get_profile(profile_id)
+
     def delete_profile(self, profile_id: int) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
@@ -387,11 +408,11 @@ class Store:
             )
             return int(cursor.lastrowid)
 
-    def append_message(self, chat_id: int, role: str, content: str) -> None:
+    def append_message(self, chat_id: int, role: str, content: str, reasoning: str = "") -> None:
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)",
-                (chat_id, role, content),
+                "INSERT INTO messages (chat_id, role, content, reasoning) VALUES (?, ?, ?, ?)",
+                (chat_id, role, content, reasoning),
             )
 
     def delete_messages_from(self, chat_id: int, message_id: int) -> bool:
@@ -419,7 +440,7 @@ class Store:
             if chat is None:
                 return None
             rows = connection.execute(
-                "SELECT id, role, content FROM messages WHERE chat_id = ? ORDER BY id",
+                "SELECT id, role, content, reasoning FROM messages WHERE chat_id = ? ORDER BY id",
                 (chat_id,),
             ).fetchall()
             attachments = connection.execute(
@@ -442,7 +463,12 @@ class Store:
                 for row in attachments
             ],
             "messages": [
-                {"id": row["id"], "role": row["role"], "content": row["content"]}
+                {
+                    "id": row["id"],
+                    "role": row["role"],
+                    "content": row["content"],
+                    "reasoning": row["reasoning"] or "",
+                }
                 for row in rows
             ],
         }

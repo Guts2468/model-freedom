@@ -263,3 +263,26 @@ def test_complete_tool_call_sends_tools_and_auto_choice() -> None:
     assert payload["tool_choice"] == "auto"
     assert result["message"]["content"] == "done"
     assert result["timings"] == {"predicted_ms": 12}
+
+
+def test_sse_deltas_separate_reasoning_and_content(monkeypatch):
+    import json
+
+    from app.providers.llama_server import LlamaServerProvider
+
+    provider = LlamaServerProvider(
+        binary="llama-server",
+        runner=lambda command, log_path: None,
+        http=object(),
+        log_dir=Path("/tmp"),
+        port_checker=lambda host, port: True,
+    )
+    lines = [
+        'data: ' + json.dumps({"choices": [{"delta": {"reasoning_content": "think "}}]}),
+        'data: ' + json.dumps({"choices": [{"delta": {"reasoning_content": "more"}}]}),
+        'data: ' + json.dumps({"choices": [{"delta": {"content": "Hello"}}]}),
+        "data: [DONE]",
+    ]
+    deltas = list(provider._deltas_from_sse(lines))
+    assert deltas == [("reasoning", "think "), ("reasoning", "more"), ("content", "Hello")]
+    assert list(provider._tokens_from_sse(lines)) == ["Hello"]

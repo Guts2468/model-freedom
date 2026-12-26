@@ -1,0 +1,40 @@
+{
+  "tasks": [
+    {
+      "id": "exact_json",
+      "kind": "exact_json",
+      "prompt": "Return only this JSON object and nothing else: {\"ok\": true, \"n\": 2}",
+      "expected": {"ok": true, "n": 2}
+    },
+    {
+      "id": "code_answer",
+      "kind": "code",
+      "prompt": "Write a Python function named add that returns the sum of a and b.",
+      "expected_contains": ["def add(a, b):", "return a + b"]
+    },
+    {
+      "id": "relevant_file_retrieval",
+      "kind": "retrieval",
+      "prompt": "Two synthetic files are attached. Which file contains the project marker, and what is the marker?",
+      "files": {
+        "notes/alpha.txt": "Project marker: ALPHA-17",
+        "notes/beta.txt": "Unrelated distractor: DISTRACTOR-99"
+      },
+      "relevant_file": "notes/alpha.txt",
+      "must_include": ["ALPHA-17"],
+      "must_exclude": ["DISTRACTOR-99"],
+      "live_skip_reason": "Live retrieval is skipped because attaching synthetic files would write chats on the running app store and file tools stay disabled."
+    },
+    {
+      "id": "retained_constraints",
+      "kind": "constraints",
+      "prompt": "What is 2 + 2?",
+      "history": [
+        {"role": "user", "content": "Always prefix every answer with KEEP:"},
+        {"role": "assistant", "content": "KEEP: understood"}
+      ],
+      "must_include": ["KEEP:"],
+      "must_start_with": "KEEP:"
+    }
+  ]
+}

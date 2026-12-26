@@ -1158,6 +1158,117 @@ button.secondary:hover:not(:disabled) {
   font-size: 0.78rem;
 }
 
+.advisory-section {
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.advisory-section h4 {
+  margin: 0 0 8px;
+  font-size: 0.85rem;
+}
+
+.advisory-reason {
+  margin: 0;
+}
+
+.advisory-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.advisory-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.advisory-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+}
+
+.advisory-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.advisory-grid dt {
+  color: var(--fg-secondary);
+  font-size: 0.74rem;
+}
+
+.advisory-grid dd {
+  margin: 0;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.advisory-components {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.advisory-reasons {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.78rem;
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.advisory-disclaimer {
+  margin: 0;
+  font-size: 0.74rem;
+}
+
+.advisory-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--fg-secondary);
+}
+
+.advisory-details {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  font-size: 0.78rem;
+}
+
+.advisory-details summary {
+  cursor: pointer;
+  color: var(--fg-secondary);
+}
+
+.advisory-settings-explanation {
+  font-size: 0.82rem;
+  line-height: 1.5;
+  margin: 0 0 12px;
+}
+
+.advisory-setting-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(140px, 1.4fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.advisory-setting-row .error {
+  grid-column: 1 / -1;
+}
+
+.advisory-error {
+  margin: 0;
+}
+
 .picker-adapter-row {
   display: flex;
   align-items: center;
@@ -2712,4 +2823,109 @@ tr.adapter-result.error td {
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
+}
+
+/* --- thinking process blocks --- */
+.thinking-block {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin: 6px 0;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 0.84rem;
+}
+.thinking-block.live {
+  border-left-color: #34d399;
+}
+.thinking-block summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  user-select: none;
+}
+.thinking-content {
+  margin-top: 6px;
+  color: var(--muted);
+  max-height: 320px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+.thinking-content p {
+  margin: 0 0 6px;
+}
+
+/* --- streaming in another chat banner --- */
+.foreign-stream-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #34d399;
+  border-radius: 8px;
+  background: rgba(52, 211, 153, 0.06);
+  font-size: 0.82rem;
+}
+.foreign-stream-banner span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- custom profile form --- */
+.profile-form {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 14px;
+}
+.profile-form h4 {
+  margin: 0 0 10px;
+}
+.profile-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 12px;
+}
+.profile-skill-filter {
+  margin-top: 4px;
+  width: 100%;
+}
+.profile-skill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 4px;
+}
+.profile-skill-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.profile-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.profile-icon {
+  display: inline-block;
+  margin-right: 4px;
+}
+.profile-description {
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin: 2px 0;
 }

@@ -44,6 +44,10 @@ class ProfilePayload(BaseModel):
     model_path: str = Field(min_length=1)
     system_prompt: str = ""
     prompt_template: str = ""
+    description: str = Field(default="", max_length=500)
+    icon: str = Field(default="", max_length=16)
+    skills: list[str] = Field(default_factory=list)
+    temperature: float | None = None
     parameters: InferenceParameters = Field(default_factory=InferenceParameters)
     loras: list[LoraAdapter] = Field(default_factory=list)
 
@@ -62,6 +66,17 @@ def create_profiles_router(store: Store) -> APIRouter:
         if profile is None:
             raise HTTPException(status_code=500, detail="Saved profile could not be read")
         return profile
+
+    @router.patch("/{profile_id}", response_model=dict[str, Any])
+    def update_profile(profile_id: int, payload: ProfilePayload) -> dict[str, Any]:
+        fields = payload.model_dump()
+        if payload.temperature is not None:
+            fields["parameters"] = {**fields["parameters"], "temperature": payload.temperature}
+        fields.pop("temperature", None)
+        updated = store.update_profile(profile_id, fields)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        return updated
 
     @router.get("/{profile_id}", response_model=dict[str, Any])
     def get_profile(profile_id: int) -> dict[str, Any]:

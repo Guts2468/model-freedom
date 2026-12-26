@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from app.attachments import MAX_FILE_BYTES, _folder_files
+from app.attachments import MAX_FILE_BYTES, _folder_files, _readable_file
 from app.compaction import RECENT_TAIL_MESSAGES
 from app.store import Store
 
@@ -17,10 +17,12 @@ CHUNK_CHARS = 3_000
 CHUNK_OVERLAP = 300
 
 
-def _read_text_file(path: Path) -> tuple[str, str] | None:
+def _read_text_file(path: Path, root: Path | None = None) -> tuple[str, str] | None:
+    if not _readable_file(path, root):
+        return None
     try:
-        stat = path.stat()
-        if stat.st_size > MAX_FILE_BYTES:
+        file_stat = path.stat()
+        if file_stat.st_size > MAX_FILE_BYTES:
             return None
         data = path.read_bytes()
     except OSError:
@@ -29,8 +31,8 @@ def _read_text_file(path: Path) -> tuple[str, str] | None:
         return None
     digest = hashlib.sha256()
     digest.update(str(path).encode("utf-8"))
-    digest.update(str(stat.st_size).encode("ascii"))
-    digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    digest.update(str(file_stat.st_size).encode("ascii"))
+    digest.update(str(file_stat.st_mtime_ns).encode("ascii"))
     digest.update(data)
     return data.decode("utf-8", errors="replace"), digest.hexdigest()
 
@@ -63,12 +65,11 @@ def _index_attachments(store: Store, chat_id: int) -> None:
         valid[attachment_id] = set()
         path = Path(str(attachment["path"])).expanduser()
         kind = str(attachment.get("kind") or ("folder" if path.is_dir() else "file"))
-        files = _folder_files(path) if kind == "folder" and path.is_dir() else [path]
+        is_folder = kind == "folder" and path.is_dir()
+        files = _folder_files(path) if is_folder else [path]
         existing = store.attachment_chunk_hashes(chat_id, attachment_id)
         for candidate in files:
-            if not candidate.is_file():
-                continue
-            loaded = _read_text_file(candidate)
+            loaded = _read_text_file(candidate, path if is_folder else None)
             if loaded is None:
                 continue
             text, source_hash = loaded

@@ -116,6 +116,9 @@ def run_tool_loop(
         steps += 1
         timings = response.get("timings") or timings
         message = response.get("message") or {}
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
+        if reasoning:
+            yield {"reasoning": str(reasoning)}
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             final_text = str(message.get("content") or "")
@@ -290,6 +293,9 @@ def run_tool_loop(
                 response = complete(synthesis_messages, tools=None, tool_choice="none")
                 timings = response.get("timings") or timings
                 message = response.get("message") or {}
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                if reasoning:
+                    yield {"reasoning": str(reasoning)}
                 final_text = str(message.get("content") or "")
             except Exception as exc:
                 status = "failed"

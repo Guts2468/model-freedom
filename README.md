@@ -22,7 +22,9 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Hooks**: Local shell hooks on chat events (`pre_prompt`, `post_response`, `tool_before`, `tool_after`)
 - **Tools**: llama-server function calling for confined file tools (`list_directory`, `read_file`, `search_files`, `write_file`)
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
-- **Profiles**: Save/load model+config+LoRA combinations
+- **Profiles**: Custom assistant profiles (icon, name, description, system prompt, base model, sampling, adapters, default skills) with create/edit/duplicate/delete, plus serving profiles
+- **Thinking process**: Model reasoning (Qwen3 `reasoning_content`) streams into a collapsible Thinking block and is saved with the message
+- **Per-chat streaming**: A streaming reply stays bound to its owning chat; switching chats shows a banner to switch back or stop instead of bleeding into the open chat
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
 
 ## Directory Structure
@@ -90,7 +92,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 138 passed.
+Result: 142 passed.
 
 ## API Endpoints
 | Method | Path | Description |

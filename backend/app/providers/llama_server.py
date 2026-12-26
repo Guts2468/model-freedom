@@ -161,6 +161,32 @@ class LlamaServerProvider:
             updated.append({"id": int(item.get("id", 0)), "scale": scale})
         self._post_scales(updated)
 
+    def _build_chat_payload(
+        self,
+        messages: list[dict[str, str]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        lora = []
+        for index, adapter in enumerate(adapters):
+            scale = scales[index] if index < len(scales) else float(adapter.get("scale", 1.0))
+            lora.append({"id": self._resolve_slot(adapter), "scale": float(scale)})
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "stream": stream,
+            "cache_prompt": False,
+            "temperature": float((params or {}).get("temperature", 0.8)),
+            "top_p": float((params or {}).get("top_p", 0.95)),
+        }
+        if lora:
+            payload["lora"] = lora
+        if (params or {}).get("max_tokens"):
+            payload["max_tokens"] = int(params["max_tokens"])
+        return payload
+
     def chat(
         self,
         messages: list[dict[str, str]],
@@ -170,22 +196,30 @@ class LlamaServerProvider:
     ) -> Iterator[str]:
         if self.process is None:
             raise RuntimeError("No model is loaded")
-        lora = []
-        for index, adapter in enumerate(adapters):
-            scale = scales[index] if index < len(scales) else float(adapter.get("scale", 1.0))
-            lora.append({"id": self._resolve_slot(adapter), "scale": float(scale)})
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "stream": True,
-            "cache_prompt": False,
-            "temperature": float((params or {}).get("temperature", 0.8)),
-            "top_p": float((params or {}).get("top_p", 0.95)),
-        }
-        if lora:
-            payload["lora"] = lora
-        if (params or {}).get("max_tokens"):
-            payload["max_tokens"] = int(params["max_tokens"])
+        payload = self._build_chat_payload(messages, adapters, scales, params, stream=True)
         yield from self._iter_chat_tokens(payload)
+
+    def chat_deltas(
+        self,
+        messages: list[dict[str, str]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+    ) -> Iterator[tuple[str, str]]:
+        """Stream ("reasoning", text) and ("content", text) deltas."""
+        if self.process is None:
+            raise RuntimeError("No model is loaded")
+        payload = self._build_chat_payload(messages, adapters, scales, params, stream=True)
+        url = self._url("/v1/chat/completions")
+        stream = getattr(self.http, "stream", None)
+        if callable(stream) and self.http is httpx:
+            with stream("POST", url, json=payload, timeout=120.0) as response:
+                response.raise_for_status()
+                yield from self._deltas_from_sse(response.iter_lines())
+            return
+        response = self.http.post(url, json=payload, timeout=120.0)
+        response.raise_for_status()
+        yield from self._deltas_from_sse(response.iter_lines())
 
     def _lora_payload(
         self, adapters: list[dict[str, Any]], scales: list[float]
@@ -268,7 +302,7 @@ class LlamaServerProvider:
         response.raise_for_status()
         yield from self._tokens_from_sse(response.iter_lines())
 
-    def _tokens_from_sse(self, lines: Any) -> Iterator[str]:
+    def _deltas_from_sse(self, lines: Any) -> Iterator[tuple[str, str]]:
         for line in lines:
             if not line:
                 continue
@@ -283,9 +317,17 @@ class LlamaServerProvider:
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                yield ("reasoning", str(reasoning))
             content = delta.get("content")
             if content:
-                yield str(content)
+                yield ("content", str(content))
+
+    def _tokens_from_sse(self, lines: Any) -> Iterator[str]:
+        for kind, text in self._deltas_from_sse(lines):
+            if kind == "content":
+                yield text
 
     def _url(self, path: str) -> str:
         return f"http://{self.host}:{self.port}{path}"

@@ -15,7 +15,8 @@ import { SkillsPanel } from './components/SkillsPanel';
 import { useChat } from './hooks/useChat';
 import { api } from './api/client';
 import { pickDirectory } from './desktopBridge';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab } from './types';
+import { isKnownInt } from './lib/advisory';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab, Profile } from './types';
 
 const DEFAULT_LAYOUT: LayoutConfig = {
   sidebarWidth: 260,
@@ -163,6 +164,8 @@ export default function App() {
       return next;
     });
   };
+  const [advisoryRefreshKey, setAdvisoryRefreshKey] = useState(0);
+  const bumpAdvisory = () => setAdvisoryRefreshKey(key => key + 1);
   const [showSettings, setShowSettings] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -213,6 +216,7 @@ export default function App() {
   };
 
   const refreshRuntime = async () => {
+    bumpAdvisory();
     try {
       setSettings(await api.settings());
     } catch (e) {
@@ -235,6 +239,7 @@ export default function App() {
   };
 
   const fetchInferenceStatus = async () => {
+    bumpAdvisory();
     try {
       const data = await api.inferenceStatus();
       setInferenceStatus(data);
@@ -294,8 +299,11 @@ export default function App() {
     }));
   };
 
+  // Single source of truth for both Load Model and the advisory target path.
+  const loadTargetPath = config.model_path.trim() || selectedModel?.path || null;
+
   const handleLoadModel = async () => {
-    const modelPath = config.model_path.trim() || selectedModel?.path;
+    const modelPath = loadTargetPath;
     if (!modelPath) return;
     setLoading(true);
     setError(null);
@@ -313,6 +321,7 @@ export default function App() {
       }));
       const result = await api.loadModel(modelPath, params, loras, config.backend, config.port);
       setInferenceStatus(result);
+      bumpAdvisory();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Load model failed');
     } finally {
@@ -326,6 +335,7 @@ export default function App() {
     try {
       await api.unloadModel();
       setInferenceStatus({ backend_available: false, loaded: false, adapters: [] });
+      bumpAdvisory();
       await fetchInferenceStatus();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unload failed');
@@ -337,6 +347,15 @@ export default function App() {
   const handleLoadProfile = (profile: any) => {
     setSelectedModel(models.find(m => m.path === profile.model_path) || null);
     setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
+    if (Array.isArray(profile.skills)) {
+      setSelectedSkills(profile.skills.filter((id: string) => skills.some(skill => skill.id === id)));
+    }
+  };
+
+  const handleNewChatWithProfile = (profile: Profile) => {
+    handleLoadProfile(profile);
+    setActiveTab('chat');
+    void chat.createChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId);
   };
 
   const handleNewChat = () => {
@@ -442,13 +461,30 @@ export default function App() {
   const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
   const reviewerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'reviewer');
 
+  // Use the loaded runtime's actual n_ctx/n_gpu_layers when the selected model
+  // is already loaded; otherwise use the effective values from the config editor.
+  // Never invent defaults when either value is unknown.
+  const matchesLoaded = inferenceStatus.loaded && inferenceStatus.model_path === loadTargetPath;
+  const loadedParams = matchesLoaded ? inferenceStatus.parameters ?? null : null;
+  const effectiveNCtx = isKnownInt(loadedParams?.n_ctx)
+    ? loadedParams.n_ctx
+    : (isKnownInt(config.n_ctx) ? config.n_ctx : null);
+  const effectiveNGpuLayers = isKnownInt(loadedParams?.n_gpu_layers)
+    ? loadedParams.n_gpu_layers
+    : (isKnownInt(config.n_gpu_layers) ? config.n_gpu_layers : null);
+
   const modelPicker = (
     <ModelPicker
       models={models}
-      selectedPath={selectedModel?.path}
+      selectedPath={loadTargetPath ?? undefined}
       settings={settings}
       loadedPath={inferenceStatus.model_path}
+      refreshKey={advisoryRefreshKey}
       loading={loading}
+      nCtx={effectiveNCtx}
+      nGpuLayers={effectiveNGpuLayers}
+      health={health}
+      loadedAdapterCount={matchesLoaded ? (inferenceStatus.adapters?.length ?? 0) : 0}
       adapters={inventoryAdapters}
       attachedAdapters={config.lora_adapters}
       onSelect={handleModelSelect}
@@ -777,6 +813,8 @@ export default function App() {
                 onLoadProfile={handleLoadProfile}
                 onApplied={setInferenceStatus}
                 currentConfig={config}
+                skills={skills}
+                onNewChatWithProfile={handleNewChatWithProfile}
               />
             </div>
           )}
@@ -794,7 +832,12 @@ export default function App() {
       </main>
 
       {showSettings && (
-        <SettingsPanel layout={layout} onLayoutChange={updateLayout} onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
+        <SettingsPanel
+          layout={layout}
+          onLayoutChange={updateLayout}
+          onSettingsChanged={refreshRuntime}
+          onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }}
+        />
       )}
       {notice && (
         <div className="notice-banner">

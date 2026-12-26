@@ -10,6 +10,7 @@ export interface PendingAttachment {
 
 interface ChatStreamEvent {
   token?: string;
+  reasoning?: string;
   activity?: string;
   run_id?: number;
   tool_call?: { id: string; name: string; arguments: unknown };
@@ -24,6 +25,7 @@ export interface UseChatResult {
   loading: boolean;
   error: string | null;
   streaming: boolean;
+  streamingChatId: number | null;
   activity: string | null;
   runStatus: string | null;
   pendingAttachments: PendingAttachment[];
@@ -65,6 +67,7 @@ export function useChat(): UseChatResult {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const [streamingChatId, setStreamingChatId] = useState<number | null>(null);
   const [activity, setActivity] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -264,6 +267,7 @@ export function useChat(): UseChatResult {
       }
       if (controller.signal.aborted) return true;
       const chatId = chat.id;
+      setStreamingChatId(chatId);
 
       // Flush attachments queued before the conversation existed.
       const queued = pendingAttachmentsRef.current;
@@ -284,14 +288,15 @@ export function useChat(): UseChatResult {
       setCurrentChat(prev => (prev && prev.id === chatId ? {
         ...prev,
         messages: appendUser
-          ? [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }]
-          : [...(prev.messages || []), { role: 'assistant', content: '' }],
+          ? [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '', reasoning: '' }]
+          : [...(prev.messages || []), { role: 'assistant', content: '', reasoning: '' }],
       } : prev));
       let assistantContent = '';
+      let assistantReasoning = '';
       let assistantPersisted = false;
       const persistAssistant = async () => {
         if (assistantContent && !assistantPersisted) {
-          await api.appendMessage(chatId, 'assistant', assistantContent);
+          await api.appendMessage(chatId, 'assistant', assistantContent, assistantReasoning);
           assistantPersisted = true;
         }
       };
@@ -336,6 +341,19 @@ export function useChat(): UseChatResult {
           if (data.tool_call) setActivity(`Tool: ${data.tool_call.name}`);
           if (data.tool_result) setActivity(`Tool result: ${data.tool_result.name}`);
           if (data.run_status) updateRunStatus(data.run_status);
+          if (data.reasoning) {
+            assistantReasoning += data.reasoning;
+            const reasoningSnapshot = assistantReasoning;
+            setCurrentChat(prev => {
+              if (!prev || prev.id !== chatId) return prev;
+              const messages = [...(prev.messages || [])];
+              const last = messages[messages.length - 1];
+              if (last && last.role === 'assistant') {
+                messages[messages.length - 1] = { ...last, reasoning: reasoningSnapshot };
+              }
+              return { ...prev, messages };
+            });
+          }
           if (data.token) {
             assistantContent += data.token;
             const snapshot = assistantContent;
@@ -344,7 +362,7 @@ export function useChat(): UseChatResult {
               const messages = [...(prev.messages || [])];
               const last = messages[messages.length - 1];
               if (last && last.role === 'assistant') {
-                messages[messages.length - 1] = { ...last, content: snapshot };
+                messages[messages.length - 1] = { ...last, content: snapshot, reasoning: assistantReasoning };
               }
               return { ...prev, messages };
             });
@@ -399,6 +417,7 @@ export function useChat(): UseChatResult {
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
       setStreaming(false);
+      setStreamingChatId(null);
       setActivity(null);
     }
   }, [currentChat, createChat, patchChat, applyAttachment, updateRunStatus]);
@@ -478,6 +497,7 @@ export function useChat(): UseChatResult {
     loading,
     error,
     streaming,
+    streamingChatId,
     activity,
     runStatus,
     pendingAttachments,
