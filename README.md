@@ -9,6 +9,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **LoRA Adapter Support**: Load multiple adapters with alpha scaling
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
+- **Sidebar & layout**: Adjustable sidebar width, chat-list text scale, and show/hide for Projects, Recents, and individual sidebar tabs (persisted locally)
 - **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (new chats seed that folder into context)
 - **Models & Library**: The Models tab selects/configures/loads models; the Library tab is the local file browser/editor
 - **Composer + menu**: The chat composer `+` menu attaches files, folders, links/paths, skills, and LoRA adapters with per-adapter strength (scale) controls; assistant replies can be copied or rerun
@@ -17,7 +18,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Context compiler**: Token-budgeted prompts with server-authoritative dialogue, pinned editable task state, and two-stage rolling summaries
 - **FTS5 retrieval**: Ranked local retrieval over earlier messages, attachment chunks, and tool results
 - **Context meter**: Live prompt-budget chip and a Task panel for goal, constraints, definition of done, and next action
-- **Skills**: Markdown instruction packs injected into the system prompt per chat, with a compact catalog for unselected skills
+- **Skills**: Markdown instruction packs injected into the system prompt per chat, with auto-routing (only matching skills are injected per message) and folder import of SKILL.md bundles (Hermes, Superpowers, Godmode, Claude Code)
 - **Hooks**: Local shell hooks on chat events (`pre_prompt`, `post_response`, `tool_before`, `tool_after`)
 - **Tools**: llama-server function calling for confined file tools (`list_directory`, `read_file`, `search_files`, `write_file`)
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
@@ -89,7 +90,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 134 passed.
+Result: 138 passed.
 
 ## API Endpoints
 | Method | Path | Description |

@@ -2652,3 +2652,64 @@ tr.adapter-result.error td {
 .back-chip {
   margin-right: 8px;
 }
+
+/* --- adjustable layout --- */
+.studio-sidebar {
+  width: var(--sidebar-width, 260px);
+  flex: 0 0 var(--sidebar-width, 260px);
+  min-width: 0;
+}
+.studio.sidebar-collapsed .studio-sidebar {
+  width: 0;
+  flex-basis: 0;
+  padding-left: 0;
+  padding-right: 0;
+  overflow: hidden;
+  border-right: none;
+}
+.recent-item {
+  font-size: calc(0.86rem * var(--recents-scale, 1));
+  padding: calc(7px * var(--recents-scale, 1)) 10px;
+}
+.recent-item.nested {
+  font-size: calc(0.84rem * var(--recents-scale, 1));
+}
+.layout-nav-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  font-size: 0.84rem;
+}
+.settings-section input[type="range"] {
+  width: 100%;
+}
+
+/* --- skills import + router --- */
+.router-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  margin: 6px 0 12px;
+  cursor: pointer;
+}
+.skills-import {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.skills-import h4 {
+  margin: 0 0 6px;
+}
+.skills-import p {
+  margin: 0 0 8px;
+  font-size: 0.8rem;
+}
+.import-source-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}

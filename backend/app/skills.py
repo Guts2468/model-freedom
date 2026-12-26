@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -102,6 +103,120 @@ def seed_builtin_skills(skills_dir: Path, builtin_dir: Path) -> None:
         target = skills_dir / source.name
         if not target.exists():
             shutil.copyfile(source, target)
+
+
+def _sanitize_id(raw: str) -> str:
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip().lower()).strip("-.")
+    return text[:64]
+
+
+def discover_skill_files(source_dir: Path, *, max_files: int = 2000, max_depth: int = 8) -> list[Path]:
+    """Find SKILL.md bundles and frontmatter-marked markdown files under a folder."""
+    found: list[Path] = []
+    if not source_dir.is_dir():
+        return found
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
+    base = source_dir.resolve()
+    for current, dirs, files in os.walk(base):
+        depth = len(Path(current).relative_to(base).parts)
+        if depth >= max_depth:
+            dirs[:] = []
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
+        for filename in sorted(files):
+            if len(found) >= max_files:
+                return found
+            path = Path(current) / filename
+            if filename == "SKILL.md":
+                found.append(path)
+            elif filename.lower().endswith(".md") and filename.lower() not in {"readme.md", "description.md"}:
+                try:
+                    head = path.read_text(encoding="utf-8", errors="replace")[:800]
+                except OSError:
+                    continue
+                meta, _body = _split_frontmatter(head)
+                if meta.get("name") or meta.get("description"):
+                    found.append(path)
+    return found
+
+
+def count_source_skills(source_dir: Path) -> int:
+    return len(discover_skill_files(source_dir))
+
+
+def _import_candidate(path: Path) -> tuple[str, str, str, str] | None:
+    """Return (skill_id, name, description, content) for a candidate file."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    meta, body = _split_frontmatter(text)
+    if path.name == "SKILL.md":
+        fallback_id = path.parent.name
+        skill_id = _sanitize_id(meta.get("id") or fallback_id)
+    else:
+        fallback_id = path.stem
+        skill_id = _sanitize_id(meta.get("id") or meta.get("name") or fallback_id)
+    if not skill_id or not VALID_ID.match(skill_id):
+        return None
+    name = (meta.get("name") or fallback_id.replace("-", " ").replace("_", " ").strip().title() or skill_id)[:200]
+    description = (meta.get("description") or "").strip()
+    if not description:
+        for line in body.splitlines():
+            stripped = line.strip().lstrip("#").strip()
+            if stripped:
+                description = stripped[:200]
+                break
+    # Strip leading H1 duplicate of the name from bodies copied out of Hermes.
+    lines = body.splitlines()
+    if lines and lines[0].strip().startswith("# "):
+        lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+    content = "\n".join(lines).strip()
+    if not content:
+        return None
+    return skill_id, name, description[:500], content
+
+
+def import_skills_from_dir(
+    skills_dir: Path,
+    source_dir: Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Copy SKILL.md-style skills from `source_dir` into the local skill library."""
+    source = Path(source_dir).expanduser().resolve()
+    if not source.exists() or not source.is_dir():
+        raise ValueError(f"Skill folder not found: {source}")
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    imported: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for path in discover_skill_files(source):
+        candidate = _import_candidate(path)
+        if candidate is None:
+            errors.append(str(path))
+            continue
+        skill_id, name, description, content = candidate
+        if skill_id in seen or ((skills_dir / f"{skill_id}.md").exists() and not overwrite):
+            skipped.append(skill_id)
+            continue
+        seen.add(skill_id)
+        try:
+            save_skill(skills_dir, skill_id, name, description, content)
+            imported.append(skill_id)
+        except Exception as exc:  # noqa: BLE001 - report per-file failure
+            errors.append(f"{path}: {exc}")
+    return {
+        "source": str(source),
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors,
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+    }
 
 
 def build_skills_prompt(skills_dir: Path, skill_ids: list[str]) -> str:

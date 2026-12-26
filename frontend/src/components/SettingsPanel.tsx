@@ -1,14 +1,26 @@
 import { useState, useEffect } from 'react';
 import { api } from '../api/client';
-import type { Settings } from '../types';
+import type { LayoutConfig, NavTab, Settings } from '../types';
 import { pickDirectory } from '../desktopBridge';
 import { DirectoryBrowser } from './DirectoryBrowser';
 
 interface SettingsPanelProps {
   onClose: () => void;
+  layout: LayoutConfig;
+  onLayoutChange: (patch: Partial<LayoutConfig>) => void;
 }
 
-export function SettingsPanel({ onClose }: SettingsPanelProps) {
+const NAV_OPTIONS: Array<{ id: NavTab; label: string }> = [
+  { id: 'hub', label: 'Model hub' },
+  { id: 'models', label: 'Models' },
+  { id: 'library', label: 'Library (files)' },
+  { id: 'adapters', label: 'Adapters' },
+  { id: 'bench', label: 'Bench' },
+  { id: 'profiles', label: 'Profiles' },
+  { id: 'skills', label: 'Skills & Hooks' },
+];
+
+export function SettingsPanel({ onClose, layout, onLayoutChange }: SettingsPanelProps) {
   const [, setSettings] = useState<Settings | null>(null);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState<string>('');
@@ -225,6 +237,73 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           />
         )}
         <button onClick={handleScan} disabled={loading} className="secondary">Scan Now</button>
+      </div>
+
+      <div className="settings-section">
+        <h4>Sidebar &amp; layout</h4>
+        <div className="config-row">
+          <label>Sidebar width: {layout.sidebarWidth}px</label>
+          <input
+            type="range"
+            min={200}
+            max={460}
+            step={10}
+            value={layout.sidebarWidth}
+            onChange={e => onLayoutChange({ sidebarWidth: Number(e.target.value) })}
+          />
+        </div>
+        <div className="config-row">
+          <label>Chat list text size: {Math.round(layout.recentsScale * 100)}%</label>
+          <input
+            type="range"
+            min={0.7}
+            max={1.2}
+            step={0.05}
+            value={layout.recentsScale}
+            onChange={e => onLayoutChange({ recentsScale: Number(e.target.value) })}
+          />
+        </div>
+        <label>
+          <input
+            type="checkbox"
+            checked={layout.showProjects}
+            onChange={e => onLayoutChange({ showProjects: e.target.checked })}
+          />
+          Show Projects section in sidebar
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={layout.showRecents}
+            onChange={e => onLayoutChange({ showRecents: e.target.checked })}
+          />
+          Show Recents (chat list) section in sidebar
+        </label>
+        <div className="layout-nav-toggles">
+          <span className="muted">Visible sidebar tabs:</span>
+          {NAV_OPTIONS.map(option => (
+            <label key={option.id}>
+              <input
+                type="checkbox"
+                checked={!layout.hiddenNav.includes(option.id)}
+                onChange={e =>
+                  onLayoutChange({
+                    hiddenNav: e.target.checked
+                      ? layout.hiddenNav.filter(id => id !== option.id)
+                      : [...layout.hiddenNav, option.id],
+                  })
+                }
+              />
+              {option.label}
+            </label>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => onLayoutChange({ sidebarWidth: 260, recentsScale: 1, showProjects: true, showRecents: true, hiddenNav: [] })}
+        >
+          Reset layout
+        </button>
       </div>
 
       <div className="settings-section">

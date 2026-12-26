@@ -11,6 +11,7 @@ from app.compaction import RECENT_TAIL_MESSAGES, compact_chat
 from app.context_models import CompactionUpdate, TaskState, TaskStateUpdate, merge_task_state
 from app.hooks import combined_output, run_event
 from app.retrieval import CHUNK_OVERLAP, ensure_indexed, retrieve
+from app.skill_router import route_skills
 from app.skills import build_skills_prompt, list_skills
 from app.store import Store
 from app.token_count import count_messages_tokens, count_tokens
@@ -61,8 +62,10 @@ def render_task_state(state: TaskState | dict[str, Any], provider: Any = None, m
     return _cap_tokens("\n".join(lines), maximum, provider, "\n…")
 
 
-def _skill_catalog(skills_dir: Path, provider: Any) -> str:
+def _skill_catalog(skills_dir: Path, provider: Any, exclude: set[str] | None = None) -> str:
     skills = list_skills(skills_dir)
+    if exclude:
+        skills = [skill for skill in skills if skill["id"] not in exclude]
     if not skills:
         return ""
     lines = ["# Available skills"]
@@ -314,6 +317,22 @@ def compile_context(
         and state
         and any(state.values())
     )
+
+    # Skill router: explicit selections always apply; additionally, the most
+    # relevant installed skills for this message are injected automatically.
+    explicit_skills = [str(item) for item in (getattr(payload, "skills", []) or [])]
+    routed_skills: list[str] = []
+    if bool(store.get_setting("skill_router_enabled", True)):
+        available = [skill for skill in list_skills(skills_dir) if skill["id"] not in explicit_skills]
+        routed_skills = route_skills(available, str(user_message))
+    effective_skill_ids = [*explicit_skills, *routed_skills]
+    selected_skills_prompt = build_skills_prompt(skills_dir, effective_skill_ids)
+    if selected_skills_prompt and routed_skills:
+        selected_skills_prompt += (
+            "\n\n_Auto-routed skills for this request: "
+            + ", ".join(routed_skills)
+            + "_"
+        )
     slots = [
         {"name": "system_prompt", "content": getattr(payload, "system_prompt", "")},
         {
@@ -324,9 +343,9 @@ def compile_context(
         },
         {
             "name": "selected_skills",
-            "content": build_skills_prompt(skills_dir, list(getattr(payload, "skills", []) or [])),
+            "content": selected_skills_prompt,
         },
-        {"name": "skill_catalog", "content": _skill_catalog(skills_dir, provider)},
+        {"name": "skill_catalog", "content": _skill_catalog(skills_dir, provider, set(effective_skill_ids))},
         {
             "name": "rolling_summary",
             "content": f"# Compacted history\n{summary['content']}" if summary else "",
@@ -443,6 +462,7 @@ def compile_context(
         "total_tokens": total,
         "prompt_tokens": total,
         "summary_updated": summary_updated,
+        "routed_skills": routed_skills,
         "compacted": summary_updated,
         "truncated": truncated,
         "retrieved": {kind: len(items) for kind, items in retrieved.items()},

@@ -36,6 +36,7 @@ class SettingsUpdate(BaseModel):
     file_tools_enabled: bool | None = None
     vllm_opt_in: bool | None = None
     setup_complete: bool | None = None
+    skill_router_enabled: bool | None = None
 
 
 class DeleteModelRequest(BaseModel):
@@ -161,6 +162,7 @@ def create_core_router(store: Store) -> APIRouter:
             "file_tools_enabled": bool(store.get_setting("file_tools_enabled", False)),
             "vllm_opt_in": bool(store.get_setting("vllm_opt_in", False)),
             "setup_complete": bool(store.get_setting("setup_complete", False)),
+            "skill_router_enabled": bool(store.get_setting("skill_router_enabled", True)),
         }
 
     @router.post("/settings")
@@ -173,6 +175,8 @@ def create_core_router(store: Store) -> APIRouter:
             store.set_setting("vllm_opt_in", payload.vllm_opt_in)
         if payload.setup_complete is not None:
             store.set_setting("setup_complete", payload.setup_complete)
+        if payload.skill_router_enabled is not None:
+            store.set_setting("skill_router_enabled", payload.skill_router_enabled)
         return get_settings()
 
     @router.get("/scan-roots")

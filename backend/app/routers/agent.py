@@ -38,6 +38,11 @@ class SkillUpsert(BaseModel):
     content: str = Field(min_length=1)
 
 
+class SkillImport(BaseModel):
+    path: str = Field(min_length=1, max_length=2000)
+    overwrite: bool = False
+
+
 class HookCreate(BaseModel):
     name: str = Field(default="", max_length=120)
     event: str = Field(default="pre_prompt")
@@ -161,6 +166,36 @@ def create_agent_router(store: Store, skills_dir: Path) -> APIRouter:
         if not skill_lib.delete_skill(skills_dir, skill_id):
             raise HTTPException(status_code=404, detail="Skill not found")
         response.status_code = status.HTTP_204_NO_CONTENT
+
+    @router.get("/skills/import-sources")
+    def skill_import_sources() -> list[dict[str, Any]]:
+        home = Path.home()
+        candidates = [
+            ("Hermes skills", home / ".hermes" / "skills"),
+            ("Superpowers", home / ".hermes" / "plugins" / "superpowers" / "skills"),
+            ("Godmode profile", home / ".hermes" / "profiles" / "godmode" / "skills"),
+            ("Hermes optional skills", home / ".hermes" / "hermes-agent" / "optional-skills"),
+            ("Claude Code skills", home / ".claude" / "skills"),
+            ("Codex skills", home / ".codex" / "skills"),
+            ("OpenCode skills", home / ".opencode" / "skills"),
+        ]
+        return [
+            {"label": label, "path": str(path), "skill_count": skill_lib.count_source_skills(path)}
+            for label, path in candidates
+            if path.is_dir()
+        ]
+
+    @router.post("/skills/import", status_code=status.HTTP_201_CREATED)
+    def import_skills(payload: SkillImport) -> dict[str, Any]:
+        source = Path(payload.path).expanduser()
+        if not source.is_absolute():
+            raise HTTPException(status_code=400, detail="Skill folder path must be absolute")
+        if not source.exists() or not source.is_dir():
+            raise HTTPException(status_code=400, detail=f"Skill folder not found: {source}")
+        try:
+            return skill_lib.import_skills_from_dir(skills_dir, source, overwrite=payload.overwrite)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     # --------------------------------------------------------------------- hooks
 

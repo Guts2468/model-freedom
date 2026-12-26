@@ -21,7 +21,7 @@ export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
   device: () => request<import('../types').DeviceStatus>('/device'),
   settings: () => request<import('../types').Settings>('/settings'),
-  updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean; setup_complete?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
+  updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean; setup_complete?: boolean; skill_router_enabled?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
 
   scanRoots: () => request<{ roots: string[] }>('/scan-roots'),
   addScanRoot: (root: string) => request<{ roots: string[] }>('/scan-roots', { method: 'POST', body: JSON.stringify({ path: root }) }),
@@ -64,6 +64,8 @@ export const api = {
     list: () => request<import('../types').SkillRecord[]>('/skills'),
     save: (payload: { id?: string; name: string; description: string; content: string }) => request<import('../types').SkillRecord>('/skills', { method: 'POST', body: JSON.stringify(payload) }),
     remove: (id: string) => request<void>(`/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    importSources: () => request<import('../types').SkillImportSource[]>('/skills/import-sources'),
+    importFrom: (path: string, overwrite = false) => request<import('../types').SkillImportResult>('/skills/import', { method: 'POST', body: JSON.stringify({ path, overwrite }) }),
   },
 
   hooks: {

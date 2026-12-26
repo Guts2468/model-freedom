@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type CSSProperties } from 'react';
 import { ModelList } from './components/ModelList';
 import { ModelConfigEditor } from './components/ModelConfigEditor';
 import { ChatInterface } from './components/ChatInterface';
@@ -15,7 +15,46 @@ import { SkillsPanel } from './components/SkillsPanel';
 import { useChat } from './hooks/useChat';
 import { api } from './api/client';
 import { pickDirectory } from './desktopBridge';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord } from './types';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab } from './types';
+
+const DEFAULT_LAYOUT: LayoutConfig = {
+  sidebarWidth: 260,
+  recentsScale: 1,
+  showProjects: true,
+  showRecents: true,
+  hiddenNav: [],
+};
+
+const LAYOUT_STORAGE_KEY = 'model-freedom.layout.v1';
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: string }> = [
+  { id: 'hub', label: 'Model hub', icon: '◈' },
+  { id: 'models', label: 'Models', icon: '▤' },
+  { id: 'library', label: 'Library (files)', icon: '🗀' },
+  { id: 'adapters', label: 'Adapters', icon: '⧉' },
+  { id: 'bench', label: 'Bench', icon: '◎' },
+  { id: 'profiles', label: 'Profiles', icon: '❏' },
+  { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
+];
+
+function loadLayout(): LayoutConfig {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LayoutConfig>;
+      return {
+        sidebarWidth: Math.min(460, Math.max(200, Number(parsed.sidebarWidth) || DEFAULT_LAYOUT.sidebarWidth)),
+        recentsScale: Math.min(1.2, Math.max(0.7, Number(parsed.recentsScale) || DEFAULT_LAYOUT.recentsScale)),
+        showProjects: parsed.showProjects !== false,
+        showRecents: parsed.showRecents !== false,
+        hiddenNav: Array.isArray(parsed.hiddenNav) ? (parsed.hiddenNav as Tab[]) : [],
+      };
+    }
+  } catch {
+    /* ignore malformed layout */
+  }
+  return { ...DEFAULT_LAYOUT };
+}
 
 const DEFAULT_CONFIG: EditorState = {
   n_ctx: 4096,
@@ -116,6 +155,14 @@ export default function App() {
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
+  const [layout, setLayout] = useState<LayoutConfig>(() => loadLayout());
+  const updateLayout = (patch: Partial<LayoutConfig>) => {
+    setLayout(prev => {
+      const next = { ...prev, ...patch };
+      try { localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
   const [showSettings, setShowSettings] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -417,18 +464,13 @@ export default function App() {
     />
   );
 
-  const navItems: Array<{ id: Tab; label: string; icon: string }> = [
-    { id: 'hub', label: 'Model hub', icon: '◈' },
-    { id: 'models', label: 'Models', icon: '▤' },
-    { id: 'library', label: 'Library (files)', icon: '🗀' },
-    { id: 'adapters', label: 'Adapters', icon: '⧉' },
-    { id: 'bench', label: 'Bench', icon: '◎' },
-    { id: 'profiles', label: 'Profiles', icon: '❏' },
-    { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
-  ];
+  const navItems = NAV_ITEMS.filter(item => !layout.hiddenNav.includes(item.id));
 
   return (
-    <div className={`studio ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+    <div
+      className={`studio ${sidebarOpen ? '' : 'sidebar-collapsed'}`}
+      style={{ '--sidebar-width': `${layout.sidebarWidth}px`, '--recents-scale': layout.recentsScale } as CSSProperties}
+    >
       <aside className="studio-sidebar">
         <div className="studio-brand">
           <span className="brand-mark">◉</span>
@@ -448,6 +490,7 @@ export default function App() {
             </button>
           ))}
         </nav>
+        {layout.showProjects && (
         <div className="sidebar-projects">
           <div className="sidebar-section-header">
             <span className="sidebar-section-label">Projects</span>
@@ -570,6 +613,9 @@ export default function App() {
             );
           })}
         </div>
+        )}
+        {layout.showRecents && (
+        <>
         <div className="sidebar-section-label">Recents</div>
         <div className="recents">
           {chat.chats.filter(item => !item.project_id).length === 0 && <div className="muted recents-empty">No unassigned conversations</div>}
@@ -584,6 +630,8 @@ export default function App() {
             </button>
           ))}
         </div>
+        </>
+        )}
         <div className="sidebar-footer">
           <button
             type="button"
@@ -746,7 +794,7 @@ export default function App() {
       </main>
 
       {showSettings && (
-        <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
+        <SettingsPanel layout={layout} onLayoutChange={updateLayout} onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
       )}
       {notice && (
         <div className="notice-banner">

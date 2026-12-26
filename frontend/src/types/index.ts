@@ -20,6 +20,7 @@ export interface Settings {
   file_tools_enabled: boolean;
   vllm_opt_in?: boolean;
   setup_complete?: boolean;
+  skill_router_enabled?: boolean;
 }
 
 export interface InferenceParameters {
@@ -207,6 +208,7 @@ export interface CompiledContext {
     chunks: number;
     tool_results: number;
   };
+  routed_skills?: string[];
 }
 
 export interface HealthStatus {
@@ -349,4 +351,30 @@ export interface DownloadJob {
   bytes_downloaded: number;
   total_bytes: number | null;
   error: string | null;
+}
+
+export type NavTab = 'chat' | 'hub' | 'models' | 'library' | 'adapters' | 'bench' | 'profiles' | 'skills';
+
+export interface LayoutConfig {
+  sidebarWidth: number;
+  recentsScale: number;
+  showProjects: boolean;
+  showRecents: boolean;
+  hiddenNav: NavTab[];
+}
+
+export interface SkillImportSource {
+  label: string;
+  path: string;
+  skill_count: number;
+}
+
+export interface SkillImportResult {
+  source: string;
+  imported: string[];
+  skipped: string[];
+  errors: string[];
+  imported_count: number;
+  skipped_count: number;
+  error_count: number;
 }
