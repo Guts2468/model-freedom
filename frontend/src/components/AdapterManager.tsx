@@ -87,7 +87,7 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddTo
           backend,
           base_model: baseModel || adapterBase.trim() || undefined,
         });
-        setImportResult({ kind: 'ok', message: `Imported and validated ${created.name} on ${result.backend}. Attach it to a model from the Adapters table or Library.` });
+        setImportResult({ kind: 'ok', message: `Imported and validated ${created.name} on ${result.backend}. Attach it from the chat composer's + menu (or the Models tab).` });
       } catch (e) {
         const detail = e instanceof Error ? e.message : 'Validate failed';
         setImportResult({ kind: 'error', message: detail });
@@ -181,8 +181,12 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddTo
       <h2>Adapters</h2>
       <div className="adapter-hint">
         <strong>How adapters are used:</strong> imported adapters are only an inventory — they are not loaded
-        automatically. To use one, click <em>Add to model</em> on the row below (or go to
-        <em> Library → LoRA Adapters → Add …</em>) and then press <em>Load Model</em>.
+        automatically. To use one, click <em>Add to model</em> on the row below (or use the model picker in
+        the chat composer) and then press <em>Load</em>.
+        <br />
+        <strong>Strength (LoRA scale):</strong> 0 turns an adapter off, 1 applies it at full trained strength, and
+        0.33 blends roughly one third of it into the base model. When stacking several adapters keep their sum
+        near 1.0 so they don&apos;t drown out the base model.
       </div>
 
       {adapters.length === 0 ? (
@@ -196,7 +200,7 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddTo
               <th>Base model</th>
               <th>Format</th>
               <th>Rank</th>
-              <th>Scale</th>
+              <th title="LoRA strength (scale): 0 = off, 1 = full trained strength, 0.33 ≈ one third blended in">Strength ?</th>
               <th>Path</th>
               <th>Created</th>
               <th></th>

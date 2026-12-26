@@ -78,6 +78,25 @@ TOOLS_PROMPT = (
 )
 
 
+def build_tools_prompt(roots: list[str], platform_name: str | None = None) -> str:
+    """Tools prompt that names the folders the model is actually allowed to touch."""
+    import platform as _platform
+
+    system_name = platform_name or _platform.system() or "Linux"
+    allowed = "\n".join(f"- {root}" for root in roots) if roots else "- (none configured)"
+    return (
+        "# Tools\n"
+        f"You are running on {system_name}. You can call the provided file tools to inspect or edit "
+        "files the user has granted access to. Use them instead of guessing file contents.\n"
+        "Every path you pass MUST be absolute and MUST live inside one of these allowed folders:\n"
+        f"{allowed}\n"
+        "Start from one of those roots (or the attached files / project folder) and never invent "
+        "paths for another operating system or drive. If the user asks about a location outside "
+        "these folders, say it is outside the folders you were granted instead of calling a tool. "
+        "After gathering what you need, finish with a direct answer and mention the paths you used."
+    )
+
+
 def _truncate(text: str, limit: int = MAX_TOOL_CHARS) -> str:
     if len(text) <= limit:
         return text
@@ -163,5 +182,10 @@ def execute_tool(name: str, arguments: dict[str, Any], roots: list[str]) -> str:
         return f"Error: unknown tool {name}"
     try:
         return handler(arguments, roots)
-    except (ValueError, OSError) as error:
+    except ValueError as error:
+        if "outside configured roots" in str(error):
+            allowed = ", ".join(roots) if roots else "(none configured)"
+            return f"Error: {error}. Allowed roots: {allowed}. Use an absolute path inside one of these folders."
+        return f"Error: {error}"
+    except OSError as error:
         return f"Error: {error}"

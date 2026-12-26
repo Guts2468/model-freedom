@@ -4,9 +4,10 @@ import type { FileEntry } from '../types';
 
 interface FileBrowserProps {
   onSettingsChanged?: () => void;
+  initialPath?: string | null;
 }
 
-export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
+export function FileBrowser({ onSettingsChanged, initialPath }: FileBrowserProps = {}) {
   const [settings, setSettings] = useState<any>(null);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -19,7 +20,15 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
 
   useEffect(() => {
     fetchSettings();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (initialPath && initialPath !== currentPath) {
+      void loadDirectory(initialPath);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPath]);
 
   const fetchSettings = async () => {
     try {
@@ -118,7 +127,7 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   if (!fileToolsEnabled) {
     return (
       <div className="file-browser disabled">
-        <h3>File Browser</h3>
+        <h3>File Library</h3>
         <p>File tools are disabled. Enable in Settings to access local files.</p>
         <button onClick={handleEnableTools}>Enable File Tools</button>
       </div>
@@ -128,7 +137,7 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   return (
     <div className="file-browser">
       <div className="file-browser-header">
-        <h3>File Browser</h3>
+        <h3>File Library</h3>
         <div className="file-browser-controls">
           <label>
             <input

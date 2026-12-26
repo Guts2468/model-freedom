@@ -14,6 +14,7 @@ import { RefusalChip } from './components/RefusalChip';
 import { SkillsPanel } from './components/SkillsPanel';
 import { useChat } from './hooks/useChat';
 import { api } from './api/client';
+import { pickDirectory } from './desktopBridge';
 import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord } from './types';
 
 const DEFAULT_CONFIG: EditorState = {
@@ -40,14 +41,14 @@ const DEFAULT_CONFIG: EditorState = {
   port: 18081,
 };
 
-type Tab = 'chat' | 'hub' | 'library' | 'adapters' | 'files' | 'bench' | 'profiles' | 'skills';
+type Tab = 'chat' | 'hub' | 'models' | 'library' | 'adapters' | 'bench' | 'profiles' | 'skills';
 
 const TAB_TITLES: Record<Tab, string> = {
   chat: 'Chat',
   hub: 'Model hub',
+  models: 'Models',
   library: 'Library',
   adapters: 'Adapters',
-  files: 'Files',
   bench: 'Bench',
   profiles: 'Profiles',
   skills: 'Skills & Hooks',
@@ -131,6 +132,8 @@ export default function App() {
   const [expandedProjects, setExpandedProjects] = useState<number[]>([]);
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectPath, setNewProjectPath] = useState('');
+  const [libraryStartPath, setLibraryStartPath] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const chat = useChat();
@@ -212,7 +215,7 @@ export default function App() {
         ],
       };
     });
-    setNotice(`Added "${adapter.name}" to the model config. Open Library and press Load Model to serve it with this adapter.`);
+    setNotice(`Added "${adapter.name}" to the model config. Open Models and press Load Model to serve it with this adapter.`);
   };
 
   const toggleAdapterInModel = (adapter: LoRAAdapter) => {
@@ -299,15 +302,27 @@ export default function App() {
     const name = newProjectName.trim();
     if (!name) return;
     try {
-      const project = await api.projects.create(name);
+      const project = await api.projects.create(name, '', newProjectPath.trim());
       setProjects(prev => [...prev, project]);
       setNewProjectName('');
+      setNewProjectPath('');
       setShowNewProject(false);
       setExpandedProjects(prev => [...prev, project.id]);
       setSelectedProjectId(project.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Create project failed');
     }
+  };
+
+  const browseNewProjectFolder = async () => {
+    const picked = await pickDirectory();
+    if (picked) setNewProjectPath(picked);
+  };
+
+  const openProjectFolder = (project: Project) => {
+    if (!project.path) return;
+    setLibraryStartPath(project.path);
+    setActiveTab('library');
   };
 
   const deleteProject = async (project: Project) => {
@@ -334,6 +349,10 @@ export default function App() {
     if (created) {
       setExpandedProjects(prev => (prev.includes(project.id) ? prev : [...prev, project.id]));
       setSelectedProjectId(project.id);
+      if (project.path) {
+        // A folder-backed project seeds every new chat with that folder.
+        await chat.attachPaths([project.path], created.id);
+      }
     }
   };
 
@@ -400,9 +419,9 @@ export default function App() {
 
   const navItems: Array<{ id: Tab; label: string; icon: string }> = [
     { id: 'hub', label: 'Model hub', icon: '◈' },
-    { id: 'library', label: 'Library', icon: '▤' },
+    { id: 'models', label: 'Models', icon: '▤' },
+    { id: 'library', label: 'Library (files)', icon: '🗀' },
     { id: 'adapters', label: 'Adapters', icon: '⧉' },
-    { id: 'files', label: 'Files', icon: '🗀' },
     { id: 'bench', label: 'Bench', icon: '◎' },
     { id: 'profiles', label: 'Profiles', icon: '❏' },
     { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
@@ -440,25 +459,43 @@ export default function App() {
             >＋</button>
           </div>
           {showNewProject && (
-            <div className="new-project-row">
-              <input
-                value={newProjectName}
-                onChange={e => setNewProjectName(e.target.value)}
-                onKeyDown={event => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    void createProject();
-                  }
-                  if (event.key === 'Escape') setShowNewProject(false);
-                }}
-                placeholder="Project name"
-                autoFocus
-              />
-              <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
+            <div className="new-project-form">
+              <div className="new-project-row">
+                <input
+                  value={newProjectName}
+                  onChange={e => setNewProjectName(e.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void createProject();
+                    }
+                    if (event.key === 'Escape') setShowNewProject(false);
+                  }}
+                  placeholder="Project name"
+                  autoFocus
+                />
+              </div>
+              <div className="new-project-row">
+                <input
+                  value={newProjectPath}
+                  onChange={e => setNewProjectPath(e.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void createProject();
+                    }
+                    if (event.key === 'Escape') setShowNewProject(false);
+                  }}
+                  placeholder="Folder path (optional)"
+                  title="Optional repo/folder this project groups chats around"
+                />
+                <button type="button" className="mini-btn" onClick={() => void browseNewProjectFolder()} title="Pick a folder">…</button>
+                <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
+              </div>
             </div>
           )}
           {projects.length === 0 && !showNewProject && (
-            <div className="muted recents-empty">＋ creates a project for grouping chats</div>
+            <div className="muted recents-empty">＋ creates a project folder that groups chats</div>
           )}
           {projects.map(project => {
             const projectChats = chat.chats.filter(item => item.project_id === project.id);
@@ -473,12 +510,21 @@ export default function App() {
                       toggleProjectExpanded(project.id);
                       setSelectedProjectId(selectedProjectId === project.id ? null : project.id);
                     }}
-                    title="Select project and show its chats"
+                    title={project.path ? `Project folder: ${project.path}` : 'Select project and show its chats'}
                   >
                     <span className="project-caret">{expanded ? '▾' : '▸'}</span>
+                    <span className="project-folder-icon">📁</span>
                     <span className="project-label">{project.name}</span>
                     <span className="project-count">{projectChats.length}</span>
                   </button>
+                  {project.path && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      title={`Open folder in Library: ${project.path}`}
+                      onClick={() => openProjectFolder(project)}
+                    >🗀</button>
+                  )}
                   <button
                     type="button"
                     className="mini-btn"
@@ -494,6 +540,17 @@ export default function App() {
                 </div>
                 {expanded && (
                   <div className="project-chats">
+                    {project.path && (
+                      <button
+                        type="button"
+                        className="project-folder-path"
+                        title="Open this project folder in the file Library"
+                        onClick={() => openProjectFolder(project)}
+                      >
+                        <span className="project-folder-icon">📁</span>
+                        <span className="project-folder-path-text">{project.path}</span>
+                      </button>
+                    )}
                     {projectChats.length === 0 && (
                       <div className="muted recents-empty">No chats yet</div>
                     )}
@@ -528,6 +585,15 @@ export default function App() {
           ))}
         </div>
         <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`sidebar-tools-toggle ${settings?.file_tools_enabled ? 'on' : ''}`}
+            onClick={() => void toggleFileTools()}
+            title="File tools let the model list, read, search and write files inside your scan roots; when enabled they are on automatically in every chat. Manage allowed roots in Settings."
+          >
+            <span className={`dot ${settings?.file_tools_enabled ? 'on' : ''}`} />
+            File tools: {settings?.file_tools_enabled ? 'On' : 'Off'}
+          </button>
           <div className="user-chip">
             <span className="avatar">H</span>
             <span>
@@ -543,6 +609,13 @@ export default function App() {
         <header className="studio-topbar">
           <div className="topbar-left">
             <button className="collapse-btn sidebar-toggle" onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">☰</button>
+            {activeTab !== 'chat' && (
+              <button
+                className="tool-chip back-chip"
+                onClick={() => setActiveTab('chat')}
+                title="Back to chat"
+              >← Back to chat</button>
+            )}
             <h2>{TAB_TITLES[activeTab]}</h2>
           </div>
           <div className="topbar-right">
@@ -571,15 +644,15 @@ export default function App() {
               adapters={requestAdapters}
               modelName={loadedModelName}
               modelPicker={modelPicker}
-              fileToolsEnabled={!!settings?.file_tools_enabled}
-              onToggleFileTools={() => void toggleFileTools()}
-              onOpenLibrary={() => setActiveTab('library')}
               onOpenAdapters={() => setActiveTab('adapters')}
               adapterCount={requestAdapters.length}
-              onNewChat={handleNewChat}
               skills={skills}
               selectedSkills={selectedSkills}
               onToggleSkill={toggleSkill}
+              inventoryAdapters={inventoryAdapters}
+              attachedAdapters={config.lora_adapters}
+              onToggleAdapter={toggleAdapterInModel}
+              onSetAdapterScale={setAdapterScaleInModel}
             />
           )}
           {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
@@ -604,7 +677,7 @@ export default function App() {
               }}
             />
           </div>
-          {activeTab === 'library' && (
+          {activeTab === 'models' && (
             <div className="panel-scroll advanced-panel">
               <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
               <ModelConfigEditor
@@ -624,6 +697,11 @@ export default function App() {
               </div>
             </div>
           )}
+          {activeTab === 'library' && (
+            <div className="panel-scroll">
+              <FileBrowser initialPath={libraryStartPath} onSettingsChanged={() => void refreshRuntime()} />
+            </div>
+          )}
           {activeTab === 'adapters' && (
             <div className="panel-scroll">
               <AdapterManager
@@ -634,9 +712,6 @@ export default function App() {
                 attachedPaths={config.lora_adapters.map(item => item.path)}
               />
             </div>
-          )}
-          {activeTab === 'files' && (
-            <div className="panel-scroll"><FileBrowser onSettingsChanged={() => void refreshRuntime()} /></div>
           )}
           {activeTab === 'bench' && (
             <div className="panel-scroll">

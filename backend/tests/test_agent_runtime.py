@@ -570,3 +570,31 @@ def test_stream_closed_early_finalizes_run(client):
 
     runs = test_client.get(f"/api/chats/{chat['id']}/runs").json()
     assert runs and runs[0]["status"] != "running"
+
+
+def test_blocked_run_with_raw_tool_tag_synthesis_uses_fallback_text(tmp_path: Path):
+    from app.agent_runtime import AgentBudget, run_tool_loop
+
+    def handler(call, messages, tools, tool_choice):
+        if tools:
+            return tool_message("list_directory", {"path": f"/outside/root/{call}"}, f"call_{call}")
+        # Models sometimes answer a blocked run with raw tool syntax.
+        return text_message('<tool_call>\n{"name": "list_directory", "arguments": {"path": "C:\\\\Users"}}\n</tool_call>')
+
+    fake = FakeInference(handler)
+    events, result = drain(
+        run_tool_loop(
+            messages=[{"role": "user", "content": "inspect"}],
+            complete=fake.complete,
+            roots=[str(tmp_path)],
+            hooks=[],
+            chat_id=None,
+            budget=AgentBudget(max_consecutive_errors=2, max_same_signature=10),
+        )
+    )
+    assert result["status"] == "blocked"
+    assert result["error"] and "outside configured roots" in result["error"]
+    assert "Allowed roots" in result["error"]
+    text = "".join(event.get("token", "") for event in events)
+    assert "<tool_call" not in text
+    assert "Stopped before completing" in text

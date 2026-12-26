@@ -138,6 +138,7 @@ class Store:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -263,6 +264,9 @@ class Store:
                 connection.execute("ALTER TABLE chats ADD COLUMN project_id INTEGER")
             if "skills_json" not in columns:
                 connection.execute("ALTER TABLE chats ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
+            project_columns = {row["name"] for row in connection.execute("PRAGMA table_info(projects)")}
+            if "path" not in project_columns:
+                connection.execute("ALTER TABLE projects ADD COLUMN path TEXT NOT NULL DEFAULT ''")
 
     def upsert_model(self, record: dict[str, Any]) -> None:
         with self._connect() as connection:
@@ -389,6 +393,23 @@ class Store:
                 "INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)",
                 (chat_id, role, content),
             )
+
+    def delete_messages_from(self, chat_id: int, message_id: int) -> bool:
+        """Delete a message and everything after it (used by rerun)."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id FROM messages WHERE id = ? AND chat_id = ?", (message_id, chat_id)
+            ).fetchone()
+            if row is None:
+                return False
+            connection.execute(
+                "DELETE FROM messages WHERE chat_id = ? AND id >= ?", (chat_id, message_id)
+            )
+            connection.execute(
+                "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
+                (chat_id, message_id),
+            )
+        return True
 
     def get_chat(self, chat_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -822,20 +843,20 @@ class Store:
 
     # ---------------------------------------------------------------- projects
 
-    def create_project(self, name: str, description: str = "") -> dict[str, Any]:
+    def create_project(self, name: str, description: str = "", path: str = "") -> dict[str, Any]:
         now = utc_now()
         with self._connect() as connection:
             cursor = connection.execute(
-                "INSERT INTO projects (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (name, description, now, now),
+                "INSERT INTO projects (name, description, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (name, description, path, now, now),
             )
             project_id = int(cursor.lastrowid)
-        return self.get_project(project_id) or {"id": project_id, "name": name, "description": description}
+        return self.get_project(project_id) or {"id": project_id, "name": name, "description": description, "path": path}
 
     def get_project(self, project_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT id, name, description, created_at, updated_at FROM projects WHERE id = ?",
+                "SELECT id, name, description, path, created_at, updated_at FROM projects WHERE id = ?",
                 (project_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -843,7 +864,7 @@ class Store:
     def list_projects(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, name, description, created_at, updated_at FROM projects ORDER BY id"
+                "SELECT id, name, description, path, created_at, updated_at FROM projects ORDER BY id"
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -858,6 +879,9 @@ class Store:
         if "description" in fields and fields["description"] is not None:
             updates.append("description = ?")
             values.append(str(fields["description"]))
+        if "path" in fields and fields["path"] is not None:
+            updates.append("path = ?")
+            values.append(str(fields["path"]))
         values.append(project_id)
         with self._connect() as connection:
             connection.execute(

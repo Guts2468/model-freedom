@@ -38,12 +38,19 @@ export interface UseChatResult {
     adapters?: ChatAdapterSelection[],
     skills?: string[],
   ) => Promise<boolean>;
+  rerunMessage: (
+    assistantMessageId: number,
+    parameters: InferenceParameters,
+    systemPrompt: string,
+    adapters?: ChatAdapterSelection[],
+    skills?: string[],
+  ) => Promise<boolean>;
   stopStreaming: () => void;
   deleteChat: (id: number) => Promise<void>;
   exportChat: (id: number) => Promise<string>;
   importChat: (json: string) => Promise<ChatSession | null>;
   patchChat: (id: number, fields: { title?: string; project_id?: number | null; skills?: string[] }) => Promise<ChatSession | null>;
-  attachPaths: (paths: string[]) => Promise<void>;
+  attachPaths: (paths: string[], chatId?: number) => Promise<void>;
   removeAttachment: (attachmentId: number, path?: string) => Promise<void>;
 }
 
@@ -160,11 +167,13 @@ export function useChat(): UseChatResult {
     });
   }, []);
 
-  const attachPaths = useCallback(async (paths: string[]) => {
+  const attachPaths = useCallback(async (paths: string[], chatId?: number) => {
     if (!paths.length) return;
     setError(null);
     let chat = currentChatRef.current;
-    if (pendingCreateRef.current) {
+    if (chatId != null) {
+      chat = { id: chatId } as ChatSession;
+    } else if (pendingCreateRef.current) {
       const pending = await pendingCreateRef.current;
       if (pending) chat = pending;
     }
@@ -220,6 +229,11 @@ export function useChat(): UseChatResult {
     systemPrompt: string,
     adapters: ChatAdapterSelection[] = [],
     skills: string[] = [],
+    options: {
+      chatOverride?: ChatSession;
+      history?: Array<{ role: string; content: string }>;
+      appendUser?: boolean;
+    } = {},
   ): Promise<boolean> => {
     setError(null);
     setStreaming(true);
@@ -228,11 +242,12 @@ export function useChat(): UseChatResult {
     runIdRef.current = null;
     const controller = new AbortController();
     abortRef.current = controller;
+    const appendUser = options.appendUser !== false;
     try {
-      let chat = currentChat;
+      let chat = options.chatOverride ?? currentChat;
       // A New chat creation in flight wins over the still-selected old chat:
       // the user clicked New chat and expects the message to go there.
-      if (pendingCreateRef.current) {
+      if (!options.chatOverride && pendingCreateRef.current) {
         const pending = await pendingCreateRef.current;
         if (pending) chat = pending;
       }
@@ -265,10 +280,12 @@ export function useChat(): UseChatResult {
         setPendingAttachments([]);
       }
 
-      const history = (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
+      const history = options.history ?? (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
       setCurrentChat(prev => (prev && prev.id === chatId ? {
         ...prev,
-        messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }],
+        messages: appendUser
+          ? [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '' }]
+          : [...(prev.messages || []), { role: 'assistant', content: '' }],
       } : prev));
       let assistantContent = '';
       let assistantPersisted = false;
@@ -285,7 +302,7 @@ export function useChat(): UseChatResult {
       };
 
       try {
-        await api.appendMessage(chatId, 'user', content);
+        if (appendUser) await api.appendMessage(chatId, 'user', content);
         const response = await api.chatStream({
           message: content,
           system_prompt: systemPrompt,
@@ -386,6 +403,39 @@ export function useChat(): UseChatResult {
     }
   }, [currentChat, createChat, patchChat, applyAttachment, updateRunStatus]);
 
+  const rerunMessage = useCallback(async (
+    assistantMessageId: number,
+    parameters: InferenceParameters,
+    systemPrompt: string,
+    adapters: ChatAdapterSelection[] = [],
+    skills: string[] = [],
+  ): Promise<boolean> => {
+    const chat = currentChatRef.current;
+    if (!chat || abortRef.current) return false;
+    const messages = chat.messages || [];
+    const assistantIndex = messages.findIndex(message => message.id === assistantMessageId);
+    if (assistantIndex < 0) return false;
+    let userIndex = assistantIndex - 1;
+    while (userIndex >= 0 && messages[userIndex].role !== 'user') userIndex -= 1;
+    if (userIndex < 0) return false;
+    const userMessage = messages[userIndex];
+    try {
+      // Keep the user message; drop the stale response and anything after it.
+      await api.truncateMessages(chat.id, assistantMessageId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Rerun failed');
+      return false;
+    }
+    const kept = messages.slice(0, assistantIndex);
+    const history = messages.slice(0, userIndex).map(message => ({ role: message.role, content: message.content }));
+    setCurrentChat(prev => (prev && prev.id === chat.id ? { ...prev, messages: kept } : prev));
+    return sendMessage(userMessage.content, parameters, systemPrompt, adapters, skills, {
+      chatOverride: { ...chat, messages: kept },
+      history,
+      appendUser: false,
+    });
+  }, [sendMessage]);
+
   const deleteChat = useCallback(async (id: number) => {
     setError(null);
     try {
@@ -436,6 +486,7 @@ export function useChat(): UseChatResult {
     selectChat,
     openChat,
     sendMessage,
+    rerunMessage,
     stopStreaming,
     deleteChat,
     exportChat,

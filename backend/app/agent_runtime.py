@@ -281,7 +281,8 @@ def run_tool_loop(
                     "role": "system",
                     "content": (
                         "Answer with what you have gathered so far. State what remains "
-                        "unresolved. Do not call tools."
+                        "unresolved. Do not call tools and do not emit <tool_call> tags or "
+                        "JSON tool syntax — write plain prose only."
                     ),
                 }
             ]
@@ -294,6 +295,10 @@ def run_tool_loop(
                 status = "failed"
                 error = f"{error}; synthesis failed: {exc}" if error else str(exc)
 
+    if "<tool_call" in final_text and status != "completed":
+        # Models sometimes answer a blocked run with raw tool syntax; show the
+        # deterministic stop explanation instead of leaking that markup.
+        final_text = ""
     if not final_text.strip():
         final_text = _fallback(status, gathered, error)
     yield {"token": final_text}

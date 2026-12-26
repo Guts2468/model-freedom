@@ -42,6 +42,7 @@ export const api = {
   getChat: (id: number) => request<import('../types').ChatSession>(`/chats/${id}`),
   updateChat: (id: number, fields: { title?: string; project_id?: number | null; skills?: string[] }) => request<import('../types').ChatSession>(`/chats/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
   appendMessage: (id: number, role: string, content: string) => request<import('../types').ChatSession>(`/chats/${id}/messages`, { method: 'POST', body: JSON.stringify({ role, content }) }),
+  truncateMessages: (chatId: number, messageId: number) => request<void>(`/chats/${chatId}/messages/${messageId}`, { method: 'DELETE' }),
   exportChat: (id: number) => request<{ title: string; messages: any[] }>(`/chats/${id}/export`),
   importChat: (payload: any) => request<import('../types').ChatSession>('/chats/import', { method: 'POST', body: JSON.stringify(payload) }),
   deleteChat: (id: number) => request<void>(`/chats/${id}`, { method: 'DELETE' }),
@@ -54,8 +55,8 @@ export const api = {
 
   projects: {
     list: () => request<import('../types').Project[]>('/projects'),
-    create: (name: string, description = '') => request<import('../types').Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description }) }),
-    update: (id: number, fields: { name?: string; description?: string }) => request<import('../types').Project>(`/projects/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
+    create: (name: string, description = '', path = '') => request<import('../types').Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description, path }) }),
+    update: (id: number, fields: { name?: string; description?: string; path?: string }) => request<import('../types').Project>(`/projects/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
     remove: (id: number) => request<void>(`/projects/${id}`, { method: 'DELETE' }),
   },
 

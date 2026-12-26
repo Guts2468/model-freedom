@@ -330,16 +330,24 @@ export function ModelPicker({
                 </label>
                 {adapter.role && <span className="muted">{adapter.role}</span>}
                 {checked && (
-                  <input
-                    type="number"
-                    className="adapter-scale"
-                    min={0}
-                    max={2}
-                    step={0.05}
-                    value={scale}
-                    title="LoRA scale"
-                    onChange={event => onSetAdapterScale(adapter.path, Number(event.target.value))}
-                  />
+                  <>
+                    <span
+                      className="adapter-scale-label"
+                      title="LoRA strength (scale): 0 turns the adapter off; 1 applies it at full trained strength; 0.33 blends roughly one third of the adapter into the base model. When stacking several adapters keep their sum near 1.0 so they don't drown out the base model."
+                    >
+                      Strength <span className="info-dot" aria-hidden="true">?</span>
+                    </span>
+                    <input
+                      type="number"
+                      className="adapter-scale"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={scale}
+                      title="LoRA strength (scale): 0 = off, 1 = full trained strength, 0.33 ≈ one third blended in. With several adapters, keep the sum near 1.0."
+                      onChange={event => onSetAdapterScale(adapter.path, Number(event.target.value))}
+                    />
+                  </>
                 )}
               </div>
             );

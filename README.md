@@ -9,7 +9,10 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **LoRA Adapter Support**: Load multiple adapters with alpha scaling
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
-- **Projects**: Group chat sessions into projects in the sidebar
+- **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (new chats seed that folder into context)
+- **Models & Library**: The Models tab selects/configures/loads models; the Library tab is the local file browser/editor
+- **Composer + menu**: The chat composer `+` menu attaches files, folders, links/paths, skills, and LoRA adapters with per-adapter strength (scale) controls; assistant replies can be copied or rerun
+- **File tools**: Enabled once from the sidebar (or Settings) and then on automatically for every chat; the tools prompt names the allowed scan roots and the OS so the model stops guessing foreign paths
 - **Chat context**: Attach local files and folders; small attachments are injected whole and larger ones use relevant excerpts
 - **Context compiler**: Token-budgeted prompts with server-authoritative dialogue, pinned editable task state, and two-stage rolling summaries
 - **FTS5 retrieval**: Ranked local retrieval over earlier messages, attachment chunks, and tool results
@@ -86,7 +89,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 129 passed.
+Result: 134 passed.
 
 ## API Endpoints
 | Method | Path | Description |

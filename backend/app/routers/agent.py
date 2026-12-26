@@ -12,11 +12,13 @@ from app.store import Store
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
+    path: str = Field(default="", max_length=2000)
 
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
+    path: str | None = Field(default=None, max_length=2000)
 
 
 class ChatUpdate(BaseModel):
@@ -57,17 +59,40 @@ def create_agent_router(store: Store, skills_dir: Path) -> APIRouter:
 
     # ------------------------------------------------------------------ projects
 
+    def _resolve_project_path(raw: str) -> str:
+        """Projects may be bound to a repo/folder; empty means chats-only."""
+        text = raw.strip()
+        if not text:
+            return ""
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            raise HTTPException(status_code=400, detail="Project folder path must be absolute")
+        if not candidate.exists() or not candidate.is_dir():
+            raise HTTPException(status_code=400, detail=f"Project folder not found: {candidate}")
+        return str(candidate.resolve())
+
     @router.get("/projects")
     def list_projects() -> list[dict[str, Any]]:
         return store.list_projects()
 
     @router.post("/projects", status_code=status.HTTP_201_CREATED)
     def create_project(payload: ProjectCreate) -> dict[str, Any]:
-        return store.create_project(payload.name.strip(), payload.description.strip())
+        path = _resolve_project_path(payload.path)
+        project = store.create_project(payload.name.strip(), payload.description.strip(), path)
+        if path:
+            # A folder-backed project should be readable in the Library browser,
+            # which stays confined to scan roots.
+            store.add_scan_root(path)
+        return project
 
     @router.patch("/projects/{project_id}")
     def update_project(project_id: int, payload: ProjectUpdate) -> dict[str, Any]:
-        updated = store.update_project(project_id, payload.model_dump(exclude_unset=True))
+        fields = payload.model_dump(exclude_unset=True)
+        if fields.get("path") is not None:
+            fields["path"] = _resolve_project_path(str(fields["path"]))
+            if fields["path"]:
+                store.add_scan_root(fields["path"])
+        updated = store.update_project(project_id, fields)
         if updated is None:
             raise HTTPException(status_code=404, detail="Project not found")
         return updated

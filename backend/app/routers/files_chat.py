@@ -94,6 +94,11 @@ def create_files_chat_router(store: Store) -> APIRouter:
             raise HTTPException(status_code=500, detail="Chat could not be read")
         return chat
 
+    @router.delete("/chats/{chat_id}/messages/{message_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_messages_from(chat_id: int, message_id: int) -> None:
+        if not store.delete_messages_from(chat_id, message_id):
+            raise HTTPException(status_code=404, detail="Message not found")
+
     @router.get("/chats/{chat_id}/export")
     def export_chat(chat_id: int) -> dict[str, Any]:
         try:

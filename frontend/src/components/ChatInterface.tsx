@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { UseChatResult } from '../hooks/useChat';
+import { useDismiss } from '../hooks/useDismiss';
 import { pickDirectory, pickFiles } from '../desktopBridge';
 import { api } from '../api/client';
-import type { ChatAdapterSelection, CompiledContext, InferenceParameters, SkillRecord, TaskState } from '../types';
+import type { ChatAdapterSelection, CompiledContext, InferenceParameters, LoRAAdapter, SkillRecord, TaskState } from '../types';
+
+const SCALE_HELP =
+  "LoRA strength (scale): 0 turns the adapter off; 1 applies it at full trained strength; 0.33 blends roughly one third of the adapter into the base model. When stacking several adapters keep their sum near 1.0 so they don't drown out the base model.";
 
 function taskDraftFromState(state: TaskState) {
   return {
@@ -22,15 +26,15 @@ interface ChatInterfaceProps {
   adapters?: ChatAdapterSelection[];
   modelName?: string;
   modelPicker: ReactNode;
-  fileToolsEnabled: boolean;
-  onToggleFileTools: () => void;
-  onOpenLibrary: () => void;
   onOpenAdapters: () => void;
   adapterCount: number;
-  onNewChat: () => void;
   skills?: SkillRecord[];
   selectedSkills?: string[];
   onToggleSkill?: (skillId: string) => void;
+  inventoryAdapters?: LoRAAdapter[];
+  attachedAdapters?: LoRAAdapter[];
+  onToggleAdapter?: (adapter: LoRAAdapter) => void;
+  onSetAdapterScale?: (path: string, scale: number) => void;
 }
 
 export function ChatInterface({
@@ -41,15 +45,15 @@ export function ChatInterface({
   adapters = [],
   modelName,
   modelPicker,
-  fileToolsEnabled,
-  onToggleFileTools,
-  onOpenLibrary,
   onOpenAdapters,
   adapterCount,
-  onNewChat,
   skills = [],
   selectedSkills = [],
   onToggleSkill,
+  inventoryAdapters = [],
+  attachedAdapters = [],
+  onToggleAdapter,
+  onSetAdapterScale,
 }: ChatInterfaceProps) {
   const {
     currentChat,
@@ -58,6 +62,7 @@ export function ChatInterface({
     runStatus,
     pendingAttachments,
     sendMessage,
+    rerunMessage,
     stopStreaming,
     exportChat,
     importChat,
@@ -66,8 +71,9 @@ export function ChatInterface({
     error,
   } = chat;
   const [inputValue, setInputValue] = useState('');
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [showTransfer, setShowTransfer] = useState(false);
-  const [showSkills, setShowSkills] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
   const [showPathInput, setShowPathInput] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [importText, setImportText] = useState('');
@@ -78,6 +84,10 @@ export function ChatInterface({
   const [taskDraft, setTaskDraft] = useState({ goal: '', constraints: '', definitionOfDone: '', nextAction: '' });
   const [taskError, setTaskError] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
+  const taskPanelRef = useRef<HTMLDivElement>(null);
+  useDismiss(plusMenuRef, showMenu, () => setShowMenu(false));
+  useDismiss(taskPanelRef, showTask, () => setShowTask(false));
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -210,6 +220,29 @@ export function ChatInterface({
     : contextMeter.total_tokens > contextMeter.budget_tokens ? 'danger'
       : contextMeter.total_tokens > contextMeter.budget_tokens * 0.8 ? 'warning' : '';
 
+  const copyText = async (text: string, index: number) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const helper = document.createElement('textarea');
+      helper.value = text;
+      helper.style.position = 'fixed';
+      helper.style.opacity = '0';
+      document.body.appendChild(helper);
+      helper.select();
+      try { document.execCommand('copy'); } catch { /* ignore */ }
+      helper.remove();
+    }
+    setCopiedIdx(index);
+    window.setTimeout(() => setCopiedIdx(current => (current === index ? null : current)), 1500);
+  };
+
+  const chatMessages = currentChat?.messages || [];
+  let lastAssistantIndex = -1;
+  for (let i = chatMessages.length - 1; i >= 0; i -= 1) {
+    if (chatMessages[i].role === 'assistant') { lastAssistantIndex = i; break; }
+  }
+
   const composer = (
     <div className="composer">
       {(attachments.length > 0 || pendingAttachments.length > 0) && (
@@ -267,49 +300,131 @@ export function ChatInterface({
         />
         <div className="composer-toolbar">
           <div className="composer-left">
-            <button type="button" className="tool-chip" onClick={onNewChat} title="New chat">+</button>
-            <button type="button" className="tool-chip" onClick={() => void handleAttachFiles()} title="Add files to this chat">📎 Files</button>
-            <button type="button" className="tool-chip" onClick={() => void handleAttachFolder()} title="Add a folder to this chat">📁 Folder</button>
-            <button
-              type="button"
-              className={`tool-chip ${fileToolsEnabled ? 'active' : ''}`}
-              onClick={onToggleFileTools}
-              title="Toggle file access for tools"
-            >
-              {fileToolsEnabled ? 'Full access' : 'Restricted access'}
-            </button>
-            <button type="button" className="tool-chip" onClick={onOpenLibrary} title="Model settings and parameters">
-              Tools
-            </button>
-            <button type="button" className="tool-chip" onClick={onOpenAdapters}>
-              Adapters{adapterCount ? ` (${adapterCount})` : ''}
-            </button>
-            <div className="skills-picker">
+            <div className="plus-menu-wrap" ref={plusMenuRef}>
               <button
                 type="button"
-                className={`tool-chip ${selectedSkills.length ? 'active' : ''}`}
-                onClick={() => setShowSkills(v => !v)}
-                title="Skills injected into the model's system prompt"
-              >
-                ⚡ Skills{selectedSkills.length ? ` (${selectedSkills.length})` : ''}
-              </button>
-              {showSkills && (
-                <div className="skills-popover">
-                  <div className="skills-popover-title">Skills</div>
-                  {skills.length === 0 && <div className="muted">No skills found. Add one in the Skills tab.</div>}
-                  {skills.map(skill => (
-                    <label key={skill.id} className="skill-option" title={skill.description}>
-                      <input
-                        type="checkbox"
-                        checked={selectedSkills.includes(skill.id)}
-                        onChange={() => onToggleSkill?.(skill.id)}
-                      />
-                      <span>
-                        <strong>{skill.name}</strong>
-                        {skill.description && <span className="skill-desc">{skill.description}</span>}
-                      </span>
-                    </label>
-                  ))}
+                className={`tool-chip plus-btn ${showMenu ? 'active' : ''}`}
+                onClick={() => setShowMenu(v => !v)}
+                title="Add files, folders, links, skills or adapters to this chat"
+                aria-haspopup="menu"
+                aria-expanded={showMenu}
+              >+</button>
+              {showMenu && (
+                <div
+                  className="composer-menu"
+                  role="menu"
+                  onMouseDown={event => {
+                    const target = event.target as HTMLElement;
+                    if (!target.closest('button, label, input, select, textarea, a')) {
+                      setShowMenu(false);
+                    }
+                  }}
+                >
+                  <div className="composer-menu-group">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-menu-item"
+                      onClick={() => { setShowMenu(false); void handleAttachFiles(); }}
+                    >
+                      <span className="menu-icon">📎</span>
+                      <span><strong>Files…</strong><span className="menu-hint">Attach files to this chat</span></span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-menu-item"
+                      onClick={() => { setShowMenu(false); void handleAttachFolder(); }}
+                    >
+                      <span className="menu-icon">📁</span>
+                      <span><strong>Folder…</strong><span className="menu-hint">Attach a whole folder as context</span></span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-menu-item"
+                      onClick={() => { setShowMenu(false); setShowPathInput(true); }}
+                    >
+                      <span className="menu-icon">🔗</span>
+                      <span><strong>Link or path…</strong><span className="menu-hint">Type an absolute file or folder path</span></span>
+                    </button>
+                  </div>
+                  <div className="composer-menu-sep" />
+                  <div className="composer-menu-group">
+                    <div className="composer-menu-title">
+                      ⚡ Skills{selectedSkills.length ? ` · ${selectedSkills.length} active` : ''}
+                    </div>
+                    {skills.length === 0 && (
+                      <div className="muted menu-empty">No skills yet — add one in Skills &amp; Hooks.</div>
+                    )}
+                    {skills.map(skill => (
+                      <label key={skill.id} className="skill-option" title={skill.description || skill.name}>
+                        <input
+                          type="checkbox"
+                          checked={selectedSkills.includes(skill.id)}
+                          onChange={() => onToggleSkill?.(skill.id)}
+                        />
+                        <span>
+                          <strong>{skill.name}</strong>
+                          {skill.description && <span className="skill-desc">{skill.description}</span>}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  <div className="composer-menu-sep" />
+                  <div className="composer-menu-group">
+                    <div className="composer-menu-title">
+                      ⧉ Adapters{adapterCount ? ` · ${adapterCount} attached` : ''}
+                    </div>
+                    {inventoryAdapters.length === 0 && (
+                      <div className="muted menu-empty">No adapters in the inventory yet — import one in the Adapters tab.</div>
+                    )}
+                    {inventoryAdapters.map(adapter => {
+                      const attached = attachedAdapters.find(item => item.path === adapter.path);
+                      const checked = !!attached;
+                      const scale = attached?.scale ?? attached?.alpha ?? adapter.scale ?? adapter.alpha ?? 1;
+                      return (
+                        <div key={adapter.path} className="picker-adapter-row menu-adapter-row">
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => onToggleAdapter?.(adapter)}
+                            />
+                            <span>{adapter.name || adapter.path.split('/').pop()}</span>
+                          </label>
+                          {checked && (
+                            <>
+                              <span className="adapter-scale-label" title={SCALE_HELP}>
+                                Strength <span className="info-dot" aria-hidden="true">?</span>
+                              </span>
+                              <input
+                                type="number"
+                                className="adapter-scale"
+                                min={0}
+                                max={2}
+                                step={0.05}
+                                value={scale}
+                                title={SCALE_HELP}
+                                onChange={event => onSetAdapterScale?.(adapter.path, Number(event.target.value))}
+                              />
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                    <p className="menu-footnote">Attached adapters load with the model when you press Load.</p>
+                  </div>
+                  <div className="composer-menu-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-menu-item"
+                    onClick={() => { setShowMenu(false); onOpenAdapters(); }}
+                  >
+                    <span className="menu-icon">⧉</span>
+                    <span><strong>Manage adapters…</strong><span className="menu-hint">Open the Adapters tab</span></span>
+                  </button>
                 </div>
               )}
             </div>
@@ -359,7 +474,7 @@ export function ChatInterface({
           {modelName && <span className="chat-model-chip">{modelName}</span>}
         </div>
         <div className="chat-topbar-actions">
-          <div className="task-picker">
+          <div className="task-picker" ref={taskPanelRef}>
             <button
               type="button"
               className={`tool-chip ${showTask ? 'active' : ''}`}
@@ -432,11 +547,34 @@ export function ChatInterface({
           </div>
         )}
         {(currentChat?.messages || []).map((msg, idx) => (
-          <div key={idx} className={`message ${msg.role}`}>
+          <div key={msg.id ?? idx} className={`message ${msg.role}`}>
             <div className="message-role">{msg.role === 'user' ? 'You' : msg.role === 'assistant' ? 'Assistant' : msg.role}</div>
             <div className="message-content">
               <ReactMarkdown>{msg.content}</ReactMarkdown>
             </div>
+            {msg.role === 'assistant' && (
+              <div className="message-actions">
+                <button
+                  type="button"
+                  className="message-action"
+                  title="Copy this response"
+                  onClick={() => void copyText(msg.content, idx)}
+                >
+                  {copiedIdx === idx ? '✓ Copied' : 'Copy'}
+                </button>
+                {idx === lastAssistantIndex && msg.id != null && (
+                  <button
+                    type="button"
+                    className="message-action"
+                    title="Rerun this request (regenerate the response)"
+                    disabled={streaming}
+                    onClick={() => void rerunMessage(msg.id as number, parameters, systemPrompt, adapters, selectedSkills)}
+                  >
+                    ↻ Rerun
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         ))}
         {streaming && (

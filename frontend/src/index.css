@@ -2434,3 +2434,221 @@ tr.adapter-result.error td {
   margin-bottom: 8px;
 }
 
+
+/* --- chat composer + menu (attach / skills / adapters) --- */
+.plus-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+.composer-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 70;
+  width: 340px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary, #16181d);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.composer-menu-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.composer-menu-title {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  padding: 4px 6px;
+}
+.composer-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+.composer-menu-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  text-align: left;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: var(--fg-primary);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.composer-menu-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.composer-menu-item strong {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+.menu-icon {
+  width: 18px;
+  text-align: center;
+}
+.menu-hint {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.menu-empty {
+  padding: 2px 8px 6px;
+  font-size: 0.78rem;
+}
+.menu-footnote {
+  margin: 4px 8px 0;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.composer-menu .skill-option {
+  padding: 3px 6px;
+}
+.composer-menu .menu-adapter-row {
+  padding: 3px 6px;
+  flex-wrap: wrap;
+}
+.composer-menu .menu-adapter-row label {
+  flex: 0 1 auto;
+  min-width: 100px;
+}
+.composer-menu input.adapter-scale {
+  width: 64px;
+  min-width: 0;
+  padding: 3px 5px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--fg-primary);
+  font-size: 0.78rem;
+}
+.adapter-scale-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--muted);
+  cursor: help;
+  white-space: nowrap;
+  border-bottom: 1px dotted var(--muted);
+}
+.info-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1);
+  font-size: 0.62rem;
+}
+.model-picker-panel .picker-adapter-row .adapter-scale-label {
+  margin-left: auto;
+}
+
+/* --- project folder rows in sidebar --- */
+.new-project-form {
+  display: flex;
+  flex-direction: column;
+}
+.project-folder-icon {
+  font-size: 0.8rem;
+}
+.project-folder-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 6px 4px 22px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.74rem;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+}
+.project-folder-path:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--fg-primary);
+}
+.project-folder-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  min-width: 0;
+}
+
+/* --- message actions (copy / rerun) --- */
+.message-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.message-action {
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.message-action:hover:not(:disabled) {
+  color: var(--fg-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+.message-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* --- sidebar file-tools toggle + back button --- */
+.sidebar-tools-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+.sidebar-tools-toggle:hover {
+  color: var(--fg-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+.sidebar-tools-toggle.on {
+  color: var(--fg-primary);
+  border-color: rgba(52, 211, 153, 0.5);
+}
+.sidebar-tools-toggle .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #6b7280;
+}
+.sidebar-tools-toggle .dot.on {
+  background: #34d399;
+}
+.back-chip {
+  margin-right: 8px;
+}

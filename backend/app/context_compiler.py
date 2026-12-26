@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from app.agent_tools import TOOLS_PROMPT
+from app.agent_tools import build_tools_prompt
 from app.attachments import build_context_block
 from app.compaction import RECENT_TAIL_MESSAGES, compact_chat
 from app.context_models import CompactionUpdate, TaskState, TaskStateUpdate, merge_task_state
@@ -336,7 +336,10 @@ def compile_context(
             "name": "hook_context",
             "content": "## Hook context\n" + hook_context if hook_context else "",
         },
-        {"name": "tools_prompt", "content": TOOLS_PROMPT if tools_enabled else ""},
+        {
+            "name": "tools_prompt",
+            "content": build_tools_prompt(store.list_scan_roots()) if tools_enabled else "",
+        },
     ]
 
     def system_content() -> str:
