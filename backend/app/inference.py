@@ -176,7 +176,7 @@ def _open_owned_pid_handle(pid: int, record: dict[str, Any]) -> tuple[int | None
         except ProcessLookupError:
             return None, False
         except OSError as error:
-            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS and error.errno != errno.EMFILE:
+            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS and error.errno not in {errno.EMFILE, errno.ENFILE}:
                 raise
         else:
             # The descriptor pins this process instance, so /proc/<pid>/stat

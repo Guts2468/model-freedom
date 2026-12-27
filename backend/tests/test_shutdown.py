@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -492,7 +493,7 @@ def test_force_stop_rechecks_pid_identity(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(inference, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(inference, "read_process_identity", lambda pid: {"starttime": next(identities)})
-    monkeypatch.setattr(os, "pidfd_open", lambda pid, flags=0: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no pidfd")))
+    monkeypatch.setattr(os, "pidfd_open", lambda pid, flags=0: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no pidfd")), raising=False)
     monkeypatch.setattr(os, "kill", lambda pid, sig: calls.append(sig))
     inference.reap_owned_inference_children(pid_file, timeout_s=0)
     assert calls == [signal.SIGTERM]
@@ -647,7 +648,7 @@ def test_reap_fails_closed_when_pidfd_identity_is_ambiguous(tmp_path: Path, monk
     pid_file = tmp_path / "owned-inference.pid"
     pid_file.write_text(json.dumps({"pid": outsider.pid, "starttime": "stale"}))
     signals: list[int] = []
-    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig, *a: signals.append(sig))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig, *a: signals.append(sig), raising=False)
     monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(sig) if sig != 0 else None)
     try:
         inference.reap_owned_inference_children(pid_file, timeout_s=0.1)
@@ -708,8 +709,8 @@ def test_two_owners_in_same_logs_dir_do_not_disturb_each_other(tmp_path: Path) -
                 child.wait(timeout=2)
 
 
-def test_reap_falls_back_when_pidfd_open_returns_emfile(tmp_path: Path, monkeypatch) -> None:
-    import errno
+@pytest.mark.parametrize("failure", [errno.EMFILE, errno.ENFILE])
+def test_reap_falls_back_under_fd_pressure(tmp_path: Path, monkeypatch, failure) -> None:
     from app import inference
 
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -718,7 +719,7 @@ def test_reap_falls_back_when_pidfd_open_returns_emfile(tmp_path: Path, monkeypa
     calls: list[tuple[int, int]] = []
 
     def fake_pidfd_open(pid: int, flags: int = 0) -> int:
-        raise OSError(errno.EMFILE, "too many open files")
+        raise OSError(failure, "too many open files")
 
     real_kill = os.kill
 
@@ -727,7 +728,8 @@ def test_reap_falls_back_when_pidfd_open_returns_emfile(tmp_path: Path, monkeypa
             calls.append((pid, sig))
         return real_kill(pid, sig)
 
-    monkeypatch.setattr(os, "pidfd_open", fake_pidfd_open)
+    monkeypatch.setattr(os, "pidfd_open", fake_pidfd_open, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *a: pytest.fail("no fd"), raising=False)
     monkeypatch.setattr(inference.os, "kill", track_kill)
     try:
         inference.reap_owned_inference_children(pid_file, timeout_s=TIMEOUT)
@@ -792,6 +794,7 @@ def test_ownership_token_must_be_safe_filename() -> None:
     assert normalize_ownership_token("launch-abc_1") == "launch-abc_1"
 
 
+@pytest.mark.skipif(not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")), reason="requires pidfd")
 def test_pidfd_identity_recovers_after_closing_descriptor(tmp_path: Path, monkeypatch) -> None:
     from app import inference
 
@@ -801,16 +804,12 @@ def test_pidfd_identity_recovers_after_closing_descriptor(tmp_path: Path, monkey
     real_identity = inference.read_process_identity(child.pid)
     assert real_identity is not None
     calls = {"n": 0}
-    real_open = os.pidfd_open if hasattr(os, "pidfd_open") else None
 
     def flaky_identity(pid: int):
         calls["n"] += 1
         if calls["n"] == 1:
             return None
         return real_identity
-
-    if real_open is None:
-        pytest.skip("pidfd_open is not available on this platform")
 
     monkeypatch.setattr(inference, "read_process_identity", flaky_identity)
     try:
