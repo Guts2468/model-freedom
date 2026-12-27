@@ -105,3 +105,39 @@ def test_stream_endpoint_requires_loaded_model(tmp_path: Path) -> None:
     )
 
     assert response.status_code == 409
+
+
+
+def test_concurrent_identical_loads_are_coalesced(tmp_path: Path) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"gguf")
+    starts: list[int] = []
+
+    class FakeProvider:
+        def start(self, profile):
+            time.sleep(0.15)
+            starts.append(1)
+
+        def stop(self):
+            pass
+
+        def health(self):
+            return {"ok": True, "port": 18081, "reason": "Backend available"}
+
+    manager = InferenceManager(log_dir=tmp_path)
+    manager._make_provider = lambda backend: FakeProvider()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(manager.load, str(model), None, None, "llama_server", 18081)
+            for _ in range(2)
+        ]
+        results = [future.result() for future in futures]
+
+    assert starts == [1]
+    assert all(result["loaded"] for result in results)
+    manager.unload()

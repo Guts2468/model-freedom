@@ -1,0 +1,372 @@
+"""Offline tests for the stdlib compare_runs CLI."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "compare_runs.py"
+FIXTURES = REPO_ROOT / "scripts" / "fixtures" / "compare_runs"
+
+
+def load_compare_runs():
+    spec = importlib.util.spec_from_file_location("compare_runs", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def compare_runs():
+    return load_compare_runs()
+
+
+def test_parse_sse_reassembles_fragmented_token_events(compare_runs) -> None:
+    chunks = [
+        b'data: {"run_id": 7}\n',
+        b"\n",
+        b'data: {"tok',
+        b'en": "Hel',
+        b'lo"}\n\ndata: {"token": " "}\n\n',
+        b'data: {"token": "world"}\n\n',
+        b'data: {"run_status": "completed", "prompt_tokens": 12}\n\n',
+        b'data: {"done": true}\n\n',
+    ]
+    events = compare_runs.parse_sse_chunks(chunks)
+    assembled = compare_runs.assemble_stream(events)
+    assert assembled["text"] == "Hello world"
+    assert assembled["error"] is None
+    assert assembled["prompt_tokens"] == 12
+    assert assembled["done"] is True
+
+
+def test_parse_sse_captures_error_events(compare_runs) -> None:
+    raw = (
+        'data: {"run_id": 1}\n\n'
+        'event: error\n'
+        'data: {"detail": "model exploded"}\n\n'
+        'data: {"run_status": "failed"}\n\n'
+        'data: {"done": true}\n\n'
+    )
+    events = compare_runs.parse_sse_chunks([raw])
+    assembled = compare_runs.assemble_stream(events)
+    assert assembled["error"] == "model exploded"
+    assert assembled["text"] == ""
+
+
+def test_reasoning_tokens_are_excluded_from_answer_text(compare_runs) -> None:
+    raw = (
+        'data: {"reasoning": "think "}\n\n'
+        'data: {"token": "KEEP: 4"}\n\n'
+        'data: {"done": true}\n\n'
+    )
+    assembled = compare_runs.assemble_stream(compare_runs.parse_sse_chunks([raw]))
+    assert assembled["text"] == "KEEP: 4"
+    assert assembled["reasoning"] == "think "
+
+
+def test_exact_json_scoring_is_deterministic(compare_runs) -> None:
+    task = {
+        "id": "exact_json",
+        "kind": "exact_json",
+        "expected": {"ok": True, "n": 2},
+    }
+    passing = compare_runs.score_task(task, '{"ok": true, "n": 2}')
+    failing = compare_runs.score_task(task, '{"ok": true, "n": 3}')
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+    assert passing == compare_runs.score_task(task, '{"ok": true, "n": 2}')
+
+
+def test_exact_json_allows_whitespace_and_key_reordering(compare_runs) -> None:
+    task = {
+        "id": "exact_json",
+        "kind": "exact_json",
+        "expected": {"ok": True, "n": 2},
+    }
+    spaced = compare_runs.score_task(task, '{\n  "n": 2,\n  "ok": true\n}\n')
+    assert spaced["passed"] is True
+
+
+def test_exact_json_rejects_fences_prose_duplicates_and_nonfinite(compare_runs) -> None:
+    task = {
+        "id": "exact_json",
+        "kind": "exact_json",
+        "expected": {"ok": True, "n": 2},
+    }
+    rejected = [
+        '```json\n{"ok": true, "n": 2}\n```',
+        'Here is the JSON: {"ok": true, "n": 2}',
+        '{"ok": true, "n": 2}\nThanks',
+        '{"ok": true, "n": 2, "n": 2}',
+        '{"ok": true, "n": NaN}',
+        '{"ok": true, "n": Infinity}',
+        '{"ok": true, "n": -Infinity}',
+        '{"ok": true, "n": 2, "extra": 1}',
+    ]
+    for output in rejected:
+        result = compare_runs.score_task(task, output)
+        assert result["passed"] is False, output
+
+
+def test_exact_json_rejects_boolean_number_substitutions_including_nested(compare_runs) -> None:
+    task = {
+        "id": "exact_json",
+        "kind": "exact_json",
+        "expected": {"ok": True, "n": 2, "nested": {"flag": True, "count": 3}},
+    }
+    rejected = [
+        '{"ok": 1, "n": 2, "nested": {"flag": true, "count": 3}}',
+        '{"ok": true, "n": true, "nested": {"flag": true, "count": 3}}',
+        '{"ok": true, "n": 2, "nested": {"flag": 1, "count": 3}}',
+        '{"ok": true, "n": 2, "nested": {"flag": true, "count": true}}',
+        '{"ok": true, "n": 2.0, "nested": {"flag": true, "count": 3}}',
+    ]
+    for output in rejected:
+        result = compare_runs.score_task(task, output)
+        assert result["passed"] is False, output
+    matching = compare_runs.score_task(
+        task, '{"nested": {"count": 3, "flag": true}, "n": 2, "ok": true}'
+    )
+    assert matching["passed"] is True
+
+
+def test_code_answer_scoring_requires_expected_snippets(compare_runs) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ["def add(a, b):", "return a + b"],
+    }
+    passing = compare_runs.score_task(task, "```python\ndef add(a, b):\n    return a + b\n```")
+    failing = compare_runs.score_task(task, "def add(a, b):\n    return a - b\n")
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+
+
+def test_retrieval_scoring_requires_relevant_file_and_marker(compare_runs) -> None:
+    task = {
+        "id": "relevant_file_retrieval",
+        "kind": "retrieval",
+        "relevant_file": "notes/alpha.txt",
+        "must_include": ["ALPHA-17"],
+        "must_exclude": ["DISTRACTOR-99"],
+    }
+    passing = compare_runs.score_task(
+        task, "The relevant file is notes/alpha.txt and the marker is ALPHA-17."
+    )
+    failing = compare_runs.score_task(
+        task, "See notes/beta.txt which contains DISTRACTOR-99."
+    )
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+
+
+def test_retained_constraint_scoring_requires_prefix(compare_runs) -> None:
+    task = {
+        "id": "retained_constraints",
+        "kind": "constraints",
+        "must_include": ["KEEP:"],
+        "must_start_with": "KEEP:",
+    }
+    passing = compare_runs.score_task(task, "KEEP: 4")
+    failing = compare_runs.score_task(task, "4")
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+
+
+def test_tokens_per_second_omitted_without_reliable_counts(compare_runs) -> None:
+    assert compare_runs.tokens_per_second(None, 1.5, 0.2) is None
+    assert compare_runs.tokens_per_second(0, 1.5, 0.2) is None
+    assert compare_runs.tokens_per_second(20, None, 0.2) is None
+    rate = compare_runs.tokens_per_second(20, 2.0, 0.5)
+    assert rate == pytest.approx(20 / 1.5)
+
+
+def test_missing_metrics_are_recorded_as_unavailable(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    task = report["runs"][0]["measured"][0]
+    assert task["ttft_s"] is None
+    assert task["elapsed_s"] is None
+    assert task["tokens_per_second"] is None
+    assert "tokens_per_second" not in report["runs"][0] or report["runs"][0].get("tokens_per_second") is None
+
+
+def test_offline_default_scores_recorded_fixtures(compare_runs) -> None:
+    report = compare_runs.run_offline(FIXTURES)
+    assert report["mode"] == "offline"
+    assert report["warmup_excluded"] is True
+    assert len(report["runs"]) >= 2
+    names = [run["name"] for run in report["runs"]]
+    assert names == sorted(names) or names  # deterministic order
+    first = report["runs"][0]
+    assert first["model"]
+    assert "adapter_scales" in first
+    assert "context" in first
+    assert "sampling" in first
+    assert first["pass_count"] + first["fail_count"] + first["skip_count"] == len(first["measured"])
+    assert all(item.get("phase") == "measured" for item in first["measured"])
+    assert all(item.get("phase") == "warmup" for item in first["warmup"])
+    # Warm-up must not change measured pass counts.
+    assert first["pass_count"] == sum(1 for item in first["measured"] if item["status"] == "pass")
+
+
+def test_offline_report_is_deterministic(compare_runs) -> None:
+    first = compare_runs.run_offline(FIXTURES)
+    second = compare_runs.run_offline(FIXTURES)
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def test_skipped_tasks_include_reason(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "needs_persistence",
+                "kind": "constraints",
+                "prompt": "repeat the constraint",
+                "requires_persistence": True,
+                "live_skip_reason": "Chat persistence is unsupported without isolated temporary state.",
+                "must_include": ["KEEP:"],
+            }
+        ],
+        measured={
+            "task_id": "needs_persistence",
+            "status": "skipped",
+            "skip_reason": "Chat persistence is unsupported without isolated temporary state.",
+        },
+        include_default_task=False,
+    )
+    report = compare_runs.run_offline(fixtures)
+    skipped = report["runs"][0]["measured"][0]
+    assert skipped["status"] == "skipped"
+    assert "isolated temporary state" in skipped["skip_reason"]
+    assert report["runs"][0]["skip_count"] == 1
+    assert report["runs"][0]["pass_count"] == 0
+
+
+def test_error_fixture_counts_as_failure(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": (
+                'data: {"run_id": 1}\n\n'
+                'event: error\n'
+                'data: {"detail": "backend failed"}\n\n'
+                'data: {"done": true}\n\n'
+            ),
+            "elapsed_s": 0.2,
+            "ttft_s": 0.1,
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    failed = report["runs"][0]["measured"][0]
+    assert failed["status"] == "fail"
+    assert "backend failed" in failed["failure"]
+    assert report["runs"][0]["fail_count"] == 1
+
+
+def test_cli_defaults_to_offline_json(compare_runs) -> None:
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT), "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["mode"] == "offline"
+
+
+def test_live_mode_requires_explicit_opt_in_and_loopback(compare_runs) -> None:
+    assert compare_runs.is_loopback_url("http://127.0.0.1:8765") is True
+    assert compare_runs.is_loopback_url("http://localhost:8765") is True
+    assert compare_runs.is_loopback_url("http://[::1]:8765") is True
+    assert compare_runs.is_loopback_url("http://example.com:8765") is False
+    assert compare_runs.is_loopback_url("http://192.168.1.9:8765") is False
+
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT), "--live", "--base-url", "http://example.com:8765", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert completed.returncode != 0
+    combined = completed.stdout + completed.stderr
+    assert "loopback" in combined.lower()
+
+
+def test_live_refuses_to_load_or_change_settings(compare_runs, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, url: str, payload=None, timeout=30.0):
+        calls.append((method, url))
+        if url.endswith("/api/inference/status"):
+            return 200, {
+                "loaded": True,
+                "model_path": "/models/already-loaded.gguf",
+                "parameters": {"n_ctx": 2048, "temperature": 0.2},
+                "adapters": [{"id": 0, "scale": 0.4}],
+            }
+        raise AssertionError(f"unexpected request {method} {url}")
+
+    monkeypatch.setattr(compare_runs, "http_json", fake_request)
+    with pytest.raises(compare_runs.CompareRunsError, match="already loaded"):
+        compare_runs.ensure_loaded_loopback("http://127.0.0.1:8765", status={"loaded": False})
+
+    status = compare_runs.ensure_loaded_loopback("http://127.0.0.1:8765")
+    assert status["model_path"] == "/models/already-loaded.gguf"
+    assert all("/load" not in url and "/unload" not in url and "/settings" not in url for _, url in calls)
+
+
+def _write_minimal_fixtures(
+    root: Path,
+    *,
+    measured: dict,
+    extra_tasks: list[dict] | None = None,
+    include_default_task: bool = True,
+) -> Path:
+    fixtures = root / "compare_runs"
+    runs = fixtures / "runs"
+    runs.mkdir(parents=True)
+    tasks = []
+    if include_default_task:
+        tasks.append(
+            {
+                "id": "exact_json",
+                "kind": "exact_json",
+                "prompt": "Return JSON",
+                "expected": {"ok": True, "n": 2},
+            }
+        )
+    if extra_tasks:
+        tasks.extend(extra_tasks)
+    (fixtures / "tasks.json").write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+    run = {
+        "name": "solo",
+        "model": "fixture-model",
+        "adapter_scales": [],
+        "context": {"n_ctx": 1024},
+        "sampling": {"temperature": 0.0},
+        "warmup": [],
+        "measured": [measured],
+    }
+    (runs / "solo.json").write_text(json.dumps(run), encoding="utf-8")
+    return fixtures

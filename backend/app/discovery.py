@@ -37,6 +37,9 @@ GGUF_ARRAY_ITEM_FORMATS = {
 }
 
 MAX_VALUE_BYTES = 64 * 1024 * 1024  # 64 MiB per value cap
+MAX_GGUF_KV_COUNT = 4096
+MAX_GGUF_ARRAY_ITEMS = 2_000_000  # Bound Python object expansion across the header.
+MAX_GGUF_HEADER_BYTES = 64 * 1024 * 1024
 
 
 class ModelStore(Protocol):
@@ -55,14 +58,22 @@ def detect_format(path: Path) -> str | None:
 
 
 def _read_c_string(handle: Any, remaining: int) -> str:
-    length = struct.unpack("<Q", handle.read(8))[0]
-    if length > remaining or length > MAX_VALUE_BYTES:
+    if remaining < 8:
+        raise ValueError("String length exceeds cap")
+    length_data = handle.read(8)
+    if len(length_data) != 8:
+        raise ValueError("Truncated string length")
+    length = struct.unpack("<Q", length_data)[0]
+    remaining_after_length = remaining - 8
+    if length > remaining_after_length or length > MAX_VALUE_BYTES:
         raise ValueError("String length exceeds cap")
     raw = handle.read(length)
+    if len(raw) != length:
+        raise ValueError("Truncated string value")
     return raw.rstrip(b"\x00").decode("utf-8", errors="replace")
 
 
-def _read_gguf_value(handle: Any, value_type: int, remaining: int) -> Any:
+def _read_gguf_value(handle: Any, value_type: int, remaining: int, array_budget: int) -> Any:
     if value_type == 8:
         return _read_c_string(handle, remaining)
     if value_type in GGUF_SCALAR_FORMATS:
@@ -70,9 +81,14 @@ def _read_gguf_value(handle: Any, value_type: int, remaining: int) -> Any:
         size = struct.calcsize(fmt)
         if size > remaining or size > MAX_VALUE_BYTES:
             raise ValueError("Value exceeds remaining file")
-        return struct.unpack(fmt, handle.read(size))[0]
+        raw = handle.read(size)
+        if len(raw) != size:
+            raise ValueError("Truncated scalar value")
+        return struct.unpack(fmt, raw)[0]
     if value_type == 9:
         # ARRAY: inner_type (uint32), count (uint64), then count items of inner_type
+        if remaining < 12:
+            raise ValueError("Truncated array header")
         inner_type_data = handle.read(4)
         if len(inner_type_data) != 4:
             raise ValueError("Truncated array inner type")
@@ -81,27 +97,35 @@ def _read_gguf_value(handle: Any, value_type: int, remaining: int) -> Any:
         if len(count_data) != 8:
             raise ValueError("Truncated array count")
         count = struct.unpack("<Q", count_data)[0]
-        if count > remaining or count > MAX_VALUE_BYTES:
+        if count > array_budget:
             raise ValueError("Array count exceeds cap")
         if inner_type not in GGUF_ARRAY_ITEM_FORMATS:
             raise ValueError(f"Unsupported array item type {inner_type}")
         if inner_type == 8:
-            if count * 16 > remaining or count > MAX_VALUE_BYTES:
+            if count * 8 > remaining - 12:
                 raise ValueError("String array exceeds cap")
             items = []
+            leftover = remaining - 12
             for _ in range(count):
-                items.append(_read_c_string(handle, remaining))
+                before = handle.tell()
+                items.append(_read_c_string(handle, leftover))
+                used = handle.tell() - before
+                leftover -= used
+                if leftover < 0:
+                    raise ValueError("String array exceeds cap")
             return items
         fmt = GGUF_ARRAY_ITEM_FORMATS[inner_type]
         item_size = struct.calcsize(fmt)
         total = count * item_size
-        if total > remaining or total > MAX_VALUE_BYTES:
+        if total > remaining - 12 or total > MAX_VALUE_BYTES:
             raise ValueError("Array data exceeds cap")
         raw = handle.read(total)
+        if len(raw) != total:
+            raise ValueError("Truncated array data")
         if count == 0:
             return []
         return list(struct.unpack("<" + str(count) + fmt[1:], raw))
-    return None
+    raise ValueError(f"Unsupported GGUF value type {value_type}")
 
 
 def parse_gguf_metadata(path: Path) -> dict[str, Any]:
@@ -117,14 +141,28 @@ def parse_gguf_metadata(path: Path) -> dict[str, Any]:
             version, tensor_count, kv_count = struct.unpack("<IQQ", header_data)
             metadata["gguf_version"] = version
             metadata["tensor_count"] = tensor_count
+            if kv_count > MAX_GGUF_KV_COUNT:
+                raise ValueError("GGUF kv_count exceeds cap")
+            header_limit = min(file_size, MAX_GGUF_HEADER_BYTES)
+            array_budget = MAX_GGUF_ARRAY_ITEMS
             for _ in range(kv_count):
-                key = _read_c_string(handle, file_size - handle.tell())
+                if handle.tell() >= header_limit:
+                    raise ValueError("GGUF header exceeds cap")
+                remaining_header = header_limit - handle.tell()
+                key = _read_c_string(handle, remaining_header)
+                if header_limit - handle.tell() < 4:
+                    raise ValueError("GGUF header exceeds cap")
                 value_type_data = handle.read(4)
                 if len(value_type_data) != 4:
                     raise ValueError("Truncated value type")
                 value_type = struct.unpack("<I", value_type_data)[0]
-                remaining = file_size - handle.tell()
-                metadata[key] = _read_gguf_value(handle, value_type, remaining)
+                remaining = header_limit - handle.tell()
+                value = _read_gguf_value(handle, value_type, remaining, array_budget)
+                if isinstance(value, list):
+                    array_budget -= len(value)
+                metadata[key] = value
+                if handle.tell() > header_limit:
+                    raise ValueError("GGUF header exceeds cap")
     except (OSError, struct.error, UnicodeDecodeError, ValueError, MemoryError, OverflowError):
         return {}
     return metadata

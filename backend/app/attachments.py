@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -24,12 +26,72 @@ SKIP_DIRS = {
 }
 
 
-def _read_text(path: Path) -> str | None:
+def _readable_file(path: Path, root: Path | None = None) -> bool:
+    """Return whether path is a regular file, confined to root when supplied."""
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES)
+        if path.is_symlink() or (root is not None and root.is_symlink()):
+            return False
+        if not stat.S_ISREG(path.stat().st_mode):
+            return False
+        if root is not None:
+            root_absolute = Path(os.path.abspath(root))
+            path_absolute = Path(os.path.abspath(path))
+            relative = path_absolute.relative_to(root_absolute)
+            current = root_absolute
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    return False
+            path.resolve(strict=True).relative_to(root.resolve(strict=True))
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _open_attachment(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.name != "posix":
+        return os.open(path, flags)
+    absolute = path.absolute()
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(absolute.anchor, directory)
+    try:
+        for part in absolute.parts[1:-1]:
+            child = os.open(part, directory, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(absolute.name, flags | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _read_attachment(path: Path, root: Path | None, *, truncate: bool = False) -> tuple[bytes, os.stat_result] | None:
+    """Read the verified object once, without reopening a checked pathname."""
+    try:
+        expected = path.lstat()
+        if not _readable_file(path, root):
+            return None
+        fd = _open_attachment(path)
+        try:
+            actual = os.fstat(fd)
+            if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(expected, actual):
+                return None
+            if not truncate and actual.st_size > MAX_FILE_BYTES:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                data = handle.read(MAX_FILE_BYTES if truncate else MAX_FILE_BYTES + 1)
+            return (data, actual) if len(data) <= MAX_FILE_BYTES else None
+        finally:
+            os.close(fd)
     except OSError:
         return None
+
+
+def _read_text(path: Path, root: Path | None = None) -> str | None:
+    loaded = _read_attachment(path, root, truncate=True)
+    if loaded is None:
+        return None
+    data, _ = loaded
     if not data or b"\x00" in data[:4096]:
         return None
     text = data.decode("utf-8", errors="replace")
@@ -49,13 +111,34 @@ def _format_file(name: str, path: str, content: str) -> str:
 
 def _folder_files(root: Path) -> list[Path]:
     collected: list[Path] = []
-    for candidate in sorted(root.rglob("*")):
+    if root.is_symlink():
+        return collected
+
+    def visit(directory: Path) -> None:
         if len(collected) >= MAX_FOLDER_FILES:
-            break
-        if any(part in SKIP_DIRS or part.startswith(".") for part in candidate.relative_to(root).parts):
-            continue
-        if candidate.is_file():
-            collected.append(candidate)
+            return
+        try:
+            with os.scandir(directory) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in ordered:
+            if len(collected) >= MAX_FOLDER_FILES:
+                return
+            if entry.name.startswith(".") or entry.name in SKIP_DIRS:
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                candidate = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    visit(candidate)
+                elif entry.is_file(follow_symlinks=False):
+                    collected.append(candidate)
+            except OSError:
+                continue
+
+    visit(root)
     return collected
 
 
@@ -79,7 +162,7 @@ def build_context_block(attachments: list[dict[str, Any]]) -> str:
                 if used >= MAX_TOTAL_CHARS:
                     parts.append("…folder truncated at context budget")
                     break
-                content = _read_text(child)
+                content = _read_text(child, path)
                 if content is None:
                     continue
                 relative = child.relative_to(path).as_posix()

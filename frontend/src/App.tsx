@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type CSSProperties } from 'react';
 import { ModelList } from './components/ModelList';
 import { ModelConfigEditor } from './components/ModelConfigEditor';
 import { ChatInterface } from './components/ChatInterface';
@@ -14,7 +14,48 @@ import { RefusalChip } from './components/RefusalChip';
 import { SkillsPanel } from './components/SkillsPanel';
 import { useChat } from './hooks/useChat';
 import { api } from './api/client';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord } from './types';
+import { pickDirectory } from './desktopBridge';
+import { isKnownInt } from './lib/advisory';
+import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab, Profile } from './types';
+
+const DEFAULT_LAYOUT: LayoutConfig = {
+  sidebarWidth: 260,
+  recentsScale: 1,
+  showProjects: true,
+  showRecents: true,
+  hiddenNav: [],
+};
+
+const LAYOUT_STORAGE_KEY = 'model-freedom.layout.v1';
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: string }> = [
+  { id: 'hub', label: 'Model hub', icon: '◈' },
+  { id: 'models', label: 'Models', icon: '▤' },
+  { id: 'library', label: 'Library (files)', icon: '🗀' },
+  { id: 'adapters', label: 'Adapters', icon: '⧉' },
+  { id: 'bench', label: 'Bench', icon: '◎' },
+  { id: 'profiles', label: 'Profiles', icon: '❏' },
+  { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
+];
+
+function loadLayout(): LayoutConfig {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LayoutConfig>;
+      return {
+        sidebarWidth: Math.min(460, Math.max(200, Number(parsed.sidebarWidth) || DEFAULT_LAYOUT.sidebarWidth)),
+        recentsScale: Math.min(1.2, Math.max(0.7, Number(parsed.recentsScale) || DEFAULT_LAYOUT.recentsScale)),
+        showProjects: parsed.showProjects !== false,
+        showRecents: parsed.showRecents !== false,
+        hiddenNav: Array.isArray(parsed.hiddenNav) ? (parsed.hiddenNav as Tab[]) : [],
+      };
+    }
+  } catch {
+    /* ignore malformed layout */
+  }
+  return { ...DEFAULT_LAYOUT };
+}
 
 const DEFAULT_CONFIG: EditorState = {
   n_ctx: 4096,
@@ -40,14 +81,14 @@ const DEFAULT_CONFIG: EditorState = {
   port: 18081,
 };
 
-type Tab = 'chat' | 'hub' | 'library' | 'adapters' | 'files' | 'bench' | 'profiles' | 'skills';
+type Tab = 'chat' | 'hub' | 'models' | 'library' | 'adapters' | 'bench' | 'profiles' | 'skills';
 
 const TAB_TITLES: Record<Tab, string> = {
   chat: 'Chat',
   hub: 'Model hub',
+  models: 'Models',
   library: 'Library',
   adapters: 'Adapters',
-  files: 'Files',
   bench: 'Bench',
   profiles: 'Profiles',
   skills: 'Skills & Hooks',
@@ -115,6 +156,16 @@ export default function App() {
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
   const [config, setConfig] = useState<EditorState>(DEFAULT_CONFIG);
+  const [layout, setLayout] = useState<LayoutConfig>(() => loadLayout());
+  const updateLayout = (patch: Partial<LayoutConfig>) => {
+    setLayout(prev => {
+      const next = { ...prev, ...patch };
+      try { localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const [advisoryRefreshKey, setAdvisoryRefreshKey] = useState(0);
+  const bumpAdvisory = () => setAdvisoryRefreshKey(key => key + 1);
   const [showSettings, setShowSettings] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -131,6 +182,8 @@ export default function App() {
   const [expandedProjects, setExpandedProjects] = useState<number[]>([]);
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectPath, setNewProjectPath] = useState('');
+  const [libraryStartPath, setLibraryStartPath] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const chat = useChat();
@@ -163,6 +216,7 @@ export default function App() {
   };
 
   const refreshRuntime = async () => {
+    bumpAdvisory();
     try {
       setSettings(await api.settings());
     } catch (e) {
@@ -185,6 +239,7 @@ export default function App() {
   };
 
   const fetchInferenceStatus = async () => {
+    bumpAdvisory();
     try {
       const data = await api.inferenceStatus();
       setInferenceStatus(data);
@@ -212,11 +267,43 @@ export default function App() {
         ],
       };
     });
-    setNotice(`Added "${adapter.name}" to the model config. Open Library and press Load Model to serve it with this adapter.`);
+    setNotice(`Added "${adapter.name}" to the model config. Open Models and press Load Model to serve it with this adapter.`);
   };
 
+  const toggleAdapterInModel = (adapter: LoRAAdapter) => {
+    setConfig(prev => {
+      if (prev.lora_adapters.some(item => item.path === adapter.path)) {
+        return {
+          ...prev,
+          lora_adapters: prev.lora_adapters.filter(item => item.path !== adapter.path),
+        };
+      }
+      const scale = adapter.scale ?? adapter.alpha ?? 1;
+      return {
+        ...prev,
+        lora_adapters: [
+          ...prev.lora_adapters,
+          { ...adapter, enabled: true, alpha: scale, scale },
+        ],
+      };
+    });
+  };
+
+  const setAdapterScaleInModel = (path: string, scale: number) => {
+    const value = Number.isFinite(scale) ? Math.min(2, Math.max(0, scale)) : 1;
+    setConfig(prev => ({
+      ...prev,
+      lora_adapters: prev.lora_adapters.map(adapter =>
+        adapter.path === path ? { ...adapter, scale: value, alpha: value } : adapter,
+      ),
+    }));
+  };
+
+  // Single source of truth for both Load Model and the advisory target path.
+  const loadTargetPath = config.model_path.trim() || selectedModel?.path || null;
+
   const handleLoadModel = async () => {
-    const modelPath = config.model_path.trim() || selectedModel?.path;
+    const modelPath = loadTargetPath;
     if (!modelPath) return;
     setLoading(true);
     setError(null);
@@ -234,6 +321,7 @@ export default function App() {
       }));
       const result = await api.loadModel(modelPath, params, loras, config.backend, config.port);
       setInferenceStatus(result);
+      bumpAdvisory();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Load model failed');
     } finally {
@@ -247,6 +335,7 @@ export default function App() {
     try {
       await api.unloadModel();
       setInferenceStatus({ backend_available: false, loaded: false, adapters: [] });
+      bumpAdvisory();
       await fetchInferenceStatus();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unload failed');
@@ -258,27 +347,57 @@ export default function App() {
   const handleLoadProfile = (profile: any) => {
     setSelectedModel(models.find(m => m.path === profile.model_path) || null);
     setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
+    if (Array.isArray(profile.skills)) {
+      setSelectedSkills(profile.skills.filter((id: string) => skills.some(skill => skill.id === id)));
+    }
   };
 
-  const handleNewChat = () => {
+  const startChat = async (title: string, projectId: number | null, skillIds: string[] = []) => {
     setActiveTab('chat');
-    setSelectedSkills([]);
-    void chat.createChat('New chat', selectedProjectId);
+    const created = await chat.createChat(title, projectId, skillIds);
+    if (!created) return;
+    setSelectedSkills(skillIds.filter(id => skills.some(skill => skill.id === id)));
+    const project = projects.find(item => item.id === created.project_id);
+    if (project) {
+      setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
+      setSelectedProjectId(project.id);
+      if (project.path) await chat.attachPaths([project.path], created.id);
+    }
   };
+
+  const handleNewChatWithProfile = (profile: Profile) => {
+    handleLoadProfile(profile);
+    const ids = (profile.skills ?? []).filter(id => skills.some(skill => skill.id === id));
+    void startChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId, ids);
+  };
+
+  const handleNewChat = () => void startChat('New chat', selectedProjectId);
 
   const createProject = async () => {
     const name = newProjectName.trim();
     if (!name) return;
     try {
-      const project = await api.projects.create(name);
+      const project = await api.projects.create(name, '', newProjectPath.trim());
       setProjects(prev => [...prev, project]);
       setNewProjectName('');
+      setNewProjectPath('');
       setShowNewProject(false);
       setExpandedProjects(prev => [...prev, project.id]);
       setSelectedProjectId(project.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Create project failed');
     }
+  };
+
+  const browseNewProjectFolder = async () => {
+    const picked = await pickDirectory();
+    if (picked) setNewProjectPath(picked);
+  };
+
+  const openProjectFolder = (project: Project) => {
+    if (!project.path) return;
+    setLibraryStartPath(project.path);
+    setActiveTab('library');
   };
 
   const deleteProject = async (project: Project) => {
@@ -296,16 +415,6 @@ export default function App() {
 
   const toggleProjectExpanded = (projectId: number) => {
     setExpandedProjects(prev => (prev.includes(projectId) ? prev.filter(id => id !== projectId) : [...prev, projectId]));
-  };
-
-  const createChatInProject = async (project: Project) => {
-    setActiveTab('chat');
-    setSelectedSkills([]);
-    const created = await chat.createChat('New chat', project.id);
-    if (created) {
-      setExpandedProjects(prev => (prev.includes(project.id) ? prev : [...prev, project.id]));
-      setSelectedProjectId(project.id);
-    }
   };
 
   const openChatInProject = async (chatId: number, projectId: number | null) => {
@@ -347,13 +456,32 @@ export default function App() {
   const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
   const reviewerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'reviewer');
 
+  // Use the loaded runtime's actual n_ctx/n_gpu_layers when the selected model
+  // is already loaded; otherwise use the effective values from the config editor.
+  // Never invent defaults when either value is unknown.
+  const matchesLoaded = inferenceStatus.loaded && inferenceStatus.model_path === loadTargetPath;
+  const loadedParams = matchesLoaded ? inferenceStatus.parameters ?? null : null;
+  const effectiveNCtx = isKnownInt(loadedParams?.n_ctx)
+    ? loadedParams.n_ctx
+    : (isKnownInt(config.n_ctx) ? config.n_ctx : null);
+  const effectiveNGpuLayers = isKnownInt(loadedParams?.n_gpu_layers)
+    ? loadedParams.n_gpu_layers
+    : (isKnownInt(config.n_gpu_layers) ? config.n_gpu_layers : null);
+
   const modelPicker = (
     <ModelPicker
       models={models}
-      selectedPath={selectedModel?.path}
+      selectedPath={loadTargetPath ?? undefined}
       settings={settings}
       loadedPath={inferenceStatus.model_path}
+      refreshKey={advisoryRefreshKey}
       loading={loading}
+      nCtx={effectiveNCtx}
+      nGpuLayers={effectiveNGpuLayers}
+      health={health}
+      loadedAdapterCount={matchesLoaded ? (inferenceStatus.adapters?.length ?? 0) : 0}
+      adapters={inventoryAdapters}
+      attachedAdapters={config.lora_adapters}
       onSelect={handleModelSelect}
       onLoad={() => void handleLoadModel()}
       onRefresh={async () => {
@@ -362,21 +490,18 @@ export default function App() {
       }}
       onOpenHub={() => setActiveTab('hub')}
       onSettingsChanged={refreshRuntime}
+      onToggleAdapter={toggleAdapterInModel}
+      onSetAdapterScale={setAdapterScaleInModel}
     />
   );
 
-  const navItems: Array<{ id: Tab; label: string; icon: string }> = [
-    { id: 'hub', label: 'Model hub', icon: '◈' },
-    { id: 'library', label: 'Library', icon: '▤' },
-    { id: 'adapters', label: 'Adapters', icon: '⧉' },
-    { id: 'files', label: 'Files', icon: '🗀' },
-    { id: 'bench', label: 'Bench', icon: '◎' },
-    { id: 'profiles', label: 'Profiles', icon: '❏' },
-    { id: 'skills', label: 'Skills & Hooks', icon: '⚡' },
-  ];
+  const navItems = NAV_ITEMS.filter(item => !layout.hiddenNav.includes(item.id));
 
   return (
-    <div className={`studio ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+    <div
+      className={`studio ${sidebarOpen ? '' : 'sidebar-collapsed'}`}
+      style={{ '--sidebar-width': `${layout.sidebarWidth}px`, '--recents-scale': layout.recentsScale } as CSSProperties}
+    >
       <aside className="studio-sidebar">
         <div className="studio-brand">
           <span className="brand-mark">◉</span>
@@ -396,6 +521,7 @@ export default function App() {
             </button>
           ))}
         </nav>
+        {layout.showProjects && (
         <div className="sidebar-projects">
           <div className="sidebar-section-header">
             <span className="sidebar-section-label">Projects</span>
@@ -407,25 +533,43 @@ export default function App() {
             >＋</button>
           </div>
           {showNewProject && (
-            <div className="new-project-row">
-              <input
-                value={newProjectName}
-                onChange={e => setNewProjectName(e.target.value)}
-                onKeyDown={event => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    void createProject();
-                  }
-                  if (event.key === 'Escape') setShowNewProject(false);
-                }}
-                placeholder="Project name"
-                autoFocus
-              />
-              <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
+            <div className="new-project-form">
+              <div className="new-project-row">
+                <input
+                  value={newProjectName}
+                  onChange={e => setNewProjectName(e.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void createProject();
+                    }
+                    if (event.key === 'Escape') setShowNewProject(false);
+                  }}
+                  placeholder="Project name"
+                  autoFocus
+                />
+              </div>
+              <div className="new-project-row">
+                <input
+                  value={newProjectPath}
+                  onChange={e => setNewProjectPath(e.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void createProject();
+                    }
+                    if (event.key === 'Escape') setShowNewProject(false);
+                  }}
+                  placeholder="Folder path (optional)"
+                  title="Optional folder inside a scan root configured in Settings. New chats attach this folder."
+                />
+                <button type="button" className="mini-btn" onClick={() => void browseNewProjectFolder()} title="Pick a folder">…</button>
+                <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
+              </div>
             </div>
           )}
           {projects.length === 0 && !showNewProject && (
-            <div className="muted recents-empty">＋ creates a project for grouping chats</div>
+            <div className="muted recents-empty">＋ creates a project folder that groups chats</div>
           )}
           {projects.map(project => {
             const projectChats = chat.chats.filter(item => item.project_id === project.id);
@@ -440,17 +584,26 @@ export default function App() {
                       toggleProjectExpanded(project.id);
                       setSelectedProjectId(selectedProjectId === project.id ? null : project.id);
                     }}
-                    title="Select project and show its chats"
+                    title={project.path ? `Project folder: ${project.path}` : 'Select project and show its chats'}
                   >
                     <span className="project-caret">{expanded ? '▾' : '▸'}</span>
+                    <span className="project-folder-icon">📁</span>
                     <span className="project-label">{project.name}</span>
                     <span className="project-count">{projectChats.length}</span>
                   </button>
+                  {project.path && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      title={`Open folder in Library: ${project.path}`}
+                      onClick={() => openProjectFolder(project)}
+                    >🗀</button>
+                  )}
                   <button
                     type="button"
                     className="mini-btn"
                     title={`New chat in ${project.name}`}
-                    onClick={() => void createChatInProject(project)}
+                    onClick={() => void startChat('New chat', project.id)}
                   >＋</button>
                   <button
                     type="button"
@@ -461,6 +614,17 @@ export default function App() {
                 </div>
                 {expanded && (
                   <div className="project-chats">
+                    {project.path && (
+                      <button
+                        type="button"
+                        className="project-folder-path"
+                        title="Open this project folder in the file Library"
+                        onClick={() => openProjectFolder(project)}
+                      >
+                        <span className="project-folder-icon">📁</span>
+                        <span className="project-folder-path-text">{project.path}</span>
+                      </button>
+                    )}
                     {projectChats.length === 0 && (
                       <div className="muted recents-empty">No chats yet</div>
                     )}
@@ -480,6 +644,9 @@ export default function App() {
             );
           })}
         </div>
+        )}
+        {layout.showRecents && (
+        <>
         <div className="sidebar-section-label">Recents</div>
         <div className="recents">
           {chat.chats.filter(item => !item.project_id).length === 0 && <div className="muted recents-empty">No unassigned conversations</div>}
@@ -494,7 +661,18 @@ export default function App() {
             </button>
           ))}
         </div>
+        </>
+        )}
         <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`sidebar-tools-toggle ${settings?.file_tools_enabled ? 'on' : ''}`}
+            onClick={() => void toggleFileTools()}
+            title="File tools let the model list, read, search and write files inside your scan roots; when enabled they are on automatically in every chat. Manage allowed roots in Settings."
+          >
+            <span className={`dot ${settings?.file_tools_enabled ? 'on' : ''}`} />
+            File tools: {settings?.file_tools_enabled ? 'On' : 'Off'}
+          </button>
           <div className="user-chip">
             <span className="avatar">H</span>
             <span>
@@ -510,6 +688,13 @@ export default function App() {
         <header className="studio-topbar">
           <div className="topbar-left">
             <button className="collapse-btn sidebar-toggle" onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">☰</button>
+            {activeTab !== 'chat' && (
+              <button
+                className="tool-chip back-chip"
+                onClick={() => setActiveTab('chat')}
+                title="Back to chat"
+              >← Back to chat</button>
+            )}
             <h2>{TAB_TITLES[activeTab]}</h2>
           </div>
           <div className="topbar-right">
@@ -538,15 +723,15 @@ export default function App() {
               adapters={requestAdapters}
               modelName={loadedModelName}
               modelPicker={modelPicker}
-              fileToolsEnabled={!!settings?.file_tools_enabled}
-              onToggleFileTools={() => void toggleFileTools()}
-              onOpenLibrary={() => setActiveTab('library')}
               onOpenAdapters={() => setActiveTab('adapters')}
               adapterCount={requestAdapters.length}
-              onNewChat={handleNewChat}
               skills={skills}
               selectedSkills={selectedSkills}
               onToggleSkill={toggleSkill}
+              inventoryAdapters={inventoryAdapters}
+              attachedAdapters={config.lora_adapters}
+              onToggleAdapter={toggleAdapterInModel}
+              onSetAdapterScale={setAdapterScaleInModel}
             />
           )}
           {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
@@ -571,7 +756,7 @@ export default function App() {
               }}
             />
           </div>
-          {activeTab === 'library' && (
+          {activeTab === 'models' && (
             <div className="panel-scroll advanced-panel">
               <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
               <ModelConfigEditor
@@ -591,6 +776,11 @@ export default function App() {
               </div>
             </div>
           )}
+          {activeTab === 'library' && (
+            <div className="panel-scroll">
+              <FileBrowser initialPath={libraryStartPath} onSettingsChanged={() => void refreshRuntime()} />
+            </div>
+          )}
           {activeTab === 'adapters' && (
             <div className="panel-scroll">
               <AdapterManager
@@ -601,9 +791,6 @@ export default function App() {
                 attachedPaths={config.lora_adapters.map(item => item.path)}
               />
             </div>
-          )}
-          {activeTab === 'files' && (
-            <div className="panel-scroll"><FileBrowser onSettingsChanged={() => void refreshRuntime()} /></div>
           )}
           {activeTab === 'bench' && (
             <div className="panel-scroll">
@@ -621,6 +808,8 @@ export default function App() {
                 onLoadProfile={handleLoadProfile}
                 onApplied={setInferenceStatus}
                 currentConfig={config}
+                skills={skills}
+                onNewChatWithProfile={handleNewChatWithProfile}
               />
             </div>
           )}
@@ -638,7 +827,12 @@ export default function App() {
       </main>
 
       {showSettings && (
-        <SettingsPanel onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }} />
+        <SettingsPanel
+          layout={layout}
+          onLayoutChange={updateLayout}
+          onSettingsChanged={refreshRuntime}
+          onClose={() => { setShowSettings(false); void fetchModels(); void refreshRuntime(); }}
+        />
       )}
       {notice && (
         <div className="notice-banner">

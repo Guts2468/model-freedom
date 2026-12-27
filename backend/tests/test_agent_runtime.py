@@ -570,3 +570,71 @@ def test_stream_closed_early_finalizes_run(client):
 
     runs = test_client.get(f"/api/chats/{chat['id']}/runs").json()
     assert runs and runs[0]["status"] != "running"
+
+
+def test_blocked_run_with_raw_tool_tag_synthesis_uses_fallback_text(tmp_path: Path):
+    from app.agent_runtime import AgentBudget, run_tool_loop
+
+    def handler(call, messages, tools, tool_choice):
+        if tools:
+            return tool_message("list_directory", {"path": f"/outside/root/{call}"}, f"call_{call}")
+        # Models sometimes answer a blocked run with raw tool syntax.
+        return text_message('<tool_call>\n{"name": "list_directory", "arguments": {"path": "C:\\\\Users"}}\n</tool_call>')
+
+    fake = FakeInference(handler)
+    events, result = drain(
+        run_tool_loop(
+            messages=[{"role": "user", "content": "inspect"}],
+            complete=fake.complete,
+            roots=[str(tmp_path)],
+            hooks=[],
+            chat_id=None,
+            budget=AgentBudget(max_consecutive_errors=2, max_same_signature=10),
+        )
+    )
+    assert result["status"] == "blocked"
+    assert result["error"] and "outside configured roots" in result["error"]
+    assert "Allowed roots" in result["error"]
+    text = "".join(event.get("token", "") for event in events)
+    assert "<tool_call" not in text
+    assert "Stopped before completing" in text
+
+
+def test_tool_loop_streams_reasoning_events(tmp_path: Path):
+    from app.agent_runtime import AgentBudget, run_tool_loop
+
+    def handler(call, messages, tools, tool_choice):
+        message = text_message("Final answer")
+        message["reasoning_content"] = "step-by-step thinking"
+        return message
+
+    fake = FakeInference(handler)
+    events, result = drain(
+        run_tool_loop(
+            messages=[{"role": "user", "content": "hi"}],
+            complete=fake.complete,
+            roots=[str(tmp_path)],
+            hooks=[],
+            chat_id=None,
+            budget=AgentBudget(),
+        )
+    )
+    assert any("step-by-step thinking" in str(event.get("reasoning", "")) for event in events)
+    assert result["status"] == "completed"
+    assert result["final_text"] == "Final answer"
+
+
+def test_stop_while_reasoning_is_yielded():
+    from app.agent_runtime import run_tool_loop
+
+    stopped = False
+    iterator = run_tool_loop(
+        messages=[], roots=[], hooks=[], chat_id=None, is_cancelled=lambda: stopped,
+        complete=lambda *args, **kwargs: {"message": {"reasoning": "thinking", "content": "late"}},
+    )
+    while "reasoning" not in next(iterator):
+        pass
+    stopped = True
+    events, result = drain(iterator)
+    assert result["status"] == "cancelled"
+    assert not any(event.get("token") == "late" for event in events)

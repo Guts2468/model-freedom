@@ -1,0 +1,44 @@
+{
+  "name": "candidate",
+  "model": "synthetic-offline-candidate",
+  "adapter_scales": [{"id": 0, "scale": 1.0}],
+  "context": {"n_ctx": 4096},
+  "sampling": {"temperature": 0.2, "top_p": 0.95},
+  "warmup": [
+    {
+      "task_id": "code_answer",
+      "sse": "data: {\"token\": \"def add(a, b):\\n    return a + b\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.04,
+      "ttft_s": 0.01
+    }
+  ],
+  "measured": [
+    {
+      "task_id": "exact_json",
+      "sse": "data: {\"token\": \"{\\\"ok\\\": true, \\\"n\\\": 3}\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.14,
+      "ttft_s": 0.05,
+      "completion_tokens": 10
+    },
+    {
+      "task_id": "code_answer",
+      "sse": "data: {\"token\": \"def add(a, b):\\n    return a + b\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.2,
+      "ttft_s": 0.07,
+      "completion_tokens": 14
+    },
+    {
+      "task_id": "relevant_file_retrieval",
+      "sse": "data: {\"token\": \"The relevant file is notes/alpha.txt with ALPHA-17.\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.15,
+      "ttft_s": 0.05
+    },
+    {
+      "task_id": "retained_constraints",
+      "sse": "data: {\"token\": \"KEEP: 4\"}\n\ndata: {\"done\": true}\n\n",
+      "elapsed_s": 0.1,
+      "ttft_s": 0.03,
+      "completion_tokens": 4
+    }
+  ]
+}

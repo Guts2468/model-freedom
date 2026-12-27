@@ -1,12 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import type { FileEntry } from '../types';
 
 interface FileBrowserProps {
   onSettingsChanged?: () => void;
+  initialPath?: string | null;
 }
 
-export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
+export function FileBrowser({ onSettingsChanged, initialPath }: FileBrowserProps = {}) {
   const [settings, setSettings] = useState<any>(null);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -17,36 +18,38 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const sequence = useRef(0);
   useEffect(() => {
-    fetchSettings();
-  }, []);
-
-  const fetchSettings = async () => {
-    try {
-      const data = await api.settings();
-      setSettings(data);
-      const roots = await api.scanRoots();
-      const start = roots.roots[0] || '';
-      if (start) setCurrentPath(start);
-      if (data.file_tools_enabled && start) {
-        loadDirectory(start);
+    let active = true;
+    void (async () => {
+      try {
+        const data = await api.settings();
+        if (!active) return;
+        setSettings(data);
+        const start = initialPath || (await api.scanRoots()).roots[0];
+        if (!active || !start) return;
+        setCurrentPath(start);
+        if (data.file_tools_enabled) await loadDirectory(start);
+      } catch (e) {
+        if (active) setError(e instanceof Error ? e.message : 'Failed to fetch settings');
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to fetch settings');
-    }
-  };
+    })();
+    return () => { active = false; sequence.current++; };
+  }, [initialPath]);
 
   const loadDirectory = async (path: string) => {
+    const id = ++sequence.current;
     setLoading(true);
     setError(null);
     try {
       const data = await api.files.list(path);
+      if (id !== sequence.current) return;
       setEntries(data.entries || []);
       setCurrentPath(path);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'List failed');
+      if (id === sequence.current) setError(e instanceof Error ? e.message : 'List failed');
     } finally {
-      setLoading(false);
+      if (id === sequence.current) setLoading(false);
     }
   };
 
@@ -118,7 +121,7 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   if (!fileToolsEnabled) {
     return (
       <div className="file-browser disabled">
-        <h3>File Browser</h3>
+        <h3>File Library</h3>
         <p>File tools are disabled. Enable in Settings to access local files.</p>
         <button onClick={handleEnableTools}>Enable File Tools</button>
       </div>
@@ -128,7 +131,7 @@ export function FileBrowser({ onSettingsChanged }: FileBrowserProps = {}) {
   return (
     <div className="file-browser">
       <div className="file-browser-header">
-        <h3>File Browser</h3>
+        <h3>File Library</h3>
         <div className="file-browser-controls">
           <label>
             <input

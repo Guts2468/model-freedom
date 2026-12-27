@@ -209,3 +209,43 @@ def test_chat_stream_tool_loop_with_skills_and_attachments(client, monkeypatch):
     assert "Skill: Code Review" in system["content"]
     # The tool result was fed back to the model.
     assert any(msg.get("role") == "tool" and "hello from file" in msg["content"] for msg in fake.messages_seen[-1])
+
+
+def test_project_bound_to_folder_and_path_validation(client):
+    test_client, _app, tmp_path = client
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# repo", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    test_client.post("/api/scan-roots", json={"path": str(tmp_path)})
+
+    created = test_client.post("/api/projects", json={"name": "Repo", "path": str(repo)}).json()
+    assert created["path"] == str(repo.resolve())
+    assert test_client.get("/api/projects").json()[0]["path"] == str(repo.resolve())
+    assert str(repo.resolve()) not in test_client.get("/api/scan-roots").json()["roots"]
+
+    # A folder-backed project seeds its chats with the folder.
+    chat = test_client.post("/api/chats", json={"title": "Repo chat", "project_id": created["id"]}).json()
+    attachment = test_client.post(f"/api/chats/{chat['id']}/attachments", json={"path": created["path"]}).json()
+    assert attachment["kind"] == "folder"
+
+    relative = test_client.post("/api/projects", json={"name": "Bad", "path": "relative/dir"})
+    assert relative.status_code == 400
+    missing = test_client.post("/api/projects", json={"name": "Bad", "path": str(tmp_path / "nope")})
+    assert missing.status_code == 400
+
+    repointed = test_client.patch(f"/api/projects/{created['id']}", json={"path": str(other)}).json()
+    assert repointed["path"] == str(other.resolve())
+    cleared = test_client.patch(f"/api/projects/{created['id']}", json={"path": ""}).json()
+    assert cleared["path"] == ""
+
+
+def test_build_tools_prompt_names_allowed_roots():
+    from app.agent_tools import build_tools_prompt
+
+    prompt = build_tools_prompt(["/mnt/models", "/home/user/repo"], platform_name="Linux")
+    assert "Linux" in prompt
+    assert "/mnt/models" in prompt
+    assert "/home/user/repo" in prompt
+    assert "never invent" in prompt.lower()

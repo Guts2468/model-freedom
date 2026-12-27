@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app import file_tools
 from app.discovery import (
@@ -18,10 +18,12 @@ from app.discovery import (
 )
 from app.hub import (
     DownloadManager,
+    classify_fit,
     fetch_repo_variants,
     load_recommended_catalog,
     validate_repo_id,
 )
+from app.memory_estimate_api import MemoryEstimateRequestError, estimate_discovered_model
 from app.resources import device_status, gpu_status, llama_server_status, managed_models_dir, ram_status, vram_status
 from app.store import Store
 
@@ -30,11 +32,68 @@ class ScanRootRequest(BaseModel):
     path: str
 
 
+_ADVISORY_CACHE_TYPES = {
+    "f32",
+    "fp32",
+    "f16",
+    "fp16",
+    "bf16",
+    "q4_0",
+    "q4_1",
+    "q5_0",
+    "q5_1",
+    "q8_0",
+}
+_MAX_SAFE_INTEGER = 2**53 - 1
+_ADVISORY_SETTING_KEYS = (
+    "memory_estimate_cache_type_k",
+    "memory_estimate_cache_type_v",
+    "memory_estimate_runtime_overhead_bytes",
+    "memory_estimate_reserve_bytes",
+)
+
+
 class SettingsUpdate(BaseModel):
     hf_opt_in: bool | None = None
     file_tools_enabled: bool | None = None
     vllm_opt_in: bool | None = None
     setup_complete: bool | None = None
+    skill_router_enabled: bool | None = None
+    memory_estimate_cache_type_k: str | None = None
+    memory_estimate_cache_type_v: str | None = None
+    memory_estimate_runtime_overhead_bytes: int | None = None
+    memory_estimate_reserve_bytes: int | None = None
+
+    @field_validator(
+        "memory_estimate_cache_type_k",
+        "memory_estimate_cache_type_v",
+        mode="before",
+    )
+    @classmethod
+    def validate_advisory_cache_type(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("cache type must be a supported format string")
+        kind = value.strip().lower()
+        if kind not in _ADVISORY_CACHE_TYPES:
+            raise ValueError(f"unsupported cache format: {value}")
+        return kind
+
+    @field_validator(
+        "memory_estimate_runtime_overhead_bytes",
+        "memory_estimate_reserve_bytes",
+        mode="before",
+    )
+    @classmethod
+    def validate_advisory_byte_count(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("byte count must be a nonnegative integer")
+        if value < 0 or value > _MAX_SAFE_INTEGER:
+            raise ValueError("byte count must be a nonnegative integer within MAX_SAFE_INTEGER")
+        return value
 
 
 class DeleteModelRequest(BaseModel):
@@ -52,6 +111,55 @@ class VerifyModelRequest(BaseModel):
 
 class RegisterModelRequest(BaseModel):
     path: str
+
+
+class MemoryEstimateRequest(BaseModel):
+    model_path: str
+    n_ctx: int | None = None
+    n_gpu_layers: int | None = None
+
+
+_SHARD_GGUF = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def resolve_model_folder(folder: Path) -> Path:
+    """Resolve a model folder to the GGUF file llama-server should load.
+
+    Picks the single loadable GGUF (first shard of a split set). Raises a
+    ValueError with an actionable message when the folder has several models,
+    only safetensors, or nothing usable.
+    """
+    candidates: list[Path] = []
+    for path in sorted(p for p in folder.rglob("*") if p.suffix.lower() == ".gguf"):
+        if not path.is_file():
+            continue
+        lowered = path.name.lower()
+        if (
+            lowered.startswith("mmproj")
+            or lowered.startswith("mtp-")
+            or re.search(r"(?:^|[._ -])(?:lora|adapter)(?:[._ -]|$)", lowered)
+            or lowered.endswith(".part")
+        ):
+            continue
+        match = _SHARD_GGUF.search(path.name)
+        if match and int(match.group(1)) > 1:
+            continue  # llama-server loads the split set from its first shard
+        candidates.append(path)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        names = ", ".join(item.name for item in candidates[:6])
+        more = f" (+{len(candidates) - 6} more)" if len(candidates) > 6 else ""
+        raise ValueError(
+            f"Folder contains {len(candidates)} GGUF models: {names}{more}. "
+            "Pick a specific file, or point at a folder with one model."
+        )
+    if any(folder.rglob("*.safetensors")):
+        raise ValueError(
+            "This folder is a Hugging Face safetensors model. llama-server only serves GGUF files; "
+            "convert it first with llama.cpp's convert_hf_to_gguf.py, then load the resulting .gguf."
+        )
+    raise ValueError("No loadable GGUF model file found in that folder")
 
 
 class HubDownloadRequest(BaseModel):
@@ -117,18 +225,36 @@ def create_core_router(store: Store) -> APIRouter:
             "file_tools_enabled": bool(store.get_setting("file_tools_enabled", False)),
             "vllm_opt_in": bool(store.get_setting("vllm_opt_in", False)),
             "setup_complete": bool(store.get_setting("setup_complete", False)),
+            "skill_router_enabled": bool(store.get_setting("skill_router_enabled", True)),
+            "memory_estimate_cache_type_k": store.get_setting("memory_estimate_cache_type_k"),
+            "memory_estimate_cache_type_v": store.get_setting("memory_estimate_cache_type_v"),
+            "memory_estimate_runtime_overhead_bytes": store.get_setting(
+                "memory_estimate_runtime_overhead_bytes"
+            ),
+            "memory_estimate_reserve_bytes": store.get_setting("memory_estimate_reserve_bytes"),
         }
 
     @router.post("/settings")
     def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
-        if payload.hf_opt_in is not None:
+        provided = payload.model_fields_set
+        if "hf_opt_in" in provided and payload.hf_opt_in is not None:
             store.set_setting("hf_opt_in", payload.hf_opt_in)
-        if payload.file_tools_enabled is not None:
+        if "file_tools_enabled" in provided and payload.file_tools_enabled is not None:
             store.set_setting("file_tools_enabled", payload.file_tools_enabled)
-        if payload.vllm_opt_in is not None:
+        if "vllm_opt_in" in provided and payload.vllm_opt_in is not None:
             store.set_setting("vllm_opt_in", payload.vllm_opt_in)
-        if payload.setup_complete is not None:
+        if "setup_complete" in provided and payload.setup_complete is not None:
             store.set_setting("setup_complete", payload.setup_complete)
+        if "skill_router_enabled" in provided and payload.skill_router_enabled is not None:
+            store.set_setting("skill_router_enabled", payload.skill_router_enabled)
+        for key in _ADVISORY_SETTING_KEYS:
+            if key not in provided:
+                continue
+            value = getattr(payload, key)
+            if value is None:
+                store.delete_setting(key)
+            else:
+                store.set_setting(key, value)
         return get_settings()
 
     @router.get("/scan-roots")
@@ -147,17 +273,48 @@ def create_core_router(store: Store) -> APIRouter:
     def scan(request: Request) -> dict[str, Any]:
         prepare_auto_discovery(store, request.app.state.database_path)
         found = scan_roots(store.list_scan_roots(), store)
-        return {"found": found, "total": len(store.list_models())}
+        # Drop records whose files disappeared so stale paths do not linger in
+        # the model picker.
+        removed = 0
+        for model in store.list_models():
+            if not Path(str(model["path"])).exists():
+                store.delete_model(str(model["path"]))
+                removed += 1
+        return {"found": found, "removed": removed, "total": len(store.list_models())}
 
     @router.get("/models")
     def list_models() -> list[dict[str, Any]]:
-        return store.list_models()
+        device = device_status()
+        models = store.list_models()
+        for model in models:
+            path = Path(str(model["path"]))
+            model["exists"] = path.exists()
+            model["fit"] = classify_fit(int(model.get("size_bytes") or 0), device)
+        return models
+
+    @router.post("/models/memory-estimate")
+    def memory_estimate(payload: MemoryEstimateRequest, request: Request) -> dict[str, Any]:
+        try:
+            return estimate_discovered_model(
+                store,
+                request.app.state.inference,
+                model_path=payload.model_path,
+                n_ctx=payload.n_ctx,
+                n_gpu_layers=payload.n_gpu_layers,
+            )
+        except MemoryEstimateRequestError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
     @router.post("/models/register")
     def register_model(payload: RegisterModelRequest) -> dict[str, Any]:
         path = Path(payload.path).expanduser()
         if not path.is_absolute():
             raise HTTPException(status_code=400, detail="Model path must be absolute")
+        if path.is_dir():
+            try:
+                path = resolve_model_folder(path)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Model file not found")
         fmt = detect_format(path)

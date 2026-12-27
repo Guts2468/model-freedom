@@ -76,3 +76,43 @@ def test_chat_export_import_and_delete_round_trip(tmp_path: Path) -> None:
     deleted = client.delete(f"/api/chats/{chat_id}")
     assert deleted.status_code == 204
     assert len(client.get("/api/chats").json()) == 1
+
+
+def test_truncate_messages_from_message_id(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    chat_id = client.post("/api/chats", json={"title": "Rerun"}).json()["id"]
+    for role, content in [("user", "first"), ("assistant", "answer one"), ("user", "second"), ("assistant", "answer two")]:
+        client.post(f"/api/chats/{chat_id}/messages", json={"role": role, "content": content})
+    messages = client.get(f"/api/chats/{chat_id}").json()["messages"]
+    assert [m["content"] for m in messages] == ["first", "answer one", "second", "answer two"]
+
+    # Truncate from the last assistant message: only the latest reply goes.
+    response = client.delete(f"/api/chats/{chat_id}/messages/{messages[-1]['id']}")
+    assert response.status_code == 204
+    remaining = client.get(f"/api/chats/{chat_id}").json()["messages"]
+    assert [m["content"] for m in remaining] == ["first", "answer one", "second"]
+
+    # Deleting from the first assistant drops it and everything after it.
+    response = client.delete(f"/api/chats/{chat_id}/messages/{remaining[1]['id']}")
+    assert response.status_code == 204
+    assert [m["content"] for m in client.get(f"/api/chats/{chat_id}").json()["messages"]] == ["first"]
+    assert client.delete(f"/api/chats/{chat_id}/messages/99999").status_code == 404
+
+
+def test_append_message_persists_reasoning(tmp_path: Path) -> None:
+    from app.store import Store
+
+    client = make_client(tmp_path)
+    chat_id = client.post("/api/chats", json={"title": "Thinking"}).json()["id"]
+    response = client.post(
+        f"/api/chats/{chat_id}/messages",
+        json={"role": "assistant", "content": "Answer", "reasoning": "Because 2 + 2 = 4"},
+    )
+    assert response.status_code == 201
+    message = response.json()["messages"][-1]
+    assert message["content"] == "Answer"
+    assert message["reasoning"] == "Because 2 + 2 = 4"
+
+    store = Store(tmp_path / "model-freedom.db")
+    store.append_message(chat_id, "assistant", "No reasoning here")
+    assert store.get_chat(chat_id)["messages"][-1]["reasoning"] == ""

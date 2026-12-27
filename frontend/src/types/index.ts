@@ -4,6 +4,8 @@ export interface ModelRecord {
   format: 'gguf' | 'safetensors' | 'pytorch' | 'unknown';
   size_bytes: number;
   modified_at: number;
+  fit?: FitHint;
+  exists?: boolean;
   metadata?: {
     quantization?: string;
     architecture?: string;
@@ -18,7 +20,15 @@ export interface Settings {
   file_tools_enabled: boolean;
   vllm_opt_in?: boolean;
   setup_complete?: boolean;
+  skill_router_enabled?: boolean;
+  /** Advisory-only assumptions for /api/models/memory-estimate; null means unset. */
+  memory_estimate_cache_type_k: string | null;
+  memory_estimate_cache_type_v: string | null;
+  memory_estimate_runtime_overhead_bytes: number | null;
+  memory_estimate_reserve_bytes: number | null;
 }
+
+export type SettingsUpdate = Partial<Settings>;
 
 export interface InferenceParameters {
   n_ctx: number;
@@ -115,6 +125,9 @@ export interface Profile {
   model_path: string;
   system_prompt: string;
   prompt_template: string;
+  description?: string;
+  icon?: string;
+  skills?: string[];
   parameters: InferenceParameters;
   loras: LoRAAdapter[];
 }
@@ -144,6 +157,7 @@ export interface ChatSession {
   title: string;
   project_id?: number | null;
   skills?: string[];
+  transcript_version?: number;
   attachments?: ChatAttachment[];
   messages: ChatMessage[];
 }
@@ -152,6 +166,7 @@ export interface Project {
   id: number;
   name: string;
   description: string;
+  path?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -179,6 +194,7 @@ export interface ChatMessage {
   id?: number;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  reasoning?: string;
 }
 
 export interface TaskState {
@@ -204,6 +220,7 @@ export interface CompiledContext {
     chunks: number;
     tool_results: number;
   };
+  routed_skills?: string[];
 }
 
 export interface HealthStatus {
@@ -249,9 +266,49 @@ export interface InferenceStatus {
   backend_available: boolean;
   loaded: boolean;
   model_path?: string;
+  parameters?: Partial<InferenceParameters> | null;
   adapters: unknown[];
   reason?: string;
   backend?: string;
+}
+
+export type MemoryEstimateStatus =
+  | 'unknown'
+  | 'insufficient_memory'
+  | 'advisory_within_reported_budget';
+
+export interface MemoryEstimateComponents {
+  estimated_total_bytes: number | null;
+  kv_cache_bytes: number | null;
+  weight_proxy_bytes?: number | null;
+  adapter_bytes?: number | null;
+  runtime_overhead_bytes?: number | null;
+  reserve_bytes?: number | null;
+}
+
+export interface MemoryEstimateTraced {
+  n_ctx?: number | null;
+  n_gpu_layers?: number | null;
+  cache_type_k?: string | null;
+  cache_type_v?: string | null;
+  runtime_overhead_bytes?: number | null;
+  reserve_bytes?: number | null;
+  n_parallel?: number | null;
+  free_vram_bytes?: number | null;
+  adapter_bytes?: number | null;
+}
+
+/** Shared contract: POST /api/models/memory-estimate. Advisory only. */
+export interface MemoryEstimate {
+  status: MemoryEstimateStatus;
+  reasons: string[];
+  components: MemoryEstimateComponents;
+  free_vram_bytes: number | null;
+  advisory_headroom_bytes: number | null;
+  allocated_kv_tokens?: number | null;
+  assumptions?: string[];
+  disclaimer?: string;
+  traced?: MemoryEstimateTraced | null;
 }
 
 export interface FileEntry {
@@ -346,4 +403,30 @@ export interface DownloadJob {
   bytes_downloaded: number;
   total_bytes: number | null;
   error: string | null;
+}
+
+export type NavTab = 'chat' | 'hub' | 'models' | 'library' | 'adapters' | 'bench' | 'profiles' | 'skills';
+
+export interface LayoutConfig {
+  sidebarWidth: number;
+  recentsScale: number;
+  showProjects: boolean;
+  showRecents: boolean;
+  hiddenNav: NavTab[];
+}
+
+export interface SkillImportSource {
+  label: string;
+  path: string;
+  skill_count: number;
+}
+
+export interface SkillImportResult {
+  source: string;
+  imported: string[];
+  skipped: string[];
+  errors: string[];
+  imported_count: number;
+  skipped_count: number;
+  error_count: number;
 }

@@ -1,4 +1,4 @@
-import type { CompiledContext, InferenceParameters, TaskState } from '../types';
+import type { CompiledContext, InferenceParameters, SettingsUpdate, TaskState } from '../types';
 
 const BASE_URL = '/api';
 
@@ -9,7 +9,7 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail || `HTTP ${response.status}`);
+    throw Object.assign(new Error(error.detail || `HTTP ${response.status}`), { status: response.status });
   }
   if (response.status === 204) {
     return undefined as T;
@@ -21,7 +21,7 @@ export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
   device: () => request<import('../types').DeviceStatus>('/device'),
   settings: () => request<import('../types').Settings>('/settings'),
-  updateSettings: (s: { hf_opt_in?: boolean; file_tools_enabled?: boolean; vllm_opt_in?: boolean; setup_complete?: boolean }) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
+  updateSettings: (s: SettingsUpdate) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
 
   scanRoots: () => request<{ roots: string[] }>('/scan-roots'),
   addScanRoot: (root: string) => request<{ roots: string[] }>('/scan-roots', { method: 'POST', body: JSON.stringify({ path: root }) }),
@@ -31,17 +31,25 @@ export const api = {
   browse: (path?: string) => request<{ path: string; parent: string | null; entries: Array<{ name: string; path: string; is_dir: boolean; size_bytes: number }> }>(`/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   deleteModel: (path: string) => request<void>('/models', { method: 'DELETE', body: JSON.stringify({ path }) }),
   verifyModel: (path: string) => request<{ sha256: string }>('/models/verify', { method: 'POST', body: JSON.stringify({ path }) }),
+  memoryEstimate: (payload: { model_path: string; n_ctx: number; n_gpu_layers: number }, signal?: AbortSignal) =>
+    request<import('../types').MemoryEstimate>('/models/memory-estimate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
 
   profiles: () => request<import('../types').Profile[]>('/profiles'),
   createProfile: (p: any) => request<import('../types').Profile>('/profiles', { method: 'POST', body: JSON.stringify(p) }),
+  updateProfile: (id: number, p: any) => request<import('../types').Profile>(`/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(p) }),
   getProfile: (id: number) => request<import('../types').Profile>(`/profiles/${id}`),
   deleteProfile: (id: number) => request<void>(`/profiles/${id}`, { method: 'DELETE' }),
 
   chats: () => request<import('../types').ChatSession[]>('/chats'),
-  createChat: (title: string, projectId?: number | null) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title, project_id: projectId ?? null }) }),
+  createChat: (title: string, projectId?: number | null, skills?: string[]) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title, project_id: projectId ?? null, skills }) }),
   getChat: (id: number) => request<import('../types').ChatSession>(`/chats/${id}`),
   updateChat: (id: number, fields: { title?: string; project_id?: number | null; skills?: string[] }) => request<import('../types').ChatSession>(`/chats/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
-  appendMessage: (id: number, role: string, content: string) => request<import('../types').ChatSession>(`/chats/${id}/messages`, { method: 'POST', body: JSON.stringify({ role, content }) }),
+  appendMessage: (id: number, role: string, content: string, reasoning = '') => request<import('../types').ChatSession>(`/chats/${id}/messages`, { method: 'POST', body: JSON.stringify({ role, content, reasoning }) }),
+  truncateMessages: (chatId: number, messageId: number) => request<void>(`/chats/${chatId}/messages/${messageId}`, { method: 'DELETE' }),
   exportChat: (id: number) => request<{ title: string; messages: any[] }>(`/chats/${id}/export`),
   importChat: (payload: any) => request<import('../types').ChatSession>('/chats/import', { method: 'POST', body: JSON.stringify(payload) }),
   deleteChat: (id: number) => request<void>(`/chats/${id}`, { method: 'DELETE' }),
@@ -54,8 +62,8 @@ export const api = {
 
   projects: {
     list: () => request<import('../types').Project[]>('/projects'),
-    create: (name: string, description = '') => request<import('../types').Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description }) }),
-    update: (id: number, fields: { name?: string; description?: string }) => request<import('../types').Project>(`/projects/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
+    create: (name: string, description = '', path = '') => request<import('../types').Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description, path }) }),
+    update: (id: number, fields: { name?: string; description?: string; path?: string }) => request<import('../types').Project>(`/projects/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
     remove: (id: number) => request<void>(`/projects/${id}`, { method: 'DELETE' }),
   },
 
@@ -63,6 +71,8 @@ export const api = {
     list: () => request<import('../types').SkillRecord[]>('/skills'),
     save: (payload: { id?: string; name: string; description: string; content: string }) => request<import('../types').SkillRecord>('/skills', { method: 'POST', body: JSON.stringify(payload) }),
     remove: (id: string) => request<void>(`/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    importSources: () => request<import('../types').SkillImportSource[]>('/skills/import-sources'),
+    importFrom: (path: string, overwrite = false) => request<import('../types').SkillImportResult>('/skills/import', { method: 'POST', body: JSON.stringify({ path, overwrite }) }),
   },
 
   hooks: {
@@ -79,7 +89,7 @@ export const api = {
     }),
   unloadModel: () => request<{ unloaded: boolean }>('/inference/unload', { method: 'POST' }),
   inferenceStatus: () => request<import('../types').InferenceStatus>('/inference/status'),
-  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean }, signal?: AbortSignal) => {
+  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean; rerun_from_message_id?: number; expected_transcript_version?: number }, signal?: AbortSignal) => {
     const response = await fetch(`${BASE_URL}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -88,7 +98,7 @@ export const api = {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: response.statusText }));
-      throw new Error(error.detail || `HTTP ${response.status}`);
+      throw Object.assign(new Error(error.detail || `HTTP ${response.status}`), { status: response.status });
     }
     return response;
   },

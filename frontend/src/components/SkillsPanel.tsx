@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { HookEvent, HookRecord, SkillRecord } from '../types';
+import type { HookEvent, HookRecord, SkillImportSource, SkillRecord } from '../types';
+import { pickDirectory } from '../desktopBridge';
 
 const HOOK_EVENTS: Array<{ value: HookEvent; label: string }> = [
   { value: 'pre_prompt', label: 'pre_prompt — output appended to system context' },
@@ -30,6 +31,57 @@ export function SkillsPanel({
   const [hookEvent, setHookEvent] = useState<HookEvent>('pre_prompt');
   const [hookCommand, setHookCommand] = useState('');
   const [busy, setBusy] = useState(false);
+  const [routerEnabled, setRouterEnabled] = useState(true);
+  const [importSources, setImportSources] = useState<SkillImportSource[]>([]);
+  const [importPath, setImportPath] = useState('');
+  const [overwrite, setOverwrite] = useState(false);
+  const [importMessage, setImportMessage] = useState<string | null>(null);
+
+  const loadSettings = async () => {
+    try {
+      const settings = await api.settings();
+      setRouterEnabled(settings.skill_router_enabled !== false);
+    } catch {
+      /* settings load failure should not block skills */
+    }
+  };
+
+  const loadImportSources = async () => {
+    try {
+      setImportSources(await api.skills.importSources());
+    } catch {
+      setImportSources([]);
+    }
+  };
+
+  const toggleRouter = async (next: boolean) => {
+    setRouterEnabled(next);
+    try {
+      await api.updateSettings({ skill_router_enabled: next });
+    } catch (e) {
+      setRouterEnabled(!next);
+      setError(e instanceof Error ? e.message : 'Failed to update skill router');
+    }
+  };
+
+  const runImport = async (path: string, replace = overwrite) => {
+    if (!path.trim()) return;
+    setBusy(true);
+    setError(null);
+    setImportMessage(null);
+    try {
+      const result = await api.skills.importFrom(path.trim(), replace);
+      const parts = [`Imported ${result.imported_count} skill${result.imported_count === 1 ? '' : 's'}`];
+      if (result.skipped_count) parts.push(`skipped ${result.skipped_count} existing`);
+      if (result.error_count) parts.push(`${result.error_count} failed`);
+      setImportMessage(parts.join(', ') + '.');
+      await onSkillsChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Import failed');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const loadHooks = async () => {
     try {
@@ -41,6 +93,8 @@ export function SkillsPanel({
 
   useEffect(() => {
     void loadHooks();
+    void loadSettings();
+    void loadImportSources();
   }, []);
 
   const resetSkillForm = () => {
@@ -142,13 +196,76 @@ export function SkillsPanel({
     <div className="skills-panel">
       <h2>Skills &amp; Hooks</h2>
       <div className="adapter-hint">
-        <strong>Skills</strong> are markdown instruction packs injected into the model&apos;s system prompt when
-        toggled on in the chat composer. <strong>Hooks</strong> are local shell commands run on chat events,
-        receiving a JSON payload on stdin and printing text on stdout.
+        <strong>Skills</strong> are markdown instruction packs. With <em>Auto-route</em> on, only the skills
+        relevant to the current message are injected automatically (plus any skills you check below).{' '}
+        <strong>Hooks</strong> are local shell commands run on chat events, receiving a JSON payload on stdin
+        and printing text on stdout.
       </div>
 
       <section className="config-section">
         <h3>Skills</h3>
+
+        <label className="router-toggle">
+          <input
+            type="checkbox"
+            checked={routerEnabled}
+            onChange={e => void toggleRouter(e.target.checked)}
+          />
+          Auto-route skills — inject only skills that match each message&apos;s request
+        </label>
+
+        <div className="skills-import">
+          <h4>Import skills</h4>
+          <p className="muted">
+            Imports SKILL.md bundles (Hermes, Superpowers, Godmode, Claude Code, ECC skills) from a folder
+            recursively. Existing skills with the same id are skipped unless Overwrite is checked.
+          </p>
+          {importSources.length > 0 && (
+            <div className="import-source-list">
+              {importSources.map(source => (
+                <button
+                  key={source.path}
+                  type="button"
+                  className="tool-chip"
+                  title={source.path}
+                  disabled={busy}
+                  onClick={() => void runImport(source.path)}
+                >
+                  Import {source.label} ({source.skill_count})
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="picker-search">
+            <input
+              value={importPath}
+              onChange={e => setImportPath(e.target.value)}
+              placeholder="/path/to/skills folder"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const picked = await pickDirectory();
+                if (picked) setImportPath(picked);
+              }}
+            >
+              Browse
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !importPath.trim()}
+              onClick={() => void runImport(importPath)}
+            >
+              Import
+            </button>
+          </div>
+          <label className="muted">
+            <input type="checkbox" checked={overwrite} onChange={e => setOverwrite(e.target.checked)} />
+            Overwrite existing skills with the same id
+          </label>
+          {importMessage && <div className="muted">{importMessage}</div>}
+        </div>
         <table className="adapter-table">
           <thead>
             <tr>

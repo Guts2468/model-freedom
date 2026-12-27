@@ -78,6 +78,7 @@ def run_tool_loop(
     chat_id: int | None,
     budget: AgentBudget | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    execute_tool_fn: Callable[[str, Any, list[str]], str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run tool rounds, yield SSE events, and return a result via StopIteration."""
     budget = budget or AgentBudget()
@@ -116,6 +117,15 @@ def run_tool_loop(
         steps += 1
         timings = response.get("timings") or timings
         message = response.get("message") or {}
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
+        if reasoning:
+            yield {"reasoning": str(reasoning)}
+        if cancelled():
+            status = "cancelled"
+            error = "Cancelled by user"
+            cancel_announced = True
+            yield {"activity": "Cancelled"}
+            break
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             final_text = str(message.get("content") or "")
@@ -217,7 +227,7 @@ def run_tool_loop(
                     )
                     result = f"Tool call blocked by hook: {reason}"
                 else:
-                    result = execute_tool(name, arguments, roots)
+                    result = (execute_tool_fn or execute_tool)(name, arguments, roots)
                     after = run_event(
                         hooks,
                         "tool_after",
@@ -244,6 +254,7 @@ def run_tool_loop(
                     "id": call_id,
                     "name": name,
                     "content_preview": result[:400],
+                    "content": result,
                 }
             }
 
@@ -281,7 +292,8 @@ def run_tool_loop(
                     "role": "system",
                     "content": (
                         "Answer with what you have gathered so far. State what remains "
-                        "unresolved. Do not call tools."
+                        "unresolved. Do not call tools and do not emit <tool_call> tags or "
+                        "JSON tool syntax — write plain prose only."
                     ),
                 }
             ]
@@ -289,11 +301,18 @@ def run_tool_loop(
                 response = complete(synthesis_messages, tools=None, tool_choice="none")
                 timings = response.get("timings") or timings
                 message = response.get("message") or {}
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                if reasoning:
+                    yield {"reasoning": str(reasoning)}
                 final_text = str(message.get("content") or "")
             except Exception as exc:
                 status = "failed"
                 error = f"{error}; synthesis failed: {exc}" if error else str(exc)
 
+    if "<tool_call" in final_text and status != "completed":
+        # Models sometimes answer a blocked run with raw tool syntax; show the
+        # deterministic stop explanation instead of leaking that markup.
+        final_text = ""
     if not final_text.strip():
         final_text = _fallback(status, gathered, error)
     yield {"token": final_text}

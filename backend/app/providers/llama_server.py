@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import ctypes
 import json
+import os
+import queue
+import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -20,15 +26,85 @@ def default_port_checker(host: str, port: int) -> bool:
     return True
 
 
-def default_runner(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+_PARENT_DEATH_WRAPPER = r"""
+import ctypes, os, signal, sys
+parent = int(sys.argv[1])
+if sys.platform == "linux":
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)
+    except Exception:
+        pass
+    if os.getppid() != parent:
+        os._exit(128 + int(signal.SIGTERM))
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+class _OwnedChildSpawner:
+    """Spawn owned children from one long-lived thread.
+
+    Linux PR_SET_PDEATHSIG is delivered when the creating *thread* exits, so
+    children must not be started from FastAPI worker threads.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="owned-child-spawner",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def spawn(self, command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        self._queue.put((command, log_path, done, box))
+        if not done.wait(timeout=30):
+            raise RuntimeError("Timed out starting owned inference child")
+        if "error" in box:
+            raise box["error"]
+        return box["proc"]
+
+    def _run(self) -> None:
+        while True:
+            command, log_path, done, box = self._queue.get()
+            try:
+                box["proc"] = _spawn_owned_child(command, log_path)
+            except Exception as error:  # noqa: BLE001
+                box["error"] = error
+            done.set()
+
+
+_SPAWNER = _OwnedChildSpawner()
+
+
+def _spawn_owned_child(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_handle = log_path.open("ab")
-    return subprocess.Popen(
-        command,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    wrapped = command
+    kwargs: dict[str, Any] = {
+        "stdout": log_handle,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+        if sys.platform == "linux":
+            frozen = getattr(sys, "frozen", False)
+            interpreter = "/usr/bin/python3" if frozen else sys.executable
+            if not frozen or os.access(interpreter, os.X_OK):
+                wrapped = [interpreter, "-I", "-S", "-c", _PARENT_DEATH_WRAPPER, str(os.getpid()), *command]
+    elif os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        return subprocess.Popen(wrapped, **kwargs)
+    finally:
+        log_handle.close()
+
+
+def default_runner(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+    return _SPAWNER.spawn(command, log_path)
 
 
 class LlamaServerProvider:
@@ -80,11 +156,16 @@ class LlamaServerProvider:
             command.extend(["-c", str(int(parameters["n_ctx"]))])
         if parameters.get("n_gpu_layers") is not None:
             command.extend(["-ngl", str(int(parameters["n_gpu_layers"]))])
+        lora_paths: list[str] = []
         for slot in slots:
             adapter_path = Path(str(slot["path"])).expanduser()
             if not adapter_path.is_file():
                 raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
-            command.extend(["--lora", str(adapter_path.resolve())])
+            lora_paths.append(str(adapter_path.resolve()))
+        if lora_paths:
+            # llama.cpp deprecated repeated --lora flags: only the last one is
+            # honored. Pass every adapter as one comma-separated list instead.
+            command.extend(["--lora", ",".join(lora_paths)])
         command.extend(str(flag) for flag in (profile.get("launch_flags") or []))
 
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -123,11 +204,21 @@ class LlamaServerProvider:
         if process is None:
             return
         if process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=5)
+                process.terminate()
             except Exception:
-                process.kill()
+                pass
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=1)
+                except Exception:
+                    pass
 
     def list_adapters(self) -> list[dict[str, Any]]:
         response = self.http.get(self._url("/lora-adapters"), timeout=5.0)
@@ -156,6 +247,32 @@ class LlamaServerProvider:
             updated.append({"id": int(item.get("id", 0)), "scale": scale})
         self._post_scales(updated)
 
+    def _build_chat_payload(
+        self,
+        messages: list[dict[str, str]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        lora = []
+        for index, adapter in enumerate(adapters):
+            scale = scales[index] if index < len(scales) else float(adapter.get("scale", 1.0))
+            lora.append({"id": self._resolve_slot(adapter), "scale": float(scale)})
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "stream": stream,
+            "cache_prompt": False,
+            "temperature": float((params or {}).get("temperature", 0.8)),
+            "top_p": float((params or {}).get("top_p", 0.95)),
+        }
+        if lora:
+            payload["lora"] = lora
+        if (params or {}).get("max_tokens"):
+            payload["max_tokens"] = int(params["max_tokens"])
+        return payload
+
     def chat(
         self,
         messages: list[dict[str, str]],
@@ -165,22 +282,30 @@ class LlamaServerProvider:
     ) -> Iterator[str]:
         if self.process is None:
             raise RuntimeError("No model is loaded")
-        lora = []
-        for index, adapter in enumerate(adapters):
-            scale = scales[index] if index < len(scales) else float(adapter.get("scale", 1.0))
-            lora.append({"id": self._resolve_slot(adapter), "scale": float(scale)})
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "stream": True,
-            "cache_prompt": False,
-            "temperature": float((params or {}).get("temperature", 0.8)),
-            "top_p": float((params or {}).get("top_p", 0.95)),
-        }
-        if lora:
-            payload["lora"] = lora
-        if (params or {}).get("max_tokens"):
-            payload["max_tokens"] = int(params["max_tokens"])
+        payload = self._build_chat_payload(messages, adapters, scales, params, stream=True)
         yield from self._iter_chat_tokens(payload)
+
+    def chat_deltas(
+        self,
+        messages: list[dict[str, str]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+    ) -> Iterator[tuple[str, str]]:
+        """Stream ("reasoning", text) and ("content", text) deltas."""
+        if self.process is None:
+            raise RuntimeError("No model is loaded")
+        payload = self._build_chat_payload(messages, adapters, scales, params, stream=True)
+        url = self._url("/v1/chat/completions")
+        stream = getattr(self.http, "stream", None)
+        if callable(stream) and self.http is httpx:
+            with stream("POST", url, json=payload, timeout=120.0) as response:
+                response.raise_for_status()
+                yield from self._deltas_from_sse(response.iter_lines())
+            return
+        response = self.http.post(url, json=payload, timeout=120.0)
+        response.raise_for_status()
+        yield from self._deltas_from_sse(response.iter_lines())
 
     def _lora_payload(
         self, adapters: list[dict[str, Any]], scales: list[float]
@@ -263,7 +388,7 @@ class LlamaServerProvider:
         response.raise_for_status()
         yield from self._tokens_from_sse(response.iter_lines())
 
-    def _tokens_from_sse(self, lines: Any) -> Iterator[str]:
+    def _deltas_from_sse(self, lines: Any) -> Iterator[tuple[str, str]]:
         for line in lines:
             if not line:
                 continue
@@ -278,9 +403,17 @@ class LlamaServerProvider:
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                yield ("reasoning", str(reasoning))
             content = delta.get("content")
             if content:
-                yield str(content)
+                yield ("content", str(content))
+
+    def _tokens_from_sse(self, lines: Any) -> Iterator[str]:
+        for kind, text in self._deltas_from_sse(lines):
+            if kind == "content":
+                yield text
 
     def _url(self, path: str) -> str:
         return f"http://{self.host}:{self.port}{path}"
@@ -289,12 +422,21 @@ class LlamaServerProvider:
         response = self.http.post(self._url("/lora-adapters"), json=scales, timeout=10.0)
         response.raise_for_status()
 
-    def _wait_until_healthy(self, timeout_s: float = 30.0) -> None:
+    def _log_tail(self, limit: int = 700) -> str:
+        if not self.log_path or not self.log_path.is_file():
+            return ""
+        try:
+            data = self.log_path.read_text(errors="replace")[-limit:].strip()
+        except OSError:
+            return ""
+        return f" (log tail: {data})" if data else ""
+
+    def _wait_until_healthy(self, timeout_s: float = 300.0) -> None:
         deadline = time.time() + timeout_s
         last_error = "llama-server did not become healthy"
         while time.time() < deadline:
             if self.process is not None and self.process.poll() is not None:
-                raise RuntimeError("llama-server exited during startup")
+                raise RuntimeError(f"llama-server exited during startup{self._log_tail()}")
             try:
                 response = self.http.get(self._url("/health"), timeout=1.0)
                 if response.status_code == 200:
@@ -304,4 +446,6 @@ class LlamaServerProvider:
                 last_error = str(error)
             time.sleep(0.05 if self.runner is not default_runner else 0.2)
         self.stop()
-        raise RuntimeError(last_error)
+        raise RuntimeError(
+            f"llama-server did not become healthy within {timeout_s:.0f}s ({last_error}){self._log_tail()}"
+        )

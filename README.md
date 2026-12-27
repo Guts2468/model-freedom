@@ -9,16 +9,23 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **LoRA Adapter Support**: Load multiple adapters with alpha scaling
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
-- **Projects**: Group chat sessions into projects in the sidebar
+- **Sidebar & layout**: Adjustable sidebar width, chat-list text scale, and show/hide for Projects, Recents, and individual sidebar tabs (persisted locally)
+- **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (choose a folder inside a scan root configured in Settings. New chats seed that folder into context)
+- **Models & Library**: The Models tab selects/configures/loads models; the Library tab is the local file browser/editor
+- **Composer + menu**: The chat composer `+` menu attaches files, folders, links/paths, skills, and LoRA adapters with per-adapter strength (scale) controls; assistant replies can be copied or rerun
+- **File tools**: Enabled once from the sidebar (or Settings) and then on automatically for every chat; the tools prompt names the allowed scan roots and the OS so the model stops guessing foreign paths
 - **Chat context**: Attach local files and folders; small attachments are injected whole and larger ones use relevant excerpts
 - **Context compiler**: Token-budgeted prompts with server-authoritative dialogue, pinned editable task state, and two-stage rolling summaries
 - **FTS5 retrieval**: Ranked local retrieval over earlier messages, attachment chunks, and tool results
 - **Context meter**: Live prompt-budget chip and a Task panel for goal, constraints, definition of done, and next action
-- **Skills**: Markdown instruction packs injected into the system prompt per chat, with a compact catalog for unselected skills
+- **Skills**: Markdown instruction packs injected into the system prompt per chat, with auto-routing (only matching skills are injected per message) and folder import of SKILL.md bundles (Hermes, Superpowers, Godmode, Claude Code)
 - **Hooks**: Local shell hooks on chat events (`pre_prompt`, `post_response`, `tool_before`, `tool_after`)
 - **Tools**: llama-server function calling for confined file tools (`list_directory`, `read_file`, `search_files`, `write_file`)
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
-- **Profiles**: Save/load model+config+LoRA combinations
+- **Profiles**: Custom assistant profiles (icon, name, description, system prompt, base model, sampling, adapters, default skills) with create/edit/duplicate/delete, plus serving profiles
+- **Thinking process**: Model reasoning (Qwen3 `reasoning_content`) streams into a collapsible Thinking block and is saved with the message
+- **Memory advisory**: `POST /api/models/memory-estimate` projects model weights, KV cache, adapters, and runtime headroom from GGUF geometry and GPU stats (advisory only, never blocks loading; file size alone is never reported as a fit verdict)
+- **Per-chat streaming**: A streaming reply stays bound to its owning chat; switching chats shows a banner to switch back or stop instead of bleeding into the open chat
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
 
 ## Directory Structure
@@ -86,7 +93,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 121 passed.
+Result: 339 passed.
 
 ## API Endpoints
 | Method | Path | Description |
@@ -96,6 +103,7 @@ Result: 121 passed.
 | POST | /api/settings | Update settings |
 | POST | /api/scan | Scan configured roots for models |
 | GET | /api/models | List discovered models |
+| POST | /api/models/memory-estimate | Advisory memory estimate (weights + KV cache + runtime headroom) for a local GGUF model |
 | DELETE | /api/models | Remove model from index (does not delete file) |
 | DELETE | /api/models/file | Delete model file only when confirm=true |
 | GET | /api/hub/search?query=... | Search Hugging Face Hub (opt-in) |
@@ -104,6 +112,7 @@ Result: 121 passed.
 | POST | /api/scan-roots | Add a scan root |
 | GET | /api/profiles | List saved profiles |
 | POST | /api/profiles | Create profile |
+| PATCH | /api/profiles/{id} | Update profile (name, icon, description, model, prompt, parameters, adapters, skills) |
 | GET | /api/profiles/{id} | Get profile by ID |
 | DELETE | /api/profiles/{id} | Delete profile |
 | GET | /api/chats | List chat sessions |
@@ -113,7 +122,7 @@ Result: 121 passed.
 | PATCH | /api/chats/{id}/state | Edit any subset of pinned task-state fields |
 | POST | /api/chats/{id}/compact | Compact the eligible older dialogue prefix and merge safe task-state updates |
 | GET | /api/chats/{id}/context?message=... | Preview compiled sections, token total, and budget without writing summaries |
-| POST | /api/chat/stream | Streaming inference via SSE with compiled context, metrics, `chat_id`, `skills`, and the tool loop when enabled |
+| POST | /api/chat/stream | Streaming inference via SSE with compiled context, metrics, `chat_id`, `skills`, reasoning channel, and the tool loop when enabled; reruns pass `rerun_from_message_id` + `expected_transcript_version` |
 | GET | /api/agent/runs/{id} | Get an agent run with ordered events |
 | GET | /api/chats/{id}/runs | List a chat's agent runs, newest first |
 | POST | /api/agent/runs/{id}/stop | Cancel a running agent run |

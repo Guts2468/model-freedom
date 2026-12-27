@@ -23,7 +23,10 @@ function loadWebChannelScript(): Promise<void> {
   }
   return new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = 'qrc:///qtwebchannel/qwebchannel.js';
+    // qrc:///qtwebchannel/qwebchannel.js is blocked by Chromium's local-resource
+    // policy for pages served over http, so the desktop bundle ships its own
+    // same-origin copy (frontend/public/qwebchannel.js).
+    script.src = '/qwebchannel.js';
     script.onload = () => resolve();
     script.onerror = () => reject(new Error('Qt WebChannel script unavailable'));
     document.head.appendChild(script);

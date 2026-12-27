@@ -109,3 +109,33 @@ def test_store_persists_checksums_and_deletes_models(tmp_path: Path) -> None:
     assert store.get_checksum("/models/tiny.gguf", "sha256") == "abc123"
     store.delete_model("/models/tiny.gguf")
     assert store.list_models() == []
+
+
+def test_store_migrates_project_path_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        """
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO projects (name, description, created_at, updated_at) VALUES ('legacy', '', '2026-01-01', '2026-01-01')"
+    )
+    connection.commit()
+    connection.close()
+
+    store = Store(db_path)
+    legacy = store.list_projects()[0]
+    assert legacy["name"] == "legacy"
+    assert legacy["path"] == ""
+    created = store.create_project("repo", "", "/tmp/repo")
+    assert created["path"] == "/tmp/repo"

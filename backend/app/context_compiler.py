@@ -5,12 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from app.agent_tools import TOOLS_PROMPT
+from app.agent_tools import build_tools_prompt
 from app.attachments import build_context_block
 from app.compaction import RECENT_TAIL_MESSAGES, compact_chat
 from app.context_models import CompactionUpdate, TaskState, TaskStateUpdate, merge_task_state
 from app.hooks import combined_output, run_event
 from app.retrieval import CHUNK_OVERLAP, ensure_indexed, retrieve
+from app.skill_router import route_skills
 from app.skills import build_skills_prompt, list_skills
 from app.store import Store
 from app.token_count import count_messages_tokens, count_tokens
@@ -61,8 +62,10 @@ def render_task_state(state: TaskState | dict[str, Any], provider: Any = None, m
     return _cap_tokens("\n".join(lines), maximum, provider, "\n…")
 
 
-def _skill_catalog(skills_dir: Path, provider: Any) -> str:
+def _skill_catalog(skills_dir: Path, provider: Any, exclude: set[str] | None = None) -> str:
     skills = list_skills(skills_dir)
+    if exclude:
+        skills = [skill for skill in skills if skill["id"] not in exclude]
     if not skills:
         return ""
     lines = ["# Available skills"]
@@ -102,6 +105,7 @@ def _dialogue(
     chat_id: int | None,
     user_message: str,
     history: list[dict[str, Any]],
+    prefix_max_message_id: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int | None]:
     if chat_id is None:
         return [dict(message) for message in history], None, None
@@ -109,6 +113,20 @@ def _dialogue(
     if chat is None:
         raise KeyError(f"Chat {chat_id} not found")
     stored = chat["messages"]
+    excluded_id = None
+    if prefix_max_message_id is not None:
+        stored = [message for message in stored if int(message["id"]) < prefix_max_message_id]
+        # The last stored message in a rerun prefix is the user prompt being
+        # regenerated; supply it as the current message, never as history.
+        if stored and stored[-1].get("role") == "user" and stored[-1].get("content") == user_message:
+            excluded_id = int(stored[-1]["id"])
+        dialogue = [
+            dict(message)
+            for message in stored
+            if message.get("role") in {"user", "assistant"}
+            and int(message["id"]) != excluded_id
+        ]
+        return dialogue, {**chat, "messages": stored}, excluded_id
     if not stored:
         return [dict(message) for message in history], chat, None
     excluded_id = None
@@ -194,15 +212,20 @@ def compile_context(
     inference: Any = None,
     allow_compaction: bool = True,
     tools_enabled: bool | None = None,
+    prefix_max_message_id: int | None = None,
+    max_tool_result_event_id: int | None = None,
+    sync_fts: bool = True,
 ) -> CompiledContext:
     provider_status = provider_status or {}
     provider = inference or provider_status
     n_ctx = _n_ctx(provider_status, loaded_n_ctx, payload)
     budget = int(n_ctx * 0.75)
-    dialogue, chat, excluded_message_id = _dialogue(store, chat_id, user_message, history)
+    dialogue, chat, excluded_message_id = _dialogue(
+        store, chat_id, user_message, history, prefix_max_message_id
+    )
 
     summary_updated = False
-    if chat_id is not None and allow_compaction:
+    if chat_id is not None and allow_compaction and prefix_max_message_id is None:
         compaction = compact_chat(
             store,
             {
@@ -217,9 +240,12 @@ def compile_context(
         summary_updated = bool(compaction.get("summary_updated"))
 
     if chat_id is not None:
-        ensure_indexed(store, chat_id)
+        ensure_indexed(store, chat_id, sync_fts=sync_fts)
     attachments = list((chat or {}).get("attachments") or [])
     summary = store.get_active_summary(chat_id) if chat_id is not None else None
+    if summary is not None and prefix_max_message_id is not None:
+        if int(summary["last_message_id"]) >= prefix_max_message_id:
+            summary = None
 
     if tools_enabled is None:
         requested_tools = getattr(payload, "use_tools", None)
@@ -249,6 +275,8 @@ def compile_context(
                 "chunks": 4,
                 "tool_results": 4,
                 "exclude_message_ids": tail_ids,
+                "max_message_id": prefix_max_message_id,
+                "max_event_id": max_tool_result_event_id,
             },
         )
         retrieval_budget = min(int(budget * 0.15), 2500)
@@ -257,7 +285,7 @@ def compile_context(
             for item in found[kind]:
                 if kind == "messages":
                     stored_message = next(
-                        (message for message in (chat or {}).get("messages", []) if int(message["id"]) == int(item["message_id"])),
+                        (message for message in dialogue if int(message["id"]) == int(item["message_id"])),
                         None,
                     )
                     item = {**item, "role": (stored_message or {}).get("role", "message")}
@@ -314,6 +342,22 @@ def compile_context(
         and state
         and any(state.values())
     )
+
+    # Skill router: explicit selections always apply; additionally, the most
+    # relevant installed skills for this message are injected automatically.
+    explicit_skills = [str(item) for item in (getattr(payload, "skills", []) or [])]
+    routed_skills: list[str] = []
+    if bool(store.get_setting("skill_router_enabled", True)):
+        available = [skill for skill in list_skills(skills_dir) if skill["id"] not in explicit_skills]
+        routed_skills = route_skills(available, str(user_message))
+    effective_skill_ids = [*explicit_skills, *routed_skills]
+    selected_skills_prompt = build_skills_prompt(skills_dir, effective_skill_ids)
+    if selected_skills_prompt and routed_skills:
+        selected_skills_prompt += (
+            "\n\n_Auto-routed skills for this request: "
+            + ", ".join(routed_skills)
+            + "_"
+        )
     slots = [
         {"name": "system_prompt", "content": getattr(payload, "system_prompt", "")},
         {
@@ -324,9 +368,9 @@ def compile_context(
         },
         {
             "name": "selected_skills",
-            "content": build_skills_prompt(skills_dir, list(getattr(payload, "skills", []) or [])),
+            "content": selected_skills_prompt,
         },
-        {"name": "skill_catalog", "content": _skill_catalog(skills_dir, provider)},
+        {"name": "skill_catalog", "content": _skill_catalog(skills_dir, provider, set(effective_skill_ids))},
         {
             "name": "rolling_summary",
             "content": f"# Compacted history\n{summary['content']}" if summary else "",
@@ -336,7 +380,10 @@ def compile_context(
             "name": "hook_context",
             "content": "## Hook context\n" + hook_context if hook_context else "",
         },
-        {"name": "tools_prompt", "content": TOOLS_PROMPT if tools_enabled else ""},
+        {
+            "name": "tools_prompt",
+            "content": build_tools_prompt(store.list_scan_roots()) if tools_enabled else "",
+        },
     ]
 
     def system_content() -> str:
@@ -440,6 +487,7 @@ def compile_context(
         "total_tokens": total,
         "prompt_tokens": total,
         "summary_updated": summary_updated,
+        "routed_skills": routed_skills,
         "compacted": summary_updated,
         "truncated": truncated,
         "retrieved": {kind: len(items) for kind, items in retrieved.items()},

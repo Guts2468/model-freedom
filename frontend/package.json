@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "verify:advisory": "node scripts/verify-memory-advisory.mjs",
+    "verify:rerun": "node scripts/verify-rerun.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

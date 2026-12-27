@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from app.attachments import MAX_FILE_BYTES, _folder_files
+from app.attachments import _folder_files, _read_attachment
 from app.compaction import RECENT_TAIL_MESSAGES
 from app.store import Store
 
@@ -17,20 +17,17 @@ CHUNK_CHARS = 3_000
 CHUNK_OVERLAP = 300
 
 
-def _read_text_file(path: Path) -> tuple[str, str] | None:
-    try:
-        stat = path.stat()
-        if stat.st_size > MAX_FILE_BYTES:
-            return None
-        data = path.read_bytes()
-    except OSError:
+def _read_text_file(path: Path, root: Path | None = None) -> tuple[str, str] | None:
+    loaded = _read_attachment(path, root)
+    if loaded is None:
         return None
+    data, file_stat = loaded
     if not data or b"\x00" in data[:4096]:
         return None
     digest = hashlib.sha256()
     digest.update(str(path).encode("utf-8"))
-    digest.update(str(stat.st_size).encode("ascii"))
-    digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    digest.update(str(file_stat.st_size).encode("ascii"))
+    digest.update(str(file_stat.st_mtime_ns).encode("ascii"))
     digest.update(data)
     return data.decode("utf-8", errors="replace"), digest.hexdigest()
 
@@ -63,12 +60,11 @@ def _index_attachments(store: Store, chat_id: int) -> None:
         valid[attachment_id] = set()
         path = Path(str(attachment["path"])).expanduser()
         kind = str(attachment.get("kind") or ("folder" if path.is_dir() else "file"))
-        files = _folder_files(path) if kind == "folder" and path.is_dir() else [path]
+        is_folder = kind == "folder" and path.is_dir()
+        files = _folder_files(path) if is_folder else [path]
         existing = store.attachment_chunk_hashes(chat_id, attachment_id)
         for candidate in files:
-            if not candidate.is_file():
-                continue
-            loaded = _read_text_file(candidate)
+            loaded = _read_text_file(candidate, path if is_folder else None)
             if loaded is None:
                 continue
             text, source_hash = loaded
@@ -86,10 +82,12 @@ def _index_attachments(store: Store, chat_id: int) -> None:
     store.prune_attachment_chunks(chat_id, valid)
 
 
-def ensure_indexed(store: Store, chat_id: int) -> None:
-    store.sync_message_fts(chat_id)
+def ensure_indexed(store: Store, chat_id: int, *, sync_fts: bool = True) -> None:
+    if sync_fts:
+        store.sync_message_fts(chat_id)
     _index_attachments(store, chat_id)
-    store.sync_tool_result_fts(chat_id)
+    if sync_fts:
+        store.sync_tool_result_fts(chat_id)
 
 
 def _match_query(query: str) -> str:
@@ -108,6 +106,7 @@ def _search_messages(
     query: str,
     limit: int,
     exclude_message_ids: list[int],
+    max_message_id: int | None = None,
 ) -> list[dict[str, Any]]:
     if limit <= 0:
         return []
@@ -115,6 +114,8 @@ def _search_messages(
     excluded = list(exclude_message_ids)
     placeholders = ",".join("?" for _ in excluded)
     exclusion = f" AND message_id NOT IN ({placeholders})" if excluded else ""
+    prefix = " AND message_id < ?" if max_message_id is not None else ""
+    prefix_params = [max_message_id] if max_message_id is not None else []
     try:
         with store._connect() as connection:
             if match:
@@ -122,10 +123,10 @@ def _search_messages(
                     f"""
                     SELECT message_id, chat_id, content, bm25(messages_fts) AS rank
                     FROM messages_fts
-                    WHERE messages_fts MATCH ? AND chat_id = ?{exclusion}
+                    WHERE messages_fts MATCH ? AND chat_id = ?{exclusion}{prefix}
                     ORDER BY rank ASC LIMIT ?
                     """,
-                    [match, chat_id, *excluded, limit],
+                    [match, chat_id, *excluded, *prefix_params, limit],
                 ).fetchall()
             else:
                 raise sqlite3.OperationalError("no usable FTS terms")
@@ -135,10 +136,10 @@ def _search_messages(
                 f"""
                 SELECT message_id, chat_id, content, 0.0 AS rank
                 FROM messages_fts
-                WHERE chat_id = ? AND content LIKE ? ESCAPE '\\'{exclusion}
+                WHERE chat_id = ? AND content LIKE ? ESCAPE '\\'{exclusion}{prefix}
                 ORDER BY message_id DESC LIMIT ?
                 """,
-                [chat_id, _like_pattern(query), *excluded, limit],
+                [chat_id, _like_pattern(query), *excluded, *prefix_params, limit],
             ).fetchall()
     return [
         {
@@ -200,35 +201,37 @@ def _search_chunks(store: Store, chat_id: int, query: str, limit: int) -> list[d
 
 
 def _search_tool_results(
-    store: Store, chat_id: int, query: str, limit: int
+    store: Store, chat_id: int, query: str, limit: int, max_event_id: int | None = None
 ) -> list[dict[str, Any]]:
     if limit <= 0:
         return []
     match = _match_query(query)
+    prefix = " AND event_id <= ?" if max_event_id is not None else ""
+    prefix_params = (max_event_id,) if max_event_id is not None else ()
     try:
         with store._connect() as connection:
             if match:
                 rows = connection.execute(
-                    """
+                    f"""
                     SELECT event_id, chat_id, content, bm25(tool_results_fts) AS rank
                     FROM tool_results_fts
-                    WHERE tool_results_fts MATCH ? AND chat_id = ?
+                    WHERE tool_results_fts MATCH ? AND chat_id = ?{prefix}
                     ORDER BY rank ASC LIMIT ?
                     """,
-                    (match, chat_id, limit),
+                    (match, chat_id, *prefix_params, limit),
                 ).fetchall()
             else:
                 raise sqlite3.OperationalError("no usable FTS terms")
     except sqlite3.OperationalError:
         with store._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT event_id, chat_id, content, 0.0 AS rank
                 FROM tool_results_fts
-                WHERE chat_id = ? AND content LIKE ? ESCAPE '\\'
+                WHERE chat_id = ? AND content LIKE ? ESCAPE '\\'{prefix}
                 ORDER BY event_id DESC LIMIT ?
                 """,
-                (chat_id, _like_pattern(query), limit),
+                (chat_id, _like_pattern(query), *prefix_params, limit),
             ).fetchall()
     return [
         {
@@ -247,6 +250,7 @@ def retrieve(
     query: str,
     limits: dict[str, Any] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
+    """Bounded FTS retrieval; supports prefix bounds for non-destructive reruns."""
     limits = limits or {}
     if "exclude_message_ids" in limits:
         excluded = [int(value) for value in limits.get("exclude_message_ids", [])]
@@ -261,12 +265,21 @@ def retrieve(
         ]
     return {
         "messages": _search_messages(
-            store, chat_id, query, int(limits.get("messages", 6)), excluded
+            store,
+            chat_id,
+            query,
+            int(limits.get("messages", 6)),
+            excluded,
+            max_message_id=limits.get("max_message_id"),
         ),
         "chunks": _search_chunks(
             store, chat_id, query, int(limits.get("chunks", 4))
         ),
         "tool_results": _search_tool_results(
-            store, chat_id, query, int(limits.get("tool_results", 4))
+            store,
+            chat_id,
+            query,
+            int(limits.get("tool_results", 4)),
+            max_event_id=limits.get("max_event_id"),
         ),
     }
