@@ -600,15 +600,27 @@ def test_reap_refuses_stale_process_start_time(tmp_path: Path) -> None:
         outsider.wait(timeout=2)
 
 
-def test_reap_signals_only_through_verified_pidfd(tmp_path: Path, monkeypatch) -> None:
-    import errno
-    from app import inference
-
+def _require_pidfd():
     if not callable(getattr(os, "pidfd_open", None)) or not callable(
         getattr(signal, "pidfd_send_signal", None)
     ):
         pytest.skip("pidfd signaling is not available on this platform")
 
+    try:
+        fd = os.pidfd_open(os.getpid(), 0)
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        pytest.skip(f"pidfd unavailable: {error}")
+
+
+def test_reap_signals_only_through_verified_pidfd(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    from app import inference
+
+    _require_pidfd()
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     pid_file = tmp_path / "owned-inference.pid"
     write_owned_pid_record(pid_file, child.pid)
@@ -794,10 +806,10 @@ def test_ownership_token_must_be_safe_filename() -> None:
     assert normalize_ownership_token("launch-abc_1") == "launch-abc_1"
 
 
-@pytest.mark.skipif(not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")), reason="requires pidfd")
 def test_pidfd_identity_recovers_after_closing_descriptor(tmp_path: Path, monkeypatch) -> None:
     from app import inference
 
+    _require_pidfd()
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     pid_file = tmp_path / "owned-inference.pid"
     write_owned_pid_record(pid_file, child.pid)
@@ -820,3 +832,22 @@ def test_pidfd_identity_recovers_after_closing_descriptor(tmp_path: Path, monkey
         if child.poll() is None:
             child.kill()
             child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("blocked", ["record", "identity"])
+def test_unreadable_ownership_is_preserved_for_retry(tmp_path, monkeypatch, blocked):
+    from app import inference
+
+    path = tmp_path / "owned.pid"
+    path.write_text('{"pid": 99999, "starttime": "123"}')
+    monkeypatch.setattr(os, "pidfd_open", None, raising=False)
+    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("unverified signal"))
+    monkeypatch.setattr(inference, "_pid_alive", lambda pid: True)
+    if blocked == "record":
+        def exhausted(*args, **kwargs):
+            raise OSError(errno.EMFILE, "descriptor pressure")
+        monkeypatch.setattr(Path, "read_text", exhausted)
+    else:
+        monkeypatch.setattr(inference, "read_process_identity", lambda pid: None)
+    inference.reap_owned_inference_children(path)
+    assert path.exists()

@@ -224,7 +224,7 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
         return
     record = _load_pid_record(path)
     if record is None:
-        path.unlink(missing_ok=True)
+        # A transient read failure must not destroy the only ownership record.
         return
     try:
         pid = int(record["pid"])
@@ -237,10 +237,10 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
     try:
         fd, verified = _open_owned_pid_handle(pid, record)
     except OSError:
-        path.unlink(missing_ok=True)
         return
     if not verified:
-        path.unlink(missing_ok=True)
+        if not _pid_alive(pid) or read_process_identity(pid) is not None:
+            path.unlink(missing_ok=True)
         return
     try:
         if not _handle_alive(pid, fd):
