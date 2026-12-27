@@ -337,6 +337,28 @@ await check('enabled attached paths exclude disabled configured adapters', () =>
   assert.deepEqual(enabledAdapterPaths(configWithTemplates.lora_adapters), ['/loras/a.gguf']);
 });
 
+await check('catalog resolves before pending chat creation without restoring stale skills', async () => {
+  hookRuntime.reset();
+  let resolveCatalog, finishCreate;
+  const catalog = new Promise(resolve => { resolveCatalog = resolve; });
+  globalThis.__api.skills = { list: () => catalog };
+  const originalCreate = globalThis.__chat.createChat;
+  globalThis.__chat.createChat = () => new Promise(resolve => { finishCreate = resolve; });
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
+  showTab('Profiles');
+  profileProps().onNewChatWithProfile(profile);
+  resolveCatalog([{ id: 'review' }]);
+  await flush();
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
+  finishCreate({ id: 100, project_id: null, skills: profile.skills });
+  await flush();
+  globalThis.__chat.createChat = originalCreate;
+  rendered = render(App);
+  assert.deepEqual(chatProps().selectedSkills, ['review']);
+});
+
 await check('resolved empty skills catalog clears unknown profile skills once loaded', async () => {
   hookRuntime.reset();
   let resolveEmpty;

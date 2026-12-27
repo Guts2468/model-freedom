@@ -243,7 +243,9 @@ export default function App() {
   const [libraryStartPath, setLibraryStartPath] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [skillsLoaded, setSkillsLoaded] = useState(false);
-  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [requestedSkills, setSelectedSkills] = useState<string[]>([]);
+  // Chat creation and catalog loading can finish in either order.
+  const selectedSkills = resolveSkillIds(requestedSkills, skills, skillsLoaded);
   const chat = useChat();
 
   useEffect(() => {
@@ -269,16 +271,16 @@ export default function App() {
   }, [chat.currentChat?.id]);
 
   useEffect(() => {
-    if (!skillsLoaded) return;
-    setSelectedSkills(prev => resolveSkillIds(prev, skills, skillsLoaded));
-  }, [skills, skillsLoaded]);
+    if (skillsLoaded && selectedSkills.length !== requestedSkills.length) {
+      setSelectedSkills(current => resolveSkillIds(current, skills, true));
+    }
+  }, [skills, skillsLoaded, requestedSkills, selectedSkills.length]);
 
   const fetchSkills = async () => {
     try {
       const loaded = await api.skills.list();
       setSkills(loaded);
       setSkillsLoaded(true);
-      setSelectedSkills(prev => resolveSkillIds(prev, loaded, true));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load skills');
     }
@@ -409,7 +411,7 @@ export default function App() {
     setActiveTab('chat');
     const created = await chat.createChat(title, projectId, skillIds);
     if (!created) return;
-    setSelectedSkills(resolveSkillIds(skillIds, skills, skillsLoaded));
+    setSelectedSkills(skillIds);
     const project = projects.find(item => item.id === created.project_id);
     if (project) {
       setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
