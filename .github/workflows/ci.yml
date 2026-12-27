@@ -14,8 +14,6 @@ jobs:
           python-version: "3.12"
       - name: Install backend test dependencies
         run: python -m pip install fastapi uvicorn pydantic httpx pytest platformdirs
-      - name: Security regression gate
-        run: cd backend && python -m pytest tests/test_security_regressions.py tests/test_folder_scope.py tests/test_files_chat.py -q
       - name: Run backend tests
         run: cd backend && python -m pytest tests -q
 
