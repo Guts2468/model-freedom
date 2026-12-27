@@ -400,33 +400,50 @@ def _normalize_code(text: str) -> str:
 
 
 def _collapse_unquoted_whitespace(text: str) -> str:
+    """Collapse whitespace outside Python strings and strip comments.
+
+    This is a small lexical pass only: string literals (including quoted ``#``
+    and escaped quotes) keep their exact contents, comments run from an
+    unquoted ``#`` to the end of the line (so apostrophes in comments are
+    ignored), and generated code is never executed.
+    """
     out: list[str] = []
     index = 0
     length = len(text)
     pending_space = False
     while index < length:
         char = text[index]
-        if char in "\"'" and (index == 0 or text[index - 1] != "\\"):
-            if pending_space and out:
-                out.append(" ")
-            pending_space = False
-            quote = char
-            triple = text.startswith(quote * 3, index)
-            closer = quote * 3 if triple else quote
-            out.append(closer)
-            index += len(closer)
-            while index < length:
-                if text[index] == "\\" and index + 1 < length:
-                    out.append(text[index : index + 2])
-                    index += 2
-                    continue
-                if text.startswith(closer, index):
-                    out.append(closer)
-                    index += len(closer)
-                    break
-                out.append(text[index])
+        if char == "#":
+            while index < length and text[index] not in "\r\n":
                 index += 1
             continue
+        if char in "\"'":
+            backslashes = 0
+            cursor = index - 1
+            while cursor >= 0 and text[cursor] == "\\":
+                backslashes += 1
+                cursor -= 1
+            if backslashes % 2 == 0:
+                if pending_space and out:
+                    out.append(" ")
+                pending_space = False
+                quote = char
+                triple = text.startswith(quote * 3, index)
+                closer = quote * 3 if triple else quote
+                out.append(closer)
+                index += len(closer)
+                while index < length:
+                    if text[index] == "\\" and index + 1 < length:
+                        out.append(text[index : index + 2])
+                        index += 2
+                        continue
+                    if text.startswith(closer, index):
+                        out.append(closer)
+                        index += len(closer)
+                        break
+                    out.append(text[index])
+                    index += 1
+                continue
         if char.isspace():
             pending_space = True
             index += 1
@@ -444,7 +461,14 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
     text = output or ""
     reasons: list[str] = []
 
-    if kind == "exact_json":
+    try:
+        _validate_task_fields(task, str(task.get("id") or ""), Path("<task>"))
+    except CompareRunsError as error:
+        reasons.append(str(error))
+
+    if reasons:
+        pass
+    elif kind == "exact_json":
         try:
             parsed = _extract_json_value(text)
         except (json.JSONDecodeError, TypeError, ValueError) as error:
@@ -506,6 +530,70 @@ def tokens_per_second(
 SUPPORTED_TASK_KINDS = {"exact_json", "code", "retrieval", "constraints"}
 
 
+def _validate_string_list_field(
+    task: dict[str, Any],
+    field: str,
+    task_id: str,
+    path: Path,
+    *,
+    allow_empty: bool = False,
+) -> list[str]:
+    value = task.get(field)
+    if not isinstance(value, list):
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} requires {field} to be a list of strings"
+        )
+    if not value and not allow_empty:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} requires a nonempty {field} list"
+        )
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} {field} must contain nonempty strings"
+            )
+    return value
+
+
+def _validate_task_fields(task: dict[str, Any], task_id: str, path: Path) -> None:
+    kind = task["kind"]
+    if kind == "exact_json":
+        if "expected" not in task:
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires an expected value"
+            )
+    elif kind == "code":
+        _validate_string_list_field(task, "expected_contains", task_id, path)
+    elif kind == "retrieval":
+        relevant = task.get("relevant_file")
+        if not isinstance(relevant, str) or not relevant.strip():
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires a nonempty relevant_file string"
+            )
+        _validate_string_list_field(task, "must_include", task_id, path)
+        if "must_exclude" in task:
+            _validate_string_list_field(
+                task, "must_exclude", task_id, path, allow_empty=True
+            )
+    elif kind == "constraints":
+        markers: list[str] = []
+        if "must_include" in task:
+            markers = _validate_string_list_field(
+                task, "must_include", task_id, path, allow_empty=True
+            )
+        prefix = task.get("must_start_with")
+        if "must_start_with" in task and (
+            not isinstance(prefix, str) or not prefix.strip()
+        ):
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} must_start_with must be a nonempty string"
+            )
+        if not markers and not isinstance(prefix, str):
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires must_include or must_start_with"
+            )
+
+
 def _read_json(path: Path) -> Any:
     if not path.is_file():
         raise CompareRunsError(f"Missing file: {path}")
@@ -542,6 +630,7 @@ def load_tasks(fixtures_dir: Path) -> list[dict[str, Any]]:
             raise CompareRunsError(
                 f"Invalid task schema in {path}: task {task_id} has unsupported kind {kind!r}"
             )
+        _validate_task_fields(task, task_id, path)
         seen.add(task_id)
         validated.append(task)
     return validated
@@ -563,7 +652,9 @@ def load_recorded_runs(fixtures_dir: Path) -> list[dict[str, Any]]:
 
 
 def _phase_items(recorded: dict[str, Any], phase: str) -> list[dict[str, Any]]:
-    items = recorded.get(phase) or []
+    if phase not in recorded:
+        return []
+    items = recorded[phase]
     if not isinstance(items, list):
         raise CompareRunsError(
             f"Invalid recorded run schema for {recorded.get('name')!r}: {phase} must be a list"
@@ -933,12 +1024,31 @@ def _enabled_adapter_selections(status: dict[str, Any]) -> list[dict[str, Any]]:
                 raise CompareRunsError(f"Ambiguous adapter mapping: duplicate adapter slot {slot}")
             seen_slots.add(slot)
             selection["slot"] = slot
+        if "path" in adapter:
+            path = adapter.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise CompareRunsError(
+                    f"Ambiguous adapter mapping: invalid adapter path {path!r}"
+                )
+            selection["path"] = path
         enabled.append(selection)
     if enabled and backend == "vllm_http":
         raise CompareRunsError(
             "Unsupported adapter mapping: vllm_http cannot apply per-request LoRA scales"
         )
+    if enabled and backend == "llama_cpp_inprocess":
+        raise CompareRunsError(
+            "Unsupported adapter mapping: llama_cpp_inprocess modifies shared adapter scales per request"
+        )
     return enabled
+
+
+def _chat_adapter_request(adapter: dict[str, Any]) -> dict[str, Any]:
+    """Project a snapshot adapter onto ChatAdapterSelection's schema fields."""
+    request: dict[str, Any] = {"id": adapter["id"], "scale": adapter["scale"]}
+    if "slot" in adapter:
+        request["slot"] = adapter["slot"]
+    return request
 
 
 def _status_snapshot(status: dict[str, Any]) -> dict[str, Any]:
@@ -993,7 +1103,9 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             "system_prompt": task.get("system_prompt") or "",
             "history": task.get("history") or [],
             "use_tools": False,
-            "adapters": [dict(adapter) for adapter in snapshot["adapter_scales"]],
+            "adapters": [
+                _chat_adapter_request(adapter) for adapter in snapshot["adapter_scales"]
+            ],
         }
         check_configuration()
         assembled = _stream_chat(base_url, payload)
@@ -1023,7 +1135,7 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
         "id": "warmup",
         "kind": "constraints",
         "prompt": "Reply with the single word ready.",
-        "must_include": [],
+        "must_include": ["ready"],
     }
     warmup = [execute(warmup_task, "warmup")]
     measured = [execute(task, "measured") for task in tasks]

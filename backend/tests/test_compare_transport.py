@@ -385,9 +385,90 @@ def test_status_snapshot_keeps_enabled_adapter_ids_and_zero_scales(compare_runs)
         }
     )
     assert snapshot["adapter_scales"] == [
-        {"id": 7, "scale": 0.0, "slot": 0},
-        {"id": "writer", "scale": 0.4, "slot": 2},
+        {"id": 7, "scale": 0.0, "slot": 0, "path": "/loras/a.gguf"},
+        {"id": "writer", "scale": 0.4, "slot": 2, "path": "/loras/c.gguf"},
     ]
+
+
+def test_status_snapshot_detects_adapter_path_change_with_same_identity(compare_runs) -> None:
+    def status(path: str) -> dict:
+        return {
+            "loaded": True,
+            "model_path": "fixture.gguf",
+            "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0},
+            "adapters": [
+                {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": path},
+            ],
+        }
+
+    before = compare_runs._status_snapshot(status("/loras/a.gguf"))
+    after = compare_runs._status_snapshot(status("/loras/b.gguf"))
+    assert before["adapter_scales"] == [
+        {"id": 7, "scale": 0.5, "slot": 0, "path": "/loras/a.gguf"}
+    ]
+    assert after["adapter_scales"] == [
+        {"id": 7, "scale": 0.5, "slot": 0, "path": "/loras/b.gguf"}
+    ]
+    assert before != after
+
+
+def test_run_live_aborts_when_adapter_path_changes(compare_runs, monkeypatch, tmp_path: Path) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_server",
+        "parameters": {"n_ctx": 1024, "temperature": 0.0},
+        "adapters": [
+            {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": "/loras/a.gguf"},
+        ],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(
+        compare_runs,
+        "load_tasks",
+        lambda fixtures: [
+            {
+                "id": "json",
+                "kind": "exact_json",
+                "prompt": "Return JSON",
+                "expected": {"ok": True},
+            }
+        ],
+    )
+
+    def stream(url, payload):
+        status["adapters"][0]["path"] = "/loras/b.gguf"
+        return _completed_stream('{"ok": true}')
+
+    monkeypatch.setattr(compare_runs, "_stream_chat", stream)
+    with pytest.raises(compare_runs.CompareRunsError, match="configuration changed"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+
+
+def test_run_live_rejects_llama_cpp_inprocess_adapters(
+    compare_runs, monkeypatch, tmp_path: Path
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_cpp_inprocess",
+        "parameters": {"temperature": 0.0},
+        "adapters": [
+            {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": "/loras/a.gguf"},
+        ],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(compare_runs, "load_tasks", lambda fixtures: [])
+    monkeypatch.setattr(
+        compare_runs,
+        "_stream_chat",
+        lambda url, payload: (_ for _ in ()).throw(
+            AssertionError("must not score adapters that modify shared scales")
+        ),
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="llama_cpp_inprocess"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
 
 
 def test_run_live_sends_reported_adapter_ids_and_scales_for_warmup_and_measured(
@@ -399,8 +480,8 @@ def test_run_live_sends_reported_adapter_ids_and_scales_for_warmup_and_measured(
         "backend": "llama_server",
         "parameters": {"n_ctx": 1024, "temperature": 0.0, "top_p": 1.0},
         "adapters": [
-            {"id": 7, "slot": 0, "scale": 0.0, "enabled": True},
-            {"id": 8, "slot": 1, "scale": 1.0, "enabled": False},
+            {"id": 7, "slot": 0, "scale": 0.0, "enabled": True, "path": "/loras/a.gguf"},
+            {"id": 8, "slot": 1, "scale": 1.0, "enabled": False, "path": "/loras/b.gguf"},
         ],
     }
     payloads: list[dict] = []
@@ -425,12 +506,15 @@ def test_run_live_sends_reported_adapter_ids_and_scales_for_warmup_and_measured(
     monkeypatch.setattr(compare_runs, "_stream_chat", stream)
     report = compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
     claimed = report["runs"][0]["adapter_scales"]
-    assert claimed == [{"id": 7, "scale": 0.0, "slot": 0}]
+    assert claimed == [{"id": 7, "scale": 0.0, "slot": 0, "path": "/loras/a.gguf"}]
     assert len(payloads) == 2
+    from app.routers.inference import ChatStreamRequest
+
     for payload in payloads:
         assert payload["adapters"] == [{"id": 7, "scale": 0.0, "slot": 0}]
         assert payload["parameters"] == {"temperature": 0.0, "top_p": 1.0}
         assert payload["use_tools"] is False
+        ChatStreamRequest.model_validate(payload)
 
 
 def test_run_live_rejects_ambiguous_adapter_mapping(compare_runs, monkeypatch, tmp_path: Path) -> None:

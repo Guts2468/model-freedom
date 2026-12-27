@@ -274,6 +274,145 @@ def test_offline_default_scores_recorded_fixtures(compare_runs) -> None:
     assert first["pass_count"] == sum(1 for item in first["measured"] if item["status"] == "pass")
 
 
+def test_recorded_fixture_scores_baseline_4_candidate_3(compare_runs) -> None:
+    report = compare_runs.run_offline(FIXTURES)
+    runs = {run["name"]: run for run in report["runs"]}
+    baseline = runs["baseline"]
+    candidate = runs["candidate"]
+    assert (baseline["pass_count"], baseline["fail_count"], baseline["skip_count"]) == (4, 0, 0)
+    assert (candidate["pass_count"], candidate["fail_count"], candidate["skip_count"]) == (3, 1, 0)
+    assert [item["task_id"] for item in candidate["failures"]] == ["exact_json"]
+
+
+@pytest.mark.parametrize("value", [False, 0, None, "", "warmup", {"task_id": "x"}, 3, True])
+def test_phase_items_rejects_explicit_non_list_phase(compare_runs, value) -> None:
+    with pytest.raises(compare_runs.CompareRunsError, match="warmup"):
+        compare_runs._phase_items({"warmup": value}, "warmup")
+
+
+@pytest.mark.parametrize("phase", ["warmup", "measured"])
+@pytest.mark.parametrize("value", [False, 0, None, "phase", {}, {"task_id": "exact_json"}])
+def test_offline_rejects_explicit_non_list_phase(compare_runs, tmp_path: Path, phase, value) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    run_path = fixtures / "runs" / "solo.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    run[phase] = value
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    with pytest.raises(compare_runs.CompareRunsError, match=phase):
+        compare_runs.run_offline(fixtures)
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"id": "bad", "kind": "exact_json", "prompt": "Return JSON"},
+        {"id": "bad", "kind": "code", "prompt": "Write code"},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": []},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": "not-a-list"},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": [""]},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": [1]},
+        {"id": "bad", "kind": "retrieval", "prompt": "Find file"},
+        {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": ""},
+        {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": "notes/a.txt"},
+        {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": "notes/a.txt", "must_include": []},
+        {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": "notes/a.txt", "must_include": ["OK"], "must_exclude": "no"},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints"},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints", "must_include": []},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints", "must_include": "KEEP:"},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints", "must_include": [""]},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints", "must_start_with": ""},
+        {"id": "bad", "kind": "constraints", "prompt": "Keep constraints", "must_start_with": 3},
+    ],
+)
+def test_load_tasks_rejects_missing_or_invalid_kind_fields(
+    compare_runs, tmp_path: Path, task: dict
+) -> None:
+    fixtures = tmp_path / "compare_runs"
+    fixtures.mkdir()
+    (fixtures / "tasks.json").write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+    with pytest.raises(compare_runs.CompareRunsError, match="task"):
+        compare_runs.load_tasks(fixtures)
+
+
+def test_load_tasks_accepts_supported_kind_schemas(compare_runs, tmp_path: Path) -> None:
+    fixtures = tmp_path / "compare_runs"
+    fixtures.mkdir()
+    tasks = [
+        {"id": "json", "kind": "exact_json", "prompt": "Return JSON", "expected": None},
+        {"id": "code", "kind": "code", "prompt": "Write code", "expected_contains": ["return 1"]},
+        {
+            "id": "retrieval",
+            "kind": "retrieval",
+            "prompt": "Find file",
+            "relevant_file": "notes/a.txt",
+            "must_include": ["MARK"],
+            "must_exclude": ["NOISE"],
+        },
+        {
+            "id": "constraints",
+            "kind": "constraints",
+            "prompt": "Keep constraints",
+            "must_include": ["KEEP:"],
+        },
+        {
+            "id": "prefix_constraints",
+            "kind": "constraints",
+            "prompt": "Keep constraints",
+            "must_start_with": "KEEP:",
+        },
+    ]
+    (fixtures / "tasks.json").write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+    assert [task["id"] for task in compare_runs.load_tasks(fixtures)] == [
+        "json",
+        "code",
+        "retrieval",
+        "constraints",
+        "prefix_constraints",
+    ]
+
+
+def test_code_normalization_is_comment_aware_and_preserves_strings(compare_runs) -> None:
+    assert compare_runs._normalize_code("x = 1  # don't change\n  y = 2") == "x = 1 y = 2"
+    assert (
+        compare_runs._normalize_code('print("#  not a comment")  # don\'t touch')
+        == 'print("#  not a comment")'
+    )
+    assert (
+        compare_runs._normalize_code('x = 1 # don\'t\ny = "a  b"  # note')
+        == 'x = 1 y = "a  b"'
+    )
+    assert (
+        compare_runs._normalize_code("s = 'it\\'s  # kept' # comment")
+        == "s = 'it\\'s  # kept'"
+    )
+
+
+def test_code_scoring_handles_quoted_hash_and_apostrophes_in_comments(compare_runs) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ['print("#  keep spacing")', "return a + b"],
+    }
+    passing = compare_runs.score_task(
+        task,
+        "def f(a, b):\n    # don't reformat the literal below\n"
+        "    print(\"#  keep spacing\")\n    return   a + b  # it's fine\n",
+    )
+    failing = compare_runs.score_task(
+        task,
+        "def f(a, b):\n    # don't reformat the literal below\n"
+        "    print(\"# keep spacing\")\n    return a + b\n",
+    )
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+
+
 def test_offline_report_is_deterministic(compare_runs) -> None:
     first = compare_runs.run_offline(FIXTURES)
     second = compare_runs.run_offline(FIXTURES)
