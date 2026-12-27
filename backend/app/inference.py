@@ -247,9 +247,26 @@ def reap_owned_inference_children(
         return
 
     def forget_record() -> None:
-        # A legacy backend can still publish a new record during the drain.
-        if not legacy_orphan_only or _load_pid_record(path) == record:
+        if not legacy_orphan_only:
             path.unlink(missing_ok=True)
+            return
+        # Legacy writers do not share a lock. Claim the entry atomically and
+        # only unlink the private name, never a subsequent publication.
+        claimed = path.with_name(f".{path.name}.{secrets.token_hex(16)}")
+        try:
+            os.replace(path, claimed)
+        except OSError:
+            return
+        if _load_pid_record(claimed) != record:
+            try:
+                # Restore a replacement without overwriting a newer writer.
+                os.link(claimed, path, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            except OSError:
+                # Keep the claimed file for recovery on link failure.
+                return
+        claimed.unlink(missing_ok=True)
 
     try:
         pid = int(record["pid"])

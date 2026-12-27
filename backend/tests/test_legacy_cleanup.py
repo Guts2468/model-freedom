@@ -86,3 +86,32 @@ def test_orphan_detection_requires_positive_parent_evidence(monkeypatch, parent,
     monkeypatch.setattr(Path, "is_file", lambda path: True)
     monkeypatch.setattr(Path, "read_bytes", read_stat)
     assert inference._is_orphan(42) is expected
+
+
+def test_legacy_publication_at_removal_survives(tmp_path, child, monkeypatch):
+    path = tmp_path / OWNED_PID_FILENAME
+    inference.write_owned_pid_record(path, child.pid)
+    monkeypatch.setattr(inference, "_is_orphan", lambda pid: True)
+    unlink, replace = Path.unlink, os.replace
+    published = False
+
+    def publish(source):
+        nonlocal published
+        if Path(source) == path and not published:
+            published = True
+            inference.write_owned_pid_record(path, os.getpid())
+
+    def racing_unlink(source, **kwargs):
+        publish(source)
+        return unlink(source, **kwargs)
+
+    def racing_replace(source, target):
+        publish(source)
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+    monkeypatch.setattr(os, "replace", racing_replace)
+    inference.reap_owned_inference_children(path, legacy_orphan_only=True)
+    child.wait(timeout=3)
+    assert published
+    assert json.loads(path.read_text())["pid"] == os.getpid()
