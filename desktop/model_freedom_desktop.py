@@ -17,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QSettings, QTimer, QUrl, Qt, Slot
@@ -60,6 +61,8 @@ from app.inference import reap_owned_inference_children  # noqa: E402
 from app.resources import frontend_dist as resolve_frontend_dist  # noqa: E402
 from app.resources import icon_path as resolve_icon_path  # noqa: E402
 from app.resources import owned_inference_pid_file  # noqa: E402
+from app.resources import normalize_ownership_token  # noqa: E402
+from app.resources import ownership_token_from_env  # noqa: E402
 from app.resources import user_data_dir  # noqa: E402
 
 
@@ -143,6 +146,7 @@ class ModelFreedomLauncher(QMainWindow):
         self.frontend_dist = frontend_dist or resolve_frontend_dist()
         self.smoke_test = smoke_test
         self.data_dir = data_dir or user_data_dir()
+        self.ownership_token = normalize_ownership_token(uuid.uuid4().hex)
         self.backend_process: QProcess | None = None
         self.backend_ready = False
         self.frontend_loaded = False
@@ -288,6 +292,7 @@ class ModelFreedomLauncher(QMainWindow):
     def _backend_environment(self) -> QProcessEnvironment:
         env = QProcessEnvironment.systemEnvironment()
         env.insert("MODEL_FREEDOM_DATA_DIR", str(self.data_dir))
+        env.insert("MODEL_FREEDOM_OWNERSHIP_TOKEN", self.ownership_token)
         env.insert("MODEL_FREEDOM_USE_USER_DATA", "1")
         env.insert("MODEL_FREEDOM_SERVE_FRONTEND", "1")
         env.insert("MODEL_FREEDOM_FRONTEND_DIST", str(self.frontend_dist))
@@ -430,7 +435,8 @@ class ModelFreedomLauncher(QMainWindow):
         # Share the backend's effective DB path calculation (MODEL_FREEDOM_DB,
         # relative paths against the backend cwd, default user-data DB).
         # Path arithmetic only: never initialize or migrate the database here.
-        return owned_inference_pid_file(data_dir=self.data_dir)
+        token = getattr(self, "ownership_token", None) or ownership_token_from_env()
+        return owned_inference_pid_file(data_dir=self.data_dir, ownership_token=token)
 
     def _finish_smoke(self, code: int) -> None:
         self._closing = True

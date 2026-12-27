@@ -476,6 +476,7 @@ def test_desktop_cleanup_reaps_owned_child_and_skips_outsiders(tmp_path: Path) -
     launcher.backend_process = None
     launcher.backend_port = 1
     launcher.data_dir = tmp_path
+    launcher.ownership_token = "partial-launcher"
     launcher.cleanup()
     launcher.cleanup()
     assert launcher._cleaned is True
@@ -518,6 +519,13 @@ def test_effective_pid_path_tracks_database_configuration(tmp_path: Path, monkey
     assert effective_db_path(data_dir=data_dir) == data_dir / "relative" / "custom.db"
     assert owned_inference_pid_file(data_dir=data_dir) == data_dir / "relative" / "logs" / "owned-inference.pid"
 
+    monkeypatch.setenv("MODEL_FREEDOM_OWNERSHIP_TOKEN", "launch-abc")
+    assert (
+        owned_inference_pid_file(data_dir=data_dir)
+        == data_dir / "relative" / "logs" / "owned-inference.launch-abc.pid"
+    )
+    monkeypatch.delenv("MODEL_FREEDOM_OWNERSHIP_TOKEN", raising=False)
+
     assert not (data_dir / "model-freedom.db").exists()
     assert not (external.parent / "logs").exists()
     assert not (data_dir / "relative").exists()
@@ -534,6 +542,7 @@ def _launcher_for_cleanup(tmp_path: Path):
     launcher.backend_port = 1
     launcher.data_dir = tmp_path / "data"
     launcher.data_dir.mkdir(parents=True, exist_ok=True)
+    launcher.ownership_token = "test-desktop-owner"
     return launcher
 
 
@@ -550,7 +559,10 @@ def test_desktop_cleanup_reaps_owned_child_at_effective_pid_path(
         monkeypatch.delenv("MODEL_FREEDOM_DB", raising=False)
     else:
         monkeypatch.setenv("MODEL_FREEDOM_DB", db_override)
-    pid_file = owned_inference_pid_file(data_dir=data_dir)
+    launcher = _launcher_for_cleanup(tmp_path)
+    pid_file = owned_inference_pid_file(
+        data_dir=data_dir, ownership_token=launcher.ownership_token
+    )
 
     owned = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -558,7 +570,6 @@ def test_desktop_cleanup_reaps_owned_child_at_effective_pid_path(
     )
     outsider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     write_owned_pid_record(pid_file, owned.pid)
-    launcher = _launcher_for_cleanup(tmp_path)
     try:
         launcher.cleanup()
         assert _wait_dead(owned.pid), "owned inference child survived cleanup"
@@ -591,6 +602,11 @@ def test_reap_refuses_stale_process_start_time(tmp_path: Path) -> None:
 def test_reap_signals_only_through_verified_pidfd(tmp_path: Path, monkeypatch) -> None:
     import errno
     from app import inference
+
+    if not callable(getattr(os, "pidfd_open", None)) or not callable(
+        getattr(signal, "pidfd_send_signal", None)
+    ):
+        pytest.skip("pidfd signaling is not available on this platform")
 
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     pid_file = tmp_path / "owned-inference.pid"
@@ -653,3 +669,155 @@ def test_frozen_launcher_never_relaunches_desktop(tmp_path, monkeypatch):
     argv = llama_server._spawn_owned_child(["llama-server"], tmp_path / "child.log")
     assert argv[0] in ("/usr/bin/python3", "llama-server")
     assert argv[-1] == "llama-server"
+
+def test_two_owners_in_same_logs_dir_do_not_disturb_each_other(tmp_path: Path) -> None:
+    from app.inference import reap_owned_inference_children
+    from app.resources import owned_inference_pid_file
+
+    data_dir = tmp_path / "shared-data"
+    data_dir.mkdir()
+    logs = data_dir / "logs"
+    logs.mkdir()
+    owner_a = "desktop-alpha"
+    owner_b = "desktop-beta"
+    pid_a = owned_inference_pid_file(data_dir=data_dir, ownership_token=owner_a)
+    pid_b = owned_inference_pid_file(data_dir=data_dir, ownership_token=owner_b)
+
+    child_a = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    child_b = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    write_owned_pid_record(pid_a, child_a.pid)
+    write_owned_pid_record(pid_b, child_b.pid)
+    try:
+        reap_owned_inference_children(pid_a, timeout_s=TIMEOUT)
+        assert _wait_dead(child_a.pid)
+        assert child_b.poll() is None
+        assert pid_b.is_file(), "second owner's record must remain until it reaps"
+        reap_owned_inference_children(pid_b, timeout_s=TIMEOUT)
+        assert _wait_dead(child_b.pid)
+        assert not pid_b.exists()
+    finally:
+        for child in (child_a, child_b):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2)
+
+
+def test_reap_falls_back_when_pidfd_open_returns_emfile(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    from app import inference
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid_file = tmp_path / "owned-inference.pid"
+    write_owned_pid_record(pid_file, child.pid)
+    calls: list[tuple[int, int]] = []
+
+    def fake_pidfd_open(pid: int, flags: int = 0) -> int:
+        raise OSError(errno.EMFILE, "too many open files")
+
+    real_kill = os.kill
+
+    def track_kill(pid: int, sig: int) -> None:
+        if sig != 0:
+            calls.append((pid, sig))
+        return real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "pidfd_open", fake_pidfd_open)
+    monkeypatch.setattr(inference.os, "kill", track_kill)
+    try:
+        inference.reap_owned_inference_children(pid_file, timeout_s=TIMEOUT)
+        assert _wait_dead(child.pid)
+        assert (child.pid, signal.SIGTERM) in calls
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+
+
+def test_pid_alive_without_procfs(tmp_path: Path, monkeypatch) -> None:
+    from app import inference
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        monkeypatch.setattr(
+            Path,
+            "read_text",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(2, "no proc")),
+            raising=False,
+        )
+        assert inference._pid_alive(child.pid) is True
+    finally:
+        child.kill()
+        child.wait(timeout=2)
+
+def test_inference_managers_without_token_do_not_share_pid_record(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    first = InferenceManager(log_dir=log_dir)
+    second = InferenceManager(log_dir=log_dir)
+    assert first._ownership_token != second._ownership_token
+    assert first._owned_pid_path() != second._owned_pid_path()
+
+
+def test_effective_db_path_without_data_dir_does_not_create_user_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.resources import effective_db_path, user_data_dir_path
+
+    platform_dir = tmp_path / "platform-model-freedom"
+    monkeypatch.delenv("MODEL_FREEDOM_DB", raising=False)
+    monkeypatch.delenv("MODEL_FREEDOM_DATA_DIR", raising=False)
+    monkeypatch.setenv("MODEL_FREEDOM_USE_USER_DATA", "1")
+    monkeypatch.setattr(
+        "app.resources.platformdirs.user_data_dir",
+        lambda app: str(platform_dir),
+    )
+    assert effective_db_path() == platform_dir / "model-freedom.db"
+    assert not platform_dir.exists()
+
+
+def test_ownership_token_must_be_safe_filename() -> None:
+    from app.resources import normalize_ownership_token
+
+    with pytest.raises(ValueError, match="Invalid ownership token"):
+        normalize_ownership_token("bad.token")
+    with pytest.raises(ValueError, match="Invalid ownership token"):
+        normalize_ownership_token("")
+
+    assert normalize_ownership_token("launch-abc_1") == "launch-abc_1"
+
+
+def test_pidfd_identity_recovers_after_closing_descriptor(tmp_path: Path, monkeypatch) -> None:
+    from app import inference
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid_file = tmp_path / "owned-inference.pid"
+    write_owned_pid_record(pid_file, child.pid)
+    real_identity = inference.read_process_identity(child.pid)
+    assert real_identity is not None
+    calls = {"n": 0}
+    real_open = os.pidfd_open if hasattr(os, "pidfd_open") else None
+
+    def flaky_identity(pid: int):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return real_identity
+
+    if real_open is None:
+        pytest.skip("pidfd_open is not available on this platform")
+
+    monkeypatch.setattr(inference, "read_process_identity", flaky_identity)
+    try:
+        inference.reap_owned_inference_children(pid_file, timeout_s=TIMEOUT)
+        assert _wait_dead(child.pid)
+        assert calls["n"] >= 2
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)

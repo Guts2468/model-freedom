@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from app.discovery import prepare_auto_discovery
 from app.hub import DownloadManager
 from app.inference import InferenceManager
-from app.resources import bundle_root, default_db_path, frontend_dist, prepare_database
+from app.resources import bundle_root, default_db_path, frontend_dist, ownership_token_from_env, prepare_database
 from app.routers.adapters import create_adapters_router
 from app.routers.agent import create_agent_router
 from app.routers.core import create_core_router
@@ -87,7 +87,10 @@ def create_app(
     skills_dir = database_path.parent / "skills"
     seed_builtin_skills(skills_dir, Path(__file__).resolve().parent / "data" / "skills")
     app.state.skills_dir = skills_dir
-    app.state.inference = InferenceManager(log_dir=database_path.parent / "logs")
+    app.state.inference = InferenceManager(
+        log_dir=database_path.parent / "logs",
+        ownership_token=ownership_token_from_env(),
+    )
     app.state.run_cancellations = {}
     app.state.last_bench = None
     app.state.last_refusals = None

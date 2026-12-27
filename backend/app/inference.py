@@ -13,6 +13,7 @@ Remaining gaps outside the single /api/chat/stream request scope:
 from __future__ import annotations
 
 import errno
+import secrets
 import json
 import os
 import platform
@@ -26,7 +27,11 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.resources import OWNED_PID_FILENAME
+from app.resources import (
+    normalize_ownership_token,
+    owned_pid_filename,
+    ownership_token_from_env,
+)
 from app.providers.base import ServingBackend
 from app.providers.llama_cpp_inprocess import DEFAULT_PARAMETERS, LlamaCppInprocessProvider
 from app.providers.llama_server import LlamaServerProvider, resolve_lora_path
@@ -41,14 +46,27 @@ except Exception:
 # Request-scoped keys that are not part of the sampler defaults but must still
 # reach the provider (e.g. a bench run that asks for 16 tokens).
 PASSTHROUGH_PARAMETERS: tuple[str, ...] = ("max_tokens",)
+
+
+def _validate_lora_adapter_path(raw: str) -> None:
+    path = Path(str(raw)).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"LoRA adapter not found: {path}")
+    if not path.is_file():
+        raise RuntimeError(f"LoRA adapter path must be a regular file: {path}")
+
+
+
 DEFAULT_SHUTDOWN_DRAIN_S = 2.0
 _PIDFD_UNSUPPORTED_ERRNOS = frozenset({errno.ENOSYS, errno.EINVAL, errno.EPERM})
 
 
-def owned_inference_pid_path(log_dir: Path | None) -> Path | None:
+def owned_inference_pid_path(
+    log_dir: Path | None, ownership_token: str | None = None
+) -> Path | None:
     if log_dir is None:
         return None
-    return Path(log_dir) / OWNED_PID_FILENAME
+    return Path(log_dir) / owned_pid_filename(ownership_token)
 
 
 def read_process_identity(pid: int) -> dict[str, Any] | None:
@@ -158,7 +176,7 @@ def _open_owned_pid_handle(pid: int, record: dict[str, Any]) -> tuple[int | None
         except ProcessLookupError:
             return None, False
         except OSError as error:
-            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS:
+            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS and error.errno != errno.EMFILE:
                 raise
         else:
             # The descriptor pins this process instance, so /proc/<pid>/stat
@@ -172,6 +190,9 @@ def _open_owned_pid_handle(pid: int, record: dict[str, Any]) -> tuple[int | None
                 or not _pid_alive(pid)
             ):
                 os.close(fd)
+                # Opening pidfd can consume the last descriptor and hide /proc.
+                if _identity_matches(record) and _pid_alive(pid):
+                    return None, True
                 return None, False
             return fd, True
     return (None, True) if _identity_matches(record) and _pid_alive(pid) else (None, False)
@@ -284,9 +305,15 @@ class InferenceManager:
         self,
         log_dir: Path | None = None,
         shutdown_drain_s: float = DEFAULT_SHUTDOWN_DRAIN_S,
+        ownership_token: str | None = None,
     ) -> None:
         self.log_dir = log_dir
         self.shutdown_drain_s = shutdown_drain_s
+        if ownership_token is not None:
+            self._ownership_token = normalize_ownership_token(ownership_token)
+        else:
+            env_token = ownership_token_from_env()
+            self._ownership_token = env_token or secrets.token_hex(16)
         self.provider: Any = None
         self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
@@ -406,7 +433,7 @@ class InferenceManager:
             raise RuntimeError("No model is loaded")
 
     def _owned_pid_path(self) -> Path | None:
-        return owned_inference_pid_path(self.log_dir)
+        return owned_inference_pid_path(self.log_dir, self._ownership_token)
 
     def _record_owned_pid_locked(self) -> None:
         path = self._owned_pid_path()
@@ -519,6 +546,7 @@ class InferenceManager:
                 if slot.get("path"):
                     # Validate before unloading the active provider so an
                     # unsupported adapter path cannot replace a working model.
+                    _validate_lora_adapter_path(str(slot["path"]))
                     resolve_lora_path(str(slot["path"]))
 
         resolved_model = str(path.resolve()) if path.exists() else model_path
