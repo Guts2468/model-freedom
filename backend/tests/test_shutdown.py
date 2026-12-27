@@ -107,7 +107,7 @@ def _wait_dead(pid: int, timeout: float = TIMEOUT) -> bool:
             if stat[stat.rfind(")") + 2] == "Z":
                 return True
         except OSError:
-            return True
+            pass  # Without procfs, check process liveness below.
         if not _pid_alive(pid):
             return True
         time.sleep(0.05)
@@ -367,7 +367,11 @@ def test_owned_child_stop_leaves_no_survivor(tmp_path: Path) -> None:
             child.wait(timeout=2)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux parent-death signaling")
 def test_owned_child_dies_when_backend_parent_is_killed(tmp_path: Path) -> None:
+    from app.inference import reap_owned_inference_children
+
+    cleanup_record = tmp_path / "child-identity.json"
     child_pid_file = tmp_path / "child.pid"
     parent_code = r"""
 import os, sys, time
@@ -386,7 +390,6 @@ time.sleep(30)
         [sys.executable, "-c", parent_code, str(tmp_path / "parent.log"), str(child_pid_file)],
         env=env,
     )
-    child_pid = None
     try:
         deadline = time.time() + TIMEOUT
         while time.time() < deadline and not child_pid_file.exists():
@@ -394,15 +397,17 @@ time.sleep(30)
         assert child_pid_file.exists()
         child_pid = int(child_pid_file.read_text())
         assert _pid_alive(child_pid)
+        write_owned_pid_record(cleanup_record, child_pid)
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=TIMEOUT)
         assert _wait_dead(child_pid), "owned inference child survived backend kill"
+        cleanup_record.unlink()
     finally:
         if parent.poll() is None:
             parent.kill()
             parent.wait(timeout=2)
-        if child_pid is not None and _pid_alive(child_pid):
-            os.kill(child_pid, signal.SIGKILL)
+        if cleanup_record.exists():
+            reap_owned_inference_children(cleanup_record)
 
 
 def test_shutdown_does_not_kill_unrelated_process(tmp_path: Path) -> None:
