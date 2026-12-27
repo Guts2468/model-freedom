@@ -24,6 +24,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
 - **Profiles**: Custom assistant profiles (icon, name, description, system prompt, base model, sampling, adapters, default skills) with create/edit/duplicate/delete, plus serving profiles
 - **Thinking process**: Model reasoning (Qwen3 `reasoning_content`) streams into a collapsible Thinking block and is saved with the message
+- **Memory advisory**: `POST /api/models/memory-estimate` projects model weights, KV cache, adapters, and runtime headroom from GGUF geometry and GPU stats (advisory only, never blocks loading; file size alone is never reported as a fit verdict)
 - **Per-chat streaming**: A streaming reply stays bound to its owning chat; switching chats shows a banner to switch back or stop instead of bleeding into the open chat
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
 
@@ -92,7 +93,7 @@ bash scripts/install_desktop_entry.sh
 cd backend
 .venv/bin/python -m pytest tests -q
 ```
-Result: 142 passed.
+Result: 339 passed.
 
 ## API Endpoints
 | Method | Path | Description |
@@ -102,6 +103,7 @@ Result: 142 passed.
 | POST | /api/settings | Update settings |
 | POST | /api/scan | Scan configured roots for models |
 | GET | /api/models | List discovered models |
+| POST | /api/models/memory-estimate | Advisory memory estimate (weights + KV cache + runtime headroom) for a local GGUF model |
 | DELETE | /api/models | Remove model from index (does not delete file) |
 | DELETE | /api/models/file | Delete model file only when confirm=true |
 | GET | /api/hub/search?query=... | Search Hugging Face Hub (opt-in) |
@@ -110,6 +112,7 @@ Result: 142 passed.
 | POST | /api/scan-roots | Add a scan root |
 | GET | /api/profiles | List saved profiles |
 | POST | /api/profiles | Create profile |
+| PATCH | /api/profiles/{id} | Update profile (name, icon, description, model, prompt, parameters, adapters, skills) |
 | GET | /api/profiles/{id} | Get profile by ID |
 | DELETE | /api/profiles/{id} | Delete profile |
 | GET | /api/chats | List chat sessions |
@@ -119,7 +122,7 @@ Result: 142 passed.
 | PATCH | /api/chats/{id}/state | Edit any subset of pinned task-state fields |
 | POST | /api/chats/{id}/compact | Compact the eligible older dialogue prefix and merge safe task-state updates |
 | GET | /api/chats/{id}/context?message=... | Preview compiled sections, token total, and budget without writing summaries |
-| POST | /api/chat/stream | Streaming inference via SSE with compiled context, metrics, `chat_id`, `skills`, and the tool loop when enabled |
+| POST | /api/chat/stream | Streaming inference via SSE with compiled context, metrics, `chat_id`, `skills`, reasoning channel, and the tool loop when enabled; reruns pass `rerun_from_message_id` + `expected_transcript_version` |
 | GET | /api/agent/runs/{id} | Get an agent run with ordered events |
 | GET | /api/chats/{id}/runs | List a chat's agent runs, newest first |
 | POST | /api/agent/runs/{id}/stop | Cancel a running agent run |

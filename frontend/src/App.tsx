@@ -356,6 +356,7 @@ export default function App() {
     setActiveTab('chat');
     const created = await chat.createChat(title, projectId, skillIds);
     if (!created) return;
+    setSelectedSkills(skillIds.filter(id => skills.some(skill => skill.id === id)));
     const project = projects.find(item => item.id === created.project_id);
     if (project) {
       setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
