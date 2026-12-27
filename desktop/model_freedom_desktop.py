@@ -37,6 +37,10 @@ from PySide6.QtWidgets import (
 
 DEFAULT_PORT = 8765
 HEALTH_TIMEOUT_S = 30.0
+UNLOAD_TIMEOUT_S = 2.0
+BACKEND_GRACEFUL_WAIT_MS = 6000
+BACKEND_KILL_WAIT_MS = 1000
+OWNED_CHILD_REAP_S = 1.0
 INSTANCE_KEY = "model-freedom-single-instance"
 
 
@@ -52,6 +56,7 @@ def _ensure_backend_on_path() -> None:
 
 _ensure_backend_on_path()
 
+from app.inference import reap_owned_inference_children  # noqa: E402
 from app.resources import frontend_dist as resolve_frontend_dist  # noqa: E402
 from app.resources import icon_path as resolve_icon_path  # noqa: E402
 from app.resources import user_data_dir  # noqa: E402
@@ -142,6 +147,7 @@ class ModelFreedomLauncher(QMainWindow):
         self.frontend_loaded = False
         self._awaiting_spa_load = False
         self._closing = False
+        self._cleaned = False
         self._health_deadline = 0.0
         self.devtools_view: QWebEngineView | None = None
         self.settings = QSettings("Model Freedom", "Model Freedom")
@@ -294,6 +300,7 @@ class ModelFreedomLauncher(QMainWindow):
         """Start the FastAPI backend process."""
         self.backend_ready = False
         self._closing = False
+        self._cleaned = False
         self.backend_process = QProcess(self)
         self.backend_process.setProcessEnvironment(self._backend_environment())
         self.backend_process.setWorkingDirectory(str(self.data_dir))
@@ -415,8 +422,11 @@ class ModelFreedomLauncher(QMainWindow):
 
     def _unload_inference(self) -> None:
         url = f"http://127.0.0.1:{self.backend_port}/api/inference/unload"
-        status, _payload = http_json(url, method="POST", timeout=8.0)
+        status, _payload = http_json(url, method="POST", timeout=UNLOAD_TIMEOUT_S)
         print(f"Inference unload status={status}")
+
+    def _owned_pid_file(self) -> Path:
+        return self.data_dir / "logs" / "owned-inference.pid"
 
     def _finish_smoke(self, code: int) -> None:
         self._closing = True
@@ -424,15 +434,26 @@ class ModelFreedomLauncher(QMainWindow):
         QApplication.instance().exit(code)
 
     def cleanup(self) -> None:
-        """Unload inference children, then stop the backend process."""
+        """Drain/stop owned inference children, then stop the backend process."""
+        if self._cleaned:
+            return
+        self._cleaned = True
         self._closing = True
+        view = getattr(self, "web_view", None)
+        if view is not None:
+            view.stop()
+            view.setUrl(QUrl("about:blank"))
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
         if self.backend_process and self.backend_process.state() == QProcess.ProcessState.Running:
             self._unload_inference()
             print("Stopping backend...")
             self.backend_process.terminate()
-            if not self.backend_process.waitForFinished(3000):
+            if not self.backend_process.waitForFinished(BACKEND_GRACEFUL_WAIT_MS):
                 self.backend_process.kill()
-                self.backend_process.waitForFinished(1000)
+                self.backend_process.waitForFinished(BACKEND_KILL_WAIT_MS)
+        reap_owned_inference_children(self._owned_pid_file(), timeout_s=OWNED_CHILD_REAP_S)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self._closing = True

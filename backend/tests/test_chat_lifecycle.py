@@ -367,13 +367,13 @@ def test_same_profile_reuse_and_concurrent_chats_share_one_pin(
     assert first.stopped
 
 
-def test_shutdown_during_active_work_keeps_busy_provider(
+def test_shutdown_during_active_work_stops_owned_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     factory = ProviderFactory()
     monkeypatch.setattr("app.routers.inference.file_tools.ensure_within_roots", lambda *a, **k: None)
     app = create_app(tmp_path / "mf.db", serve_frontend=False)
-    manager = InferenceManager(log_dir=tmp_path)
+    manager = InferenceManager(log_dir=tmp_path, shutdown_drain_s=0.2)
     manager._make_provider = factory.make
     manager.load(str(_model_file(tmp_path, "a.gguf")), None, None, "llama_server", 18081)
     app.state.inference = manager
@@ -383,16 +383,15 @@ def test_shutdown_during_active_work_keeps_busy_provider(
     try:
         with TestClient(app) as client:
             assert client.get("/api/inference/status").json()["loaded"] is True
-        # Shutdown must not stop the pinned provider or raise InferenceBusyError.
-        assert not first.stopped
+        # Process teardown drains, then stops the owned provider.
+        assert first.stopped
     finally:
         lease.release()
 
-    assert manager.unload()["loaded"] is False
-    assert first.stopped
+    assert manager.provider is None
 
 
-def test_shutdown_with_active_chat_does_not_stop_busy_provider(
+def test_shutdown_with_active_chat_stops_owned_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entered = threading.Event()
@@ -405,7 +404,7 @@ def test_shutdown_with_active_chat_does_not_stop_busy_provider(
     factory = ProviderFactory(chat_hook=chat_hook)
     monkeypatch.setattr("app.routers.inference.file_tools.ensure_within_roots", lambda *a, **k: None)
     app = create_app(tmp_path / "mf.db", serve_frontend=False)
-    manager = InferenceManager(log_dir=tmp_path)
+    manager = InferenceManager(log_dir=tmp_path, shutdown_drain_s=0.2)
     manager._make_provider = factory.make
     manager.load(str(_model_file(tmp_path, "a.gguf")), None, None, "llama_server", 18081)
     app.state.inference = manager
@@ -422,12 +421,11 @@ def test_shutdown_with_active_chat_does_not_stop_busy_provider(
                 await context.__aexit__(None, None, None)
 
             client.portal.call(shutdown_now)
-            assert not first.stopped
+            assert first.stopped
             release.set()
             response = future.result(timeout=TIMEOUT)
 
-    assert response.status_code == 200
-    assert _text(_sse_events(response.text)) == "p1!"
+    assert response.status_code in {200, 409, 500}
     assert manager._active_calls == 0
     assert first.stopped
 

@@ -1,0 +1,487 @@
+"""Non-destructive rerun tests: isolated prefix generation and atomic replacement."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent_runtime import AgentBudget
+from app.inference import InferenceManager
+from app.main import create_app
+from app.providers.llama_server import LlamaServerProvider
+from app.store import Store
+
+TIMEOUT = 5.0
+
+
+class FakeStreamProvider(LlamaServerProvider):
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        deltas: Callable[[list[dict[str, Any]]], Iterator[tuple[str, str]]] | None = None,
+        complete: Callable[[list[dict[str, Any]], Any, str], dict[str, Any]] | None = None,
+    ) -> None:
+        self.events = events
+        self.deltas = deltas
+        self.complete_fn = complete
+        self.prompts: list[list[dict[str, Any]]] = []
+
+    def start(self, profile: dict[str, Any]) -> None:
+        self.events.append("start")
+
+    def stop(self) -> None:
+        self.events.append("stop")
+
+    def health(self) -> dict[str, Any]:
+        return {"ok": True, "reason": "Backend available", "port": 18081}
+
+    def stream_deltas(
+        self,
+        messages: list[dict[str, Any]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+    ) -> Iterator[tuple[str, str]]:
+        self.prompts.append(messages)
+        if self.deltas is not None:
+            yield from self.deltas(messages)
+        else:
+            yield ("reasoning", "NEW-REASONING")
+            yield ("content", "NEW-ANSWER")
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        adapters: list[dict[str, Any]],
+        scales: list[float],
+        params: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+    ) -> dict[str, Any]:
+        self.prompts.append(messages)
+        if self.complete_fn is not None:
+            return self.complete_fn(messages, tools, tool_choice)
+        return {"message": {"role": "assistant", "content": "ORIGINAL"}, "timings": None}
+
+
+def _harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: FakeStreamProvider,
+) -> tuple[TestClient, Store, Path]:
+    app = create_app(tmp_path / "mf.db", serve_frontend=False)
+    manager = InferenceManager(log_dir=tmp_path)
+    manager._make_provider = lambda backend: provider
+    model = tmp_path / "fake.gguf"
+    model.write_bytes(b"gguf")
+    manager.load(str(model), None, None, "llama_server", 18081)
+    app.state.inference = manager
+    client = TestClient(app)
+    store: Store = app.state.store
+    store.add_scan_root(str(tmp_path))
+    store.set_setting("file_tools_enabled", True)
+    return client, store, model
+
+
+def _sse(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+
+
+def _append(client: TestClient, chat_id: int, role: str, content: str, reasoning: str = "") -> int:
+    response = client.post(
+        f"/api/chats/{chat_id}/messages",
+        json={"role": role, "content": content, "reasoning": reasoning},
+    )
+    assert response.status_code == 201
+    return int(response.json()["messages"][-1]["id"])
+
+
+def _tool_call(name: str, arguments: dict[str, Any], call_id: str = "call_1") -> dict[str, Any]:
+    return {
+        "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }
+            ],
+        },
+        "timings": None,
+    }
+
+
+def _seed_transcript(
+    client: TestClient,
+    store: Store,
+    tmp_path: Path,
+    provider: FakeStreamProvider,
+) -> dict[str, Any]:
+    """Build a three-turn chat with prefix tool results and a discarded future suffix."""
+    authorized = tmp_path / "authorized.txt"
+    authorized.write_text("AUTHORIZED-CONTEXT-MARKER")
+    discarded = tmp_path / "discarded.txt"
+    discarded.write_text("DISCARDED-TOOL-MARKER")
+    chat_id = client.post("/api/chats", json={"title": "Rerun chat", "skills": ["concise-answers"]}).json()["id"]
+    client.post(f"/api/chats/{chat_id}/attachments", json={"path": str(authorized)})
+
+    # Turn 1: prefix tool result (must remain available to the replacement prompt).
+    u1 = _append(client, chat_id, "user", "read the authorized file")
+    provider.complete_fn = lambda messages, tools, tool_choice: (
+        _tool_call("read_file", {"path": str(authorized)})
+        if tool_choice == "auto"
+        else {"message": {"role": "assistant", "content": "PREFIX-ANSWER"}, "timings": None}
+    )
+    first = client.post(
+        "/api/chat/stream",
+        json={"message": "read the authorized file", "history": [], "chat_id": chat_id, "use_tools": True},
+    )
+    assert first.status_code == 200
+    a1 = _append(client, chat_id, "assistant", "PREFIX-ANSWER", "PREFIX-REASONING")
+
+    # Turn 2: the assistant response being rerun.
+    u2 = _append(client, chat_id, "user", "second user question")
+    provider.complete_fn = lambda messages, tools, tool_choice: {
+        "message": {"role": "assistant", "content": "ORIGINAL-ANSWER", "reasoning_content": "ORIGINAL-REASONING"},
+        "timings": None,
+    }
+    second = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "second user question",
+            "history": [{"role": "user", "content": "read the authorized file"}, {"role": "assistant", "content": "PREFIX-ANSWER"}],
+            "chat_id": chat_id,
+            "use_tools": True,
+        },
+    )
+    assert second.status_code == 200
+    m2 = _append(client, chat_id, "assistant", "ORIGINAL-ANSWER", "ORIGINAL-REASONING")
+
+    # Turn 3: future messages, summary and tool results that must not leak.
+    u3 = _append(client, chat_id, "user", "future user question")
+    provider.complete_fn = lambda messages, tools, tool_choice: (
+        _tool_call("read_file", {"path": str(discarded)}, "call_future")
+        if tool_choice == "auto"
+        else {"message": {"role": "assistant", "content": "FUTURE-ANSWER"}, "timings": None}
+    )
+    future = client.post(
+        "/api/chat/stream",
+        json={"message": "future user question", "history": [], "chat_id": chat_id, "use_tools": True},
+    )
+    assert future.status_code == 200
+    m3 = _append(client, chat_id, "assistant", "FUTURE-ANSWER", "FUTURE-REASONING")
+    store.save_summary(chat_id, u1, m3, "DISCARDED-SUMMARY-MARKER", 10, "hash")
+    store.upsert_chat_state(chat_id, {"goal": "KEEP-STATE"})
+    store.sync_message_fts(chat_id)
+    store.sync_tool_result_fts(chat_id)
+    return {
+        "chat_id": chat_id,
+        "u1": u1,
+        "a1": a1,
+        "u2": u2,
+        "m2": m2,
+        "u3": u3,
+        "m3": m3,
+        "authorized": str(authorized),
+        "discarded": str(discarded),
+        "version": store.get_chat_version(chat_id),
+        "history": [{"role": "user", "content": "read the authorized file"}, {"role": "assistant", "content": "PREFIX-ANSWER"}],
+    }
+
+
+def _rerun_payload(seed: dict[str, Any], *, version: int | None = None) -> dict[str, Any]:
+    return {
+        "message": "second user question",
+        "history": seed["history"],
+        "chat_id": seed["chat_id"],
+        "skills": ["concise-answers"],
+        "use_tools": True,
+        "rerun_from_message_id": seed["m2"],
+        "expected_transcript_version": seed["version"] if version is None else version,
+    }
+
+
+def _content(events: list[dict[str, Any]]) -> str:
+    return "".join(str(event["token"]) for event in events if "token" in event)
+
+
+def _prompt_text(prompt: list[dict[str, Any]]) -> str:
+    return "\n".join(str(message.get("content", "")) for message in prompt)
+
+
+def test_successful_rerun_replaces_only_discarded_suffix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_transcript(client, store, tmp_path, provider)
+    provider.prompts.clear()
+    provider.complete_fn = lambda messages, tools, tool_choice: {
+        "message": {"role": "assistant", "content": "NEW-ANSWER", "reasoning_content": "NEW-REASONING"},
+        "timings": None,
+    }
+
+    response = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert response.status_code == 200
+    events = _sse(response.text)
+    assert _content(events) == "NEW-ANSWER"
+    rerun_status = next(event for event in events if "rerun_committed" in event)
+    assert rerun_status["rerun_committed"] is True
+    assert rerun_status["transcript_version"] == seed["version"] + 1
+    assert next(event for event in events if "run_status" in event)["run_status"] == "completed"
+
+    # The replacement prompt sees only the kept prefix, authorized context,
+    # skills, task state and prefix tool results.
+    assert len(provider.prompts) == 1
+    prompt = _prompt_text(provider.prompts[0])
+    for marker in (
+        "read the authorized file",
+        "PREFIX-ANSWER",
+        "second user question",
+        "AUTHORIZED-CONTEXT-MARKER",
+        "KEEP-STATE",
+        "with a direct answer and mention the paths you used",
+    ):
+        assert marker in prompt
+    for marker in (
+        "ORIGINAL-ANSWER",
+        "future user question",
+        "FUTURE-ANSWER",
+        "DISCARDED-SUMMARY-MARKER",
+        "DISCARDED-TOOL-MARKER",
+    ):
+        assert marker not in prompt
+
+    chat = store.get_chat(seed["chat_id"])
+    assert chat["transcript_version"] == seed["version"] + 1
+    assert chat["skills"] == ["concise-answers"]
+    assert len(chat["attachments"]) == 1
+    assert [(m["role"], m["content"], m["reasoning"]) for m in chat["messages"]] == [
+        ("user", "read the authorized file", ""),
+        ("assistant", "PREFIX-ANSWER", "PREFIX-REASONING"),
+        ("user", "second user question", ""),
+        ("assistant", "NEW-ANSWER", "NEW-REASONING"),
+    ]
+    assert store.get_active_summary(seed["chat_id"]) is None
+    assert store.get_chat_state(seed["chat_id"])["goal"] == "KEEP-STATE"
+    with store._connect() as connection:
+        fts = connection.execute("SELECT content FROM tool_results_fts WHERE chat_id = ?", (seed["chat_id"],)).fetchall()
+    fts_text = "\n".join(row["content"] for row in fts)
+    assert "AUTHORIZED-CONTEXT-MARKER" in fts_text
+    assert "DISCARDED-TOOL-MARKER" not in fts_text
+    store.sync_tool_result_fts(seed["chat_id"])
+    with store._connect() as connection:
+        refreshed = connection.execute("SELECT content FROM tool_results_fts WHERE chat_id = ?", (seed["chat_id"],)).fetchall()
+    assert "DISCARDED-TOOL-MARKER" not in str([row[0] for row in refreshed])
+
+
+def test_rejected_rerun_preserves_original_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_transcript(client, store, tmp_path, provider)
+    before = store.get_chat(seed["chat_id"])
+    summary_before = store.get_active_summary(seed["chat_id"])
+    state_before = store.get_chat_state(seed["chat_id"])
+    with store._connect() as connection:
+        fts_before = connection.execute("SELECT event_id, content FROM tool_results_fts WHERE chat_id = ?", (seed["chat_id"],)).fetchall()
+
+    # 409 when no model is loaded.
+    assert client.post("/api/inference/unload").status_code == 200
+    missing_model = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert missing_model.status_code == 409
+    # 409 on a stale transcript version.
+    assert client.post("/api/inference/load", json={"model_path": str(tmp_path / "fake.gguf")}).status_code == 200
+    stale = client.post("/api/chat/stream", json=_rerun_payload(seed, version=seed["version"] - 1))
+    assert stale.status_code == 409
+    # 400 on mismatched rerun fields.
+    bad = client.post(
+        "/api/chat/stream",
+        json={"message": "second user question", "chat_id": seed["chat_id"], "rerun_from_message_id": seed["m2"]},
+    )
+    assert bad.status_code == 400
+
+    assert store.get_chat(seed["chat_id"]) == before
+    assert store.get_active_summary(seed["chat_id"]) == summary_before
+    assert store.get_chat_state(seed["chat_id"]) == state_before
+    with store._connect() as connection:
+        assert connection.execute("SELECT event_id, content FROM tool_results_fts WHERE chat_id = ?", (seed["chat_id"],)).fetchall() == fts_before
+
+
+def test_failed_stream_and_disconnect_preserve_original_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_transcript(client, store, tmp_path, provider)
+    before = store.get_chat(seed["chat_id"])
+    summary_before = store.get_active_summary(seed["chat_id"])
+
+    def failing_complete(messages: list[dict[str, Any]], tools: Any, tool_choice: str) -> dict[str, Any]:
+        raise RuntimeError("provider exploded")
+
+    provider.complete_fn = failing_complete
+    failed = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert failed.status_code == 200
+    failed_events = _sse(failed.text)
+    assert next(event for event in failed_events if "rerun_committed" in event)["rerun_committed"] is False
+    assert any(event.get("run_status") == "failed" for event in failed_events)
+    assert store.get_chat(seed["chat_id"]) == before
+    assert store.get_active_summary(seed["chat_id"]) == summary_before
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_complete(messages: list[dict[str, Any]], tools: Any, tool_choice: str) -> dict[str, Any]:
+        entered.set()
+        assert release.wait(timeout=TIMEOUT)
+        return {"message": {"role": "assistant", "content": "CANCELLED-OUTPUT"}, "timings": None}
+
+    provider.complete_fn = gated_complete
+    with client.stream("POST", "/api/chat/stream", json=_rerun_payload(seed)) as stream:
+        assert stream.status_code == 200
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            consumer = pool.submit(lambda: "".join(stream.iter_text()))
+            assert entered.wait(timeout=TIMEOUT)
+            # Stop the run while the provider is blocked; no replacement may commit.
+            runs = store.list_chat_runs(seed["chat_id"])
+            stop = client.post(f"/api/agent/runs/{runs[0]['id']}/stop")
+            assert stop.status_code == 200
+            assert stop.json()["stopped"] is True
+            release.set()
+            stream_text = consumer.result(timeout=TIMEOUT)
+    cancel_events = _sse(stream_text)
+    assert next(event for event in cancel_events if "rerun_committed" in event)["rerun_committed"] is False
+    assert store.get_chat(seed["chat_id"]) == before
+    assert store.get_active_summary(seed["chat_id"]) == summary_before
+
+
+def test_partial_rerun_status_and_persistence_failure_preserve_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_transcript(client, store, tmp_path, provider)
+    before = store.get_chat(seed["chat_id"])
+
+    # A tool-loop budget that cannot complete still emits final_text; rerun must
+    # not replace the original with a partial / blocked answer.
+    monkeypatch.setattr("app.routers.inference.AgentBudget", lambda: AgentBudget(max_steps=1, max_tool_calls=0))
+    provider.complete_fn = lambda messages, tools, tool_choice: _tool_call(
+        "read_file", {"path": seed["authorized"]}
+    )
+    partial = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert partial.status_code == 200
+    partial_events = _sse(partial.text)
+    assert next(event for event in partial_events if "rerun_committed" in event)["rerun_committed"] is False
+    assert store.get_chat(seed["chat_id"]) == before
+
+    # A persistence failure inside the commit transaction must roll back cleanly.
+    monkeypatch.undo()
+    provider.complete_fn = lambda messages, tools, tool_choice: {
+        "message": {"role": "assistant", "content": "UNCOMMITTED-ANSWER"}, "timings": None
+    }
+    original_commit = store.commit_rerun
+
+    def broken_commit(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("simulated disk failure")
+
+    monkeypatch.setattr(store, "commit_rerun", broken_commit)
+    failed_commit = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert failed_commit.status_code == 200
+    failed_events = _sse(failed_commit.text)
+    assert next(event for event in failed_events if "rerun_committed" in event)["rerun_committed"] is False
+    assert any("original response preserved" in event.get("detail", "") for event in failed_events)
+    assert store.get_chat(seed["chat_id"]) == before
+    monkeypatch.setattr(store, "commit_rerun", original_commit)
+
+
+def test_stale_concurrent_edit_during_generation_blocks_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_transcript(client, store, tmp_path, provider)
+    before = store.get_chat(seed["chat_id"])
+
+    def concurrent_edit(messages: list[dict[str, Any]], tools: Any, tool_choice: str) -> dict[str, Any]:
+        _append(client, seed["chat_id"], "user", "concurrent edit from another tab")
+        return {"message": {"role": "assistant", "content": "STALE-ANSWER"}, "timings": None}
+
+    provider.complete_fn = concurrent_edit
+    response = client.post("/api/chat/stream", json=_rerun_payload(seed))
+    assert response.status_code == 200
+    events = _sse(response.text)
+    assert next(event for event in events if "rerun_committed" in event)["rerun_committed"] is False
+    assert any("original response preserved" in event.get("detail", "") for event in events)
+    after = store.get_chat(seed["chat_id"])
+    assert [(m["role"], m["content"]) for m in after["messages"]] == [
+        (m["role"], m["content"]) for m in before["messages"]
+    ] + [("user", "concurrent edit from another tab")]
+
+
+def test_rerun_replays_tool_results_without_duplicate_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool_calls: list[tuple[str, Any]] = []
+    note = tmp_path / "note.txt"
+    note.write_text("RECORDED-TOOL-RESULT")
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    chat_id = client.post("/api/chats", json={"title": "Tool rerun"}).json()["id"]
+    u1 = _append(client, chat_id, "user", "use a tool")
+
+    provider.complete_fn = lambda messages, tools, tool_choice: (
+        _tool_call("read_file", {"path": str(note)})
+        if tool_choice == "auto"
+        else {"message": {"role": "assistant", "content": "TOOL-ANSWER"}, "timings": None}
+    )
+    original = client.post(
+        "/api/chat/stream",
+        json={"message": "use a tool", "history": [], "chat_id": chat_id, "use_tools": True},
+    )
+    assert original.status_code == 200
+    assert "RECORDED-TOOL-RESULT" in original.text
+    m1 = _append(client, chat_id, "assistant", "TOOL-ANSWER", "TOOL-REASONING")
+    store.sync_tool_result_fts(chat_id)
+    version = store.get_chat_version(chat_id)
+
+    def counting_execute(name: str, arguments: Any, roots: Any) -> str:
+        tool_calls.append((name, arguments))
+        raise AssertionError("rerun must not execute tools again")
+
+    monkeypatch.setattr("app.agent_runtime.execute_tool", counting_execute)
+    provider.prompts.clear()
+    rounds = {"count": 0}
+
+    def replay_rounds(messages: list[dict[str, Any]], tools: Any, tool_choice: str) -> dict[str, Any]:
+        rounds["count"] += 1
+        if tool_choice == "auto" and rounds["count"] == 1:
+            return _tool_call("read_file", {"path": str(note)})
+        return {"message": {"role": "assistant", "content": "REPLAYED-ANSWER"}, "timings": None}
+
+    provider.complete_fn = replay_rounds
+    response = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "use a tool",
+            "history": [],
+            "chat_id": chat_id,
+            "use_tools": True,
+            "rerun_from_message_id": m1,
+            "expected_transcript_version": version,
+        },
+    )
+    assert response.status_code == 200
+    events = _sse(response.text)
+    assert next(event for event in events if "rerun_committed" in event)["rerun_committed"] is True, events
+    assert "RECORDED-TOOL-RESULT" in response.text
+    assert tool_calls == []
+    chat = store.get_chat(chat_id)
+    assert [m["content"] for m in chat["messages"]] == ["use a tool", "REPLAYED-ANSWER"]
+    assert chat["messages"][-1]["reasoning"] == ""

@@ -17,6 +17,21 @@ interface ChatStreamEvent {
   tool_result?: { id: string; name: string; content_preview: string };
   run_status?: string;
   detail?: string;
+  rerun_committed?: boolean;
+  message_id?: number;
+  transcript_version?: number;
+}
+
+interface GenerateOptions {
+  content: string;
+  parameters: InferenceParameters;
+  systemPrompt: string;
+  adapters: ChatAdapterSelection[];
+  skills: string[];
+  chatOverride?: ChatSession;
+  history?: Array<{ role: string; content: string }>;
+  appendUser?: boolean;
+  rerun?: { fromMessageId: number; expectedVersion: number };
 }
 
 export interface UseChatResult {
@@ -71,6 +86,8 @@ export function useChat(): UseChatResult {
   const [activity, setActivity] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  // One reservation for every Send / Rerun operation, acquired before any await
+  // and released only after generation and cleanup finish.
   const abortRef = useRef<AbortController | null>(null);
   const runStatusRef = useRef<string | null>(null);
   const runIdRef = useRef<number | null>(null);
@@ -226,18 +243,10 @@ export function useChat(): UseChatResult {
     }
   }, []);
 
-  const sendMessage = useCallback(async (
-    content: string,
-    parameters: InferenceParameters,
-    systemPrompt: string,
-    adapters: ChatAdapterSelection[] = [],
-    skills: string[] = [],
-    options: {
-      chatOverride?: ChatSession;
-      history?: Array<{ role: string; content: string }>;
-      appendUser?: boolean;
-    } = {},
-  ): Promise<boolean> => {
+  const generate = useCallback(async (options: GenerateOptions): Promise<boolean> => {
+    if (abortRef.current) return false;
+    const { content, parameters, systemPrompt, adapters, skills, rerun } = options;
+    const appendUser = options.appendUser !== false;
     setError(null);
     setStreaming(true);
     setActivity(null);
@@ -245,7 +254,6 @@ export function useChat(): UseChatResult {
     runIdRef.current = null;
     const controller = new AbortController();
     abortRef.current = controller;
-    const appendUser = options.appendUser !== false;
     try {
       let chat = options.chatOverride ?? currentChat;
       // A New chat creation in flight wins over the still-selected old chat:
@@ -269,9 +277,10 @@ export function useChat(): UseChatResult {
       const chatId = chat.id;
       setStreamingChatId(chatId);
 
-      // Flush attachments queued before the conversation existed.
+      // Flush attachments queued before the conversation existed. A rerun uses
+      // the chat's already authorized attachments and never mutates them.
       const queued = pendingAttachmentsRef.current;
-      if (queued.length) {
+      if (queued.length && !rerun) {
         for (const item of queued) {
           if (controller.signal.aborted) return true;
           try {
@@ -285,12 +294,12 @@ export function useChat(): UseChatResult {
       }
 
       const history = options.history ?? (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
-      setCurrentChat(prev => (prev && prev.id === chatId ? {
-        ...prev,
-        messages: appendUser
-          ? [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '', reasoning: '' }]
-          : [...(prev.messages || []), { role: 'assistant', content: '', reasoning: '' }],
-      } : prev));
+      if (appendUser) {
+        setCurrentChat(prev => (prev && prev.id === chatId ? {
+          ...prev,
+          messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '', reasoning: '' }],
+        } : prev));
+      }
       let assistantContent = '';
       let assistantReasoning = '';
       let assistantPersisted = false;
@@ -304,6 +313,7 @@ export function useChat(): UseChatResult {
         const refreshed = await api.getChat(chatId);
         // Only refresh the selected chat if the user is still viewing it.
         setCurrentChat(prev => (prev && prev.id === chatId ? refreshed : prev));
+        return refreshed;
       };
 
       try {
@@ -316,10 +326,12 @@ export function useChat(): UseChatResult {
           adapters,
           chat_id: chatId,
           skills,
+          ...(rerun ? { rerun_from_message_id: rerun.fromMessageId, expected_transcript_version: rerun.expectedVersion } : {}),
         }, controller.signal);
         const reader = response.body?.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let rerunOutcome: boolean | null = null;
 
         const handleEvent = (rawEvent: string) => {
           const lines = rawEvent.split('\n');
@@ -336,11 +348,13 @@ export function useChat(): UseChatResult {
             setError(data.detail || 'Streaming failed');
             return;
           }
+          if (data.rerun_committed !== undefined) rerunOutcome = data.rerun_committed;
           if (data.run_id !== undefined) runIdRef.current = data.run_id;
           if (data.activity) setActivity(data.activity);
           if (data.tool_call) setActivity(`Tool: ${data.tool_call.name}`);
           if (data.tool_result) setActivity(`Tool result: ${data.tool_result.name}`);
           if (data.run_status) updateRunStatus(data.run_status);
+          if (!appendUser) return;
           if (data.reasoning) {
             assistantReasoning += data.reasoning;
             const reasoningSnapshot = assistantReasoning;
@@ -395,20 +409,44 @@ export function useChat(): UseChatResult {
           buffer += decoder.decode();
           drainEvents(true);
         }
-        await persistAssistant();
-        await refreshChat();
+        if (appendUser) {
+          await persistAssistant();
+          await refreshChat();
+        } else {
+          if (rerunOutcome === false) {
+            setError(prev => prev || 'Rerun did not complete; original response preserved');
+          }
+          await refreshChat();
+        }
       } catch (e) {
         const aborted = controller.signal.aborted || (e instanceof Error && e.name === 'AbortError');
         if (aborted) {
           if (!runStatusRef.current) updateRunStatus('cancelled');
-          try {
-            await persistAssistant();
-            await refreshChat();
-          } catch (persistError) {
-            setError(persistError instanceof Error ? persistError.message : 'Failed to save partial answer');
-            return false;
+          if (appendUser) {
+            try {
+              await persistAssistant();
+              await refreshChat();
+            } catch (persistError) {
+              setError(persistError instanceof Error ? persistError.message : 'Failed to save partial answer');
+              return false;
+            }
+          } else {
+            // A rerun never mutates the client transcript; resync in case the
+            // server committed just before the abort reached it.
+            try {
+              await refreshChat();
+            } catch {
+              // Keep the original transcript displayed if refresh fails.
+            }
           }
           return true;
+        }
+        if (rerun) {
+          try {
+            await refreshChat();
+          } catch {
+            // Keep the visible transcript if the server is still unavailable.
+          }
         }
         setError(e instanceof Error ? e.message : 'Send message failed');
         return false;
@@ -422,6 +460,14 @@ export function useChat(): UseChatResult {
     }
   }, [currentChat, createChat, patchChat, applyAttachment, updateRunStatus]);
 
+  const sendMessage = useCallback(async (
+    content: string,
+    parameters: InferenceParameters,
+    systemPrompt: string,
+    adapters: ChatAdapterSelection[] = [],
+    skills: string[] = [],
+  ): Promise<boolean> => generate({ content, parameters, systemPrompt, adapters, skills }), [generate]);
+
   const rerunMessage = useCallback(async (
     assistantMessageId: number,
     parameters: InferenceParameters,
@@ -429,8 +475,9 @@ export function useChat(): UseChatResult {
     adapters: ChatAdapterSelection[] = [],
     skills: string[] = [],
   ): Promise<boolean> => {
+    if (abortRef.current) return false;
     const chat = currentChatRef.current;
-    if (!chat || abortRef.current) return false;
+    if (!chat) return false;
     const messages = chat.messages || [];
     const assistantIndex = messages.findIndex(message => message.id === assistantMessageId);
     if (assistantIndex < 0) return false;
@@ -438,22 +485,18 @@ export function useChat(): UseChatResult {
     while (userIndex >= 0 && messages[userIndex].role !== 'user') userIndex -= 1;
     if (userIndex < 0) return false;
     const userMessage = messages[userIndex];
-    try {
-      // Keep the user message; drop the stale response and anything after it.
-      await api.truncateMessages(chat.id, assistantMessageId);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Rerun failed');
-      return false;
-    }
-    const kept = messages.slice(0, assistantIndex);
-    const history = messages.slice(0, userIndex).map(message => ({ role: message.role, content: message.content }));
-    setCurrentChat(prev => (prev && prev.id === chat.id ? { ...prev, messages: kept } : prev));
-    return sendMessage(userMessage.content, parameters, systemPrompt, adapters, skills, {
-      chatOverride: { ...chat, messages: kept },
-      history,
+    return generate({
+      content: userMessage.content,
+      parameters,
+      systemPrompt,
+      adapters,
+      skills,
+      chatOverride: chat,
+      history: messages.slice(0, userIndex).map(message => ({ role: message.role, content: message.content })),
       appendUser: false,
+      rerun: { fromMessageId: assistantMessageId, expectedVersion: chat.transcript_version ?? 0 },
     });
-  }, [sendMessage]);
+  }, [generate]);
 
   const deleteChat = useCallback(async (id: number) => {
     setError(null);

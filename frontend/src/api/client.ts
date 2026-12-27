@@ -89,7 +89,7 @@ export const api = {
     }),
   unloadModel: () => request<{ unloaded: boolean }>('/inference/unload', { method: 'POST' }),
   inferenceStatus: () => request<import('../types').InferenceStatus>('/inference/status'),
-  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean }, signal?: AbortSignal) => {
+  chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean; rerun_from_message_id?: number; expected_transcript_version?: number }, signal?: AbortSignal) => {
     const response = await fetch(`${BASE_URL}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -98,7 +98,7 @@ export const api = {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: response.statusText }));
-      throw new Error(error.detail || `HTTP ${response.status}`);
+      throw Object.assign(new Error(error.detail || `HTTP ${response.status}`), { status: response.status });
     }
     return response;
   },

@@ -1,5 +1,4 @@
 import ctypes
-import logging
 import os
 import signal
 import sys
@@ -15,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.discovery import prepare_auto_discovery
 from app.hub import DownloadManager
-from app.inference import InferenceBusyError, InferenceManager
+from app.inference import InferenceManager
 from app.resources import bundle_root, default_db_path, frontend_dist, prepare_database
 from app.routers.adapters import create_adapters_router
 from app.routers.agent import create_agent_router
@@ -30,7 +29,6 @@ from app.routers.serving import create_serving_router
 from app.skills import seed_builtin_skills
 from app.store import Store
 
-logger = logging.getLogger(__name__)
 BUILD_ROOT = bundle_root()
 DEFAULT_DB = default_db_path()
 FRONTEND_DIST = frontend_dist()
@@ -57,13 +55,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     inference = getattr(app.state, "inference", None)
     if inference is not None:
-        try:
+        shutdown = getattr(inference, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+        else:
             inference.unload()
-        except InferenceBusyError as error:
-            # Active work still owns the provider; stopping it during shutdown
-            # would kill a running generator. Only busy errors are tolerated so
-            # genuine cleanup failures remain visible.
-            logger.warning("Skipping model unload on shutdown: %s", error)
 
 
 def create_app(

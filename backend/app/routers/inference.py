@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -18,6 +18,7 @@ from app.hooks import combined_output, run_event
 from app.inference import InferenceBusyError, InferenceManager
 from app.providers.base import ServingBackend
 from app.routers.profiles import InferenceParameters, LoraAdapter
+from app.store import Store
 
 
 class LoadModelRequest(BaseModel):
@@ -44,6 +45,86 @@ class ChatStreamRequest(BaseModel):
     chat_id: int | None = None
     skills: list[str] = Field(default_factory=list)
     use_tools: bool | None = None
+    rerun_from_message_id: int | None = None
+    expected_transcript_version: int | None = None
+
+
+def _tool_signature(name: str, arguments: Any) -> str:
+    return name + json.dumps(arguments, sort_keys=True)
+
+
+def _replay_executor(events: list[dict[str, Any]]) -> Callable[[str, Any, list[str]], str]:
+    """Replay recorded tool results without executing any tool again."""
+    calls_by_id: dict[str, tuple[str, str]] = {}
+    results_by_id: dict[str, str] = {}
+    for event in events:
+        kind = event.get("kind")
+        payload = event.get("payload") or {}
+        call_id = str(payload.get("id", ""))
+        if kind == "tool_call":
+            name = str(payload.get("name", ""))
+            calls_by_id[call_id] = (name, _tool_signature(name, payload.get("arguments") or {}))
+        elif kind == "tool_result":
+            results_by_id[call_id] = str(
+                payload.get("content") or payload.get("content_preview") or ""
+            )
+    pool: dict[str, list[str]] = {}
+    for call_id, (_, signature) in calls_by_id.items():
+        if call_id in results_by_id:
+            pool.setdefault(signature, []).append(results_by_id[call_id])
+
+    def replay(name: str, arguments: Any, roots: list[str]) -> str:
+        remaining = pool.get(_tool_signature(name, arguments))
+        if remaining:
+            return remaining.pop(0)
+        return (
+            "Error: tool execution disabled during rerun to prevent duplicate "
+            f"side effects ({name})."
+        )
+
+    return replay
+
+
+def _prepare_rerun(store: Store, payload: ChatStreamRequest) -> dict[str, Any]:
+    if payload.chat_id is None:
+        raise HTTPException(status_code=400, detail="Rerun requires chat_id")
+    chat = store.get_chat(payload.chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    version = store.get_chat_version(payload.chat_id)
+    if version != payload.expected_transcript_version:
+        raise HTTPException(
+            status_code=409, detail="Transcript changed; reload the chat before rerunning"
+        )
+    messages = chat["messages"]
+    index = next(
+        (i for i, message in enumerate(messages) if int(message["id"]) == payload.rerun_from_message_id),
+        None,
+    )
+    if index is None:
+        raise HTTPException(status_code=409, detail="Message to rerun no longer exists")
+    user_index = index - 1
+    while user_index >= 0 and messages[user_index]["role"] != "user":
+        user_index -= 1
+    if user_index < 0:
+        raise HTTPException(status_code=400, detail="Rerun target has no preceding user message")
+    user_message = messages[user_index]["content"]
+    if payload.message != user_message:
+        raise HTTPException(status_code=409, detail="Rerun message does not match the stored user message")
+    user_message_id = int(messages[user_index]["id"])
+    original_run = store.get_run_for_assistant_message(payload.chat_id, payload.rerun_from_message_id)
+    return {
+        "user_message": user_message,
+        "history": [
+            {"role": message["role"], "content": message["content"]}
+            for message in messages[:user_index]
+        ],
+        "user_message_id": user_message_id,
+        "from_message_id": int(payload.rerun_from_message_id),
+        "expected_version": int(version),
+        "cutoff_event_id": store.get_tool_result_cutoff_event_id(payload.chat_id, user_message_id),
+        "replay_executor": _replay_executor(original_run["events"] if original_run else []),
+    }
 
 
 def _next_item(iterator: Any) -> tuple[bool, Any]:
@@ -204,7 +285,17 @@ def create_inference_router() -> APIRouter:
 
             store = request.app.state.store
             skills_dir = Path(request.app.state.skills_dir)
-            configured_hooks = store.get_setting("hooks", [])
+            if (payload.rerun_from_message_id is None) != (payload.expected_transcript_version is None):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Rerun requires both rerun_from_message_id and expected_transcript_version",
+                )
+            rerun = (
+                _prepare_rerun(store, payload)
+                if payload.rerun_from_message_id is not None
+                else None
+            )
+            configured_hooks = [] if rerun is not None else store.get_setting("hooks", [])
             configured_hooks = configured_hooks if isinstance(configured_hooks, list) else []
             tools_enabled = (
                 payload.use_tools
@@ -215,6 +306,21 @@ def create_inference_router() -> APIRouter:
             tools_enabled = bool(tools_enabled and roots and active.supports_tools())
             loaded_parameters = provider_status.get("parameters") or {}
             loaded_n_ctx = loaded_parameters.get("n_ctx") if isinstance(loaded_parameters, dict) else None
+            if rerun is not None:
+                user_message = rerun["user_message"]
+                history = rerun["history"]
+                trigger_message_id = rerun["user_message_id"]
+                max_tool_result_event_id = rerun["cutoff_event_id"]
+            else:
+                user_message = payload.message
+                history = payload.history
+                chat = store.get_chat(payload.chat_id) if payload.chat_id is not None else None
+                trigger_message_id = (
+                    max((int(message["id"]) for message in chat["messages"]), default=None)
+                    if chat is not None
+                    else None
+                )
+                max_tool_result_event_id = None
             try:
                 compiled = compile_context(
                     store,
@@ -223,12 +329,15 @@ def create_inference_router() -> APIRouter:
                     payload,
                     skills_dir,
                     configured_hooks,
-                    payload.message,
-                    payload.history,
+                    user_message,
+                    history,
                     payload.chat_id,
                     inference=active,
-                    allow_compaction=True,
+                    allow_compaction=rerun is None,
                     tools_enabled=tools_enabled,
+                    prefix_max_message_id=rerun["from_message_id"] if rerun is not None else None,
+                    max_tool_result_event_id=max_tool_result_event_id,
+                    sync_fts=rerun is None,
                 )
             except KeyError as error:
                 raise HTTPException(status_code=404, detail="Chat not found") from error
@@ -241,7 +350,9 @@ def create_inference_router() -> APIRouter:
             budget_data = asdict(budget)
             if tools_enabled:
                 budget_data["tools_enabled"] = True
-            run_id = store.create_run(payload.chat_id, budget_data)
+            run_id = store.create_run(
+                payload.chat_id, budget_data, trigger_message_id=trigger_message_id, retrievable=rerun is None
+            )
         except BaseException:
             if pinned is not None:
                 pinned.release()
@@ -280,6 +391,10 @@ def create_inference_router() -> APIRouter:
             error: str | None = None
             timings: dict[str, Any] | None = None
             finalized = False
+            error_sent = False
+            rerun_committed = False
+            committed_message_id: int | None = None
+            committed_version: int | None = None
             driver: _IteratorDriver | None = None
 
             def finalize(final_status: str, final_error: str | None) -> None:
@@ -306,6 +421,7 @@ def create_inference_router() -> APIRouter:
                             chat_id=payload.chat_id,
                             budget=budget,
                             is_cancelled=is_cancelled,
+                            execute_tool_fn=rerun["replay_executor"] if rerun is not None else None,
                         )
                         driver = _IteratorDriver(iterator)
                         while True:
@@ -332,6 +448,7 @@ def create_inference_router() -> APIRouter:
                                 store.add_run_event(run_id, "tool_result", event["tool_result"])
                             yield sse(event)
                         if status == "failed" and error:
+                            error_sent = True
                             yield error_sse(error)
                     else:
                         deltas_fn = getattr(active, "stream_deltas", None)
@@ -378,9 +495,43 @@ def create_inference_router() -> APIRouter:
                 except Exception as exc:
                     status = "failed"
                     error = str(exc)
+                    error_sent = True
                     yield error_sse(error)
 
+                if rerun is not None:
+                    # Only a completed, nonempty replacement may touch the original
+                    # transcript; every other outcome leaves it fully intact.
+                    if status == "completed" and (await request.is_disconnected() or is_cancelled()):
+                        status, error = "cancelled", "Rerun cancelled before replacement"
+                    if status == "completed" and not error and (final_text or reasoning_text).strip():
+                        try:
+                            committed_message_id, committed_version = store.commit_rerun(
+                                payload.chat_id,
+                                rerun["expected_version"],
+                                rerun["from_message_id"],
+                                final_text,
+                                reasoning_text,
+                                trigger_message_id=rerun["user_message_id"],
+                                run_id=run_id,
+                            )
+                            rerun_committed = True
+                        except Exception as exc:
+                            status = "failed"
+                            error = f"Rerun replacement failed; original response preserved: {exc}"
+                            if not error_sent:
+                                error_sent = True
+                                yield error_sse(error)
+                    elif not error_sent:
+                        error_sent = True
+                        yield error_sse(error or "Rerun did not complete; original response preserved")
+
                 finalize(status, error)
+                if rerun is not None:
+                    rerun_status: dict[str, Any] = {"rerun_committed": rerun_committed}
+                    if rerun_committed:
+                        rerun_status["message_id"] = committed_message_id
+                        rerun_status["transcript_version"] = committed_version
+                    yield sse(rerun_status)
                 run_status: dict[str, Any] = {
                     "run_status": status,
                     "prompt_tokens": compiled["total_tokens"],

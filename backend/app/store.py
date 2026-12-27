@@ -1,8 +1,13 @@
 import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+class TranscriptConflictError(RuntimeError):
+    """The chat transcript changed since a rerun captured its version."""
 
 
 def utc_now() -> str:
@@ -265,12 +270,21 @@ class Store:
                 connection.execute("ALTER TABLE chats ADD COLUMN project_id INTEGER")
             if "skills_json" not in columns:
                 connection.execute("ALTER TABLE chats ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
+            if "transcript_version" not in columns:
+                connection.execute("ALTER TABLE chats ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 1")
             project_columns = {row["name"] for row in connection.execute("PRAGMA table_info(projects)")}
             if "path" not in project_columns:
                 connection.execute("ALTER TABLE projects ADD COLUMN path TEXT NOT NULL DEFAULT ''")
             message_columns = {row["name"] for row in connection.execute("PRAGMA table_info(messages)")}
             if "reasoning" not in message_columns:
                 connection.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
+            run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(agent_runs)")}
+            if "retrievable" not in run_columns:
+                connection.execute("ALTER TABLE agent_runs ADD COLUMN retrievable INTEGER NOT NULL DEFAULT 1")
+            if "trigger_message_id" not in run_columns:
+                connection.execute("ALTER TABLE agent_runs ADD COLUMN trigger_message_id INTEGER")
+            if "assistant_message_id" not in run_columns:
+                connection.execute("ALTER TABLE agent_runs ADD COLUMN assistant_message_id INTEGER")
 
     def upsert_model(self, record: dict[str, Any]) -> None:
         with self._connect() as connection:
@@ -410,21 +424,116 @@ class Store:
             )
             return int(cursor.lastrowid)
 
+    @staticmethod
+    def _bump_transcript_version(connection: sqlite3.Connection, chat_id: int) -> None:
+        connection.execute(
+            "UPDATE chats SET transcript_version = transcript_version + 1 WHERE id = ?",
+            (chat_id,),
+        )
+
+    @staticmethod
+    def _sync_message_fts(connection: sqlite3.Connection, chat_id: int) -> None:
+        connection.execute("DELETE FROM messages_fts WHERE chat_id = ?", (chat_id,))
+        connection.execute(
+            """
+            INSERT INTO messages_fts (message_id, chat_id, content)
+            SELECT id, chat_id, content FROM messages WHERE chat_id = ?
+            """,
+            (chat_id,),
+        )
+
+    @staticmethod
+    def _sync_tool_result_fts(
+        connection: sqlite3.Connection,
+        chat_id: int,
+        *,
+        max_trigger_message_id: int | None = None,
+        include_run_ids: Iterable[int] = (),
+    ) -> None:
+        included = [int(run_id) for run_id in include_run_ids]
+        placeholders = ",".join("?" for _ in included)
+        run_filter = f" OR runs.id IN ({placeholders})" if included else ""
+        cutoff_filter = (
+            " AND (runs.trigger_message_id IS NOT NULL AND runs.trigger_message_id < ?"
+            + run_filter
+            + ")"
+            if max_trigger_message_id is not None
+            else ""
+        )
+        params: list[Any] = [chat_id]
+        if max_trigger_message_id is not None:
+            params.append(max_trigger_message_id)
+            params.extend(included)
+        rows = connection.execute(
+            f"""
+            SELECT events.id, events.payload_json
+            FROM agent_events AS events
+            JOIN agent_runs AS runs ON runs.id = events.run_id
+            WHERE runs.chat_id = ? AND runs.retrievable = 1 AND events.kind = 'tool_result'{cutoff_filter}
+            ORDER BY events.id
+            """,
+            params,
+        ).fetchall()
+        connection.execute("DELETE FROM tool_results_fts WHERE chat_id = ?", (chat_id,))
+        for row in rows:
+            payload = json.loads(row["payload_json"] or "{}")
+            content = (
+                payload.get("content")
+                or payload.get("content_preview")
+                or json.dumps(payload, sort_keys=True)
+            )
+            connection.execute(
+                "INSERT INTO tool_results_fts (event_id, chat_id, content) VALUES (?, ?, ?)",
+                (row["id"], chat_id, str(content)),
+            )
+
     def append_message(self, chat_id: int, role: str, content: str, reasoning: str = "") -> None:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "INSERT INTO messages (chat_id, role, content, reasoning) VALUES (?, ?, ?, ?)",
                 (chat_id, role, content, reasoning),
             )
+            message_id = int(cursor.lastrowid)
+            if role == "assistant":
+                last_user = connection.execute(
+                    "SELECT MAX(id) FROM messages WHERE chat_id = ? AND role = 'user' AND id < ?",
+                    (chat_id, message_id),
+                ).fetchone()[0]
+                if last_user is not None:
+                    connection.execute(
+                        """
+                        UPDATE agent_runs SET assistant_message_id = ?
+                        WHERE id = (
+                            SELECT id FROM agent_runs
+                            WHERE chat_id = ? AND trigger_message_id = ? AND assistant_message_id IS NULL AND retrievable = 1
+                            ORDER BY id DESC LIMIT 1
+                        )
+                        """,
+                        (message_id, chat_id, last_user),
+                    )
+            self._bump_transcript_version(connection, chat_id)
+
+    @staticmethod
+    def _retire_suffix_runs(connection: sqlite3.Connection, chat_id: int, trigger: int | None) -> None:
+        # Keep audit history, but never re-index discarded or untraceable tool output.
+        connection.execute(
+            """UPDATE agent_runs SET retrievable = 0 WHERE chat_id = ?
+               AND (trigger_message_id IS NULL OR trigger_message_id >= ?)""",
+            (chat_id, trigger if trigger is not None else 0),
+        )
 
     def delete_messages_from(self, chat_id: int, message_id: int) -> bool:
-        """Delete a message and everything after it (used by rerun)."""
+        """Delete a message and everything after it (explicit truncation only)."""
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT id FROM messages WHERE id = ? AND chat_id = ?", (message_id, chat_id)
             ).fetchone()
             if row is None:
                 return False
+            last_user = connection.execute(
+                "SELECT MAX(id) FROM messages WHERE chat_id = ? AND role = 'user' AND id < ?",
+                (chat_id, message_id),
+            ).fetchone()[0]
             connection.execute(
                 "DELETE FROM messages WHERE chat_id = ? AND id >= ?", (chat_id, message_id)
             )
@@ -436,12 +545,122 @@ class Store:
                 "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
                 (chat_id, message_id),
             )
+            self._retire_suffix_runs(connection, chat_id, last_user)
+            self._sync_tool_result_fts(connection, chat_id, max_trigger_message_id=last_user)
+            self._bump_transcript_version(connection, chat_id)
         return True
+
+    def get_chat_version(self, chat_id: int) -> int | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT transcript_version FROM chats WHERE id = ?", (chat_id,)
+            ).fetchone()
+        return int(row["transcript_version"]) if row else None
+
+    def commit_rerun(
+        self,
+        chat_id: int,
+        expected_version: int,
+        from_message_id: int,
+        new_content: str,
+        new_reasoning: str,
+        *,
+        trigger_message_id: int,
+        run_id: int | None = None,
+    ) -> tuple[int, int]:
+        """Replace the discarded suffix in one version-checked transaction.
+
+        Returns (assistant_message_id, transcript_version). Raises
+        TranscriptConflictError when the transcript changed while generation ran.
+        """
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            version_row = connection.execute(
+                "SELECT transcript_version FROM chats WHERE id = ?", (chat_id,)
+            ).fetchone()
+            if version_row is None:
+                raise TranscriptConflictError(f"Chat {chat_id} not found")
+            current_version = int(version_row["transcript_version"])
+            target = connection.execute(
+                "SELECT id FROM messages WHERE chat_id = ? AND id = ?",
+                (chat_id, from_message_id),
+            ).fetchone()
+            if current_version != expected_version or target is None:
+                raise TranscriptConflictError(
+                    "Transcript changed while rerunning; reload the chat before retrying"
+                )
+            connection.execute(
+                "DELETE FROM messages WHERE chat_id = ? AND id >= ?",
+                (chat_id, from_message_id),
+            )
+            connection.execute(
+                "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
+                (chat_id, from_message_id),
+            )
+            connection.execute(
+                "DELETE FROM chat_summaries WHERE chat_id = ? AND last_message_id >= ?",
+                (chat_id, from_message_id),
+            )
+            cursor = connection.execute(
+                "INSERT INTO messages (chat_id, role, content, reasoning) VALUES (?, 'assistant', ?, ?)",
+                (chat_id, new_content, new_reasoning),
+            )
+            assistant_message_id = int(cursor.lastrowid)
+            connection.execute(
+                "INSERT INTO messages_fts (message_id, chat_id, content) VALUES (?, ?, ?)",
+                (assistant_message_id, chat_id, new_content),
+            )
+            self._retire_suffix_runs(connection, chat_id, trigger_message_id)
+            if run_id is not None:
+                connection.execute(
+                    "UPDATE agent_runs SET assistant_message_id = ?, retrievable = 1 WHERE id = ? AND chat_id = ?",
+                    (assistant_message_id, run_id, chat_id),
+                )
+            self._sync_tool_result_fts(
+                connection,
+                chat_id,
+                max_trigger_message_id=trigger_message_id,
+                include_run_ids=[run_id] if run_id is not None else [],
+            )
+            self._bump_transcript_version(connection, chat_id)
+            new_version = current_version + 1
+            connection.commit()
+            return assistant_message_id, new_version
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def get_run_for_assistant_message(self, chat_id: int, assistant_message_id: int) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM agent_runs WHERE chat_id = ? AND assistant_message_id = ? ORDER BY id DESC LIMIT 1",
+                (chat_id, assistant_message_id),
+            ).fetchone()
+        return self.get_run(int(row["id"])) if row else None
+
+    def get_tool_result_cutoff_event_id(self, chat_id: int, max_trigger_message_id: int) -> int:
+        """Largest tool_result event id belonging to the kept prefix of a rerun."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT MAX(events.id) FROM agent_events AS events
+                JOIN agent_runs AS runs ON runs.id = events.run_id
+                WHERE runs.chat_id = ? AND events.kind = 'tool_result'
+                  AND runs.retrievable = 1 AND runs.trigger_message_id IS NOT NULL
+                  AND runs.trigger_message_id < ?
+                """,
+                (chat_id, max_trigger_message_id),
+            ).fetchone()
+        return int(row[0] or 0)
 
     def get_chat(self, chat_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:
             chat = connection.execute(
-                "SELECT id, title, project_id, skills_json FROM chats WHERE id = ?", (chat_id,)
+                "SELECT id, title, project_id, skills_json, transcript_version FROM chats WHERE id = ?",
+                (chat_id,),
             ).fetchone()
             if chat is None:
                 return None
@@ -458,6 +677,7 @@ class Store:
             "title": chat["title"],
             "project_id": chat["project_id"],
             "skills": json.loads(chat["skills_json"] or "[]"),
+            "transcript_version": int(chat["transcript_version"]),
             "attachments": [
                 {
                     "id": row["id"],
@@ -581,7 +801,7 @@ class Store:
     def list_chats(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, title, project_id, skills_json FROM chats ORDER BY id"
+                "SELECT id, title, project_id, skills_json, transcript_version FROM chats ORDER BY id"
             ).fetchall()
         return [
             {
@@ -589,6 +809,7 @@ class Store:
                 "title": row["title"],
                 "project_id": row["project_id"],
                 "skills": json.loads(row["skills_json"] or "[]"),
+                "transcript_version": int(row["transcript_version"]),
             }
             for row in rows
         ]
@@ -648,14 +869,7 @@ class Store:
 
     def sync_message_fts(self, chat_id: int) -> None:
         with self._connect() as connection:
-            connection.execute("DELETE FROM messages_fts WHERE chat_id = ?", (chat_id,))
-            connection.execute(
-                """
-                INSERT INTO messages_fts (message_id, chat_id, content)
-                SELECT id, chat_id, content FROM messages WHERE chat_id = ?
-                """,
-                (chat_id,),
-            )
+            self._sync_message_fts(connection, chat_id)
 
     def attachment_chunk_hashes(self, chat_id: int, attachment_id: int) -> dict[str, str]:
         with self._connect() as connection:
@@ -753,30 +967,20 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def sync_tool_result_fts(self, chat_id: int) -> None:
+    def sync_tool_result_fts(
+        self,
+        chat_id: int,
+        *,
+        max_trigger_message_id: int | None = None,
+        include_run_ids: Iterable[int] = (),
+    ) -> None:
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT events.id, events.payload_json
-                FROM agent_events AS events
-                JOIN agent_runs AS runs ON runs.id = events.run_id
-                WHERE runs.chat_id = ? AND events.kind = 'tool_result'
-                ORDER BY events.id
-                """,
-                (chat_id,),
-            ).fetchall()
-            connection.execute("DELETE FROM tool_results_fts WHERE chat_id = ?", (chat_id,))
-            for row in rows:
-                payload = json.loads(row["payload_json"] or "{}")
-                content = (
-                    payload.get("content")
-                    or payload.get("content_preview")
-                    or json.dumps(payload, sort_keys=True)
-                )
-                connection.execute(
-                    "INSERT INTO tool_results_fts (event_id, chat_id, content) VALUES (?, ?, ?)",
-                    (row["id"], chat_id, str(content)),
-                )
+            self._sync_tool_result_fts(
+                connection,
+                chat_id,
+                max_trigger_message_id=max_trigger_message_id,
+                include_run_ids=include_run_ids,
+            )
 
     # ------------------------------------------------------------- agent runs
 
@@ -791,16 +995,25 @@ class Store:
             "ended_at": row["ended_at"],
             "final_text": row["final_text"],
             "error": row["error"],
+            "trigger_message_id": row["trigger_message_id"] if "trigger_message_id" in row.keys() else None,
+            "assistant_message_id": row["assistant_message_id"] if "assistant_message_id" in row.keys() else None,
         }
 
-    def create_run(self, chat_id: int | None, budget: dict[str, Any]) -> int:
+    def create_run(
+        self,
+        chat_id: int | None,
+        budget: dict[str, Any],
+        *,
+        trigger_message_id: int | None = None,
+        retrievable: bool = True,
+    ) -> int:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO agent_runs (chat_id, status, budget_json, started_at)
-                VALUES (?, 'running', ?, ?)
+                INSERT INTO agent_runs (chat_id, status, budget_json, started_at, trigger_message_id, retrievable)
+                VALUES (?, 'running', ?, ?, ?, ?)
                 """,
-                (chat_id, json.dumps(budget), utc_now()),
+                (chat_id, json.dumps(budget), utc_now(), trigger_message_id, int(retrievable)),
             )
             return int(cursor.lastrowid)
 

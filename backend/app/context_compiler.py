@@ -105,6 +105,7 @@ def _dialogue(
     chat_id: int | None,
     user_message: str,
     history: list[dict[str, Any]],
+    prefix_max_message_id: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int | None]:
     if chat_id is None:
         return [dict(message) for message in history], None, None
@@ -112,6 +113,20 @@ def _dialogue(
     if chat is None:
         raise KeyError(f"Chat {chat_id} not found")
     stored = chat["messages"]
+    excluded_id = None
+    if prefix_max_message_id is not None:
+        stored = [message for message in stored if int(message["id"]) < prefix_max_message_id]
+        # The last stored message in a rerun prefix is the user prompt being
+        # regenerated; supply it as the current message, never as history.
+        if stored and stored[-1].get("role") == "user" and stored[-1].get("content") == user_message:
+            excluded_id = int(stored[-1]["id"])
+        dialogue = [
+            dict(message)
+            for message in stored
+            if message.get("role") in {"user", "assistant"}
+            and int(message["id"]) != excluded_id
+        ]
+        return dialogue, {**chat, "messages": stored}, excluded_id
     if not stored:
         return [dict(message) for message in history], chat, None
     excluded_id = None
@@ -197,15 +212,20 @@ def compile_context(
     inference: Any = None,
     allow_compaction: bool = True,
     tools_enabled: bool | None = None,
+    prefix_max_message_id: int | None = None,
+    max_tool_result_event_id: int | None = None,
+    sync_fts: bool = True,
 ) -> CompiledContext:
     provider_status = provider_status or {}
     provider = inference or provider_status
     n_ctx = _n_ctx(provider_status, loaded_n_ctx, payload)
     budget = int(n_ctx * 0.75)
-    dialogue, chat, excluded_message_id = _dialogue(store, chat_id, user_message, history)
+    dialogue, chat, excluded_message_id = _dialogue(
+        store, chat_id, user_message, history, prefix_max_message_id
+    )
 
     summary_updated = False
-    if chat_id is not None and allow_compaction:
+    if chat_id is not None and allow_compaction and prefix_max_message_id is None:
         compaction = compact_chat(
             store,
             {
@@ -220,9 +240,12 @@ def compile_context(
         summary_updated = bool(compaction.get("summary_updated"))
 
     if chat_id is not None:
-        ensure_indexed(store, chat_id)
+        ensure_indexed(store, chat_id, sync_fts=sync_fts)
     attachments = list((chat or {}).get("attachments") or [])
     summary = store.get_active_summary(chat_id) if chat_id is not None else None
+    if summary is not None and prefix_max_message_id is not None:
+        if int(summary["last_message_id"]) >= prefix_max_message_id:
+            summary = None
 
     if tools_enabled is None:
         requested_tools = getattr(payload, "use_tools", None)
@@ -252,6 +275,8 @@ def compile_context(
                 "chunks": 4,
                 "tool_results": 4,
                 "exclude_message_ids": tail_ids,
+                "max_message_id": prefix_max_message_id,
+                "max_event_id": max_tool_result_event_id,
             },
         )
         retrieval_budget = min(int(budget * 0.15), 2500)
@@ -260,7 +285,7 @@ def compile_context(
             for item in found[kind]:
                 if kind == "messages":
                     stored_message = next(
-                        (message for message in (chat or {}).get("messages", []) if int(message["id"]) == int(item["message_id"])),
+                        (message for message in dialogue if int(message["id"]) == int(item["message_id"])),
                         None,
                     )
                     item = {**item, "role": (stored_message or {}).get("role", "message")}

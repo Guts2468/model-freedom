@@ -157,6 +157,7 @@ export interface ChatSession {
   title: string;
   project_id?: number | null;
   skills?: string[];
+  transcript_version?: number;
   attachments?: ChatAttachment[];
   messages: ChatMessage[];
 }

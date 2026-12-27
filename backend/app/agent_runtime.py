@@ -78,6 +78,7 @@ def run_tool_loop(
     chat_id: int | None,
     budget: AgentBudget | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    execute_tool_fn: Callable[[str, Any, list[str]], str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run tool rounds, yield SSE events, and return a result via StopIteration."""
     budget = budget or AgentBudget()
@@ -226,7 +227,7 @@ def run_tool_loop(
                     )
                     result = f"Tool call blocked by hook: {reason}"
                 else:
-                    result = execute_tool(name, arguments, roots)
+                    result = (execute_tool_fn or execute_tool)(name, arguments, roots)
                     after = run_event(
                         hooks,
                         "tool_after",
@@ -253,6 +254,7 @@ def run_tool_loop(
                     "id": call_id,
                     "name": name,
                     "content_preview": result[:400],
+                    "content": result,
                 }
             }
 

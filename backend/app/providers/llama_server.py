@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import ctypes
 import json
+import os
+import queue
+import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -20,15 +26,85 @@ def default_port_checker(host: str, port: int) -> bool:
     return True
 
 
-def default_runner(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+_PARENT_DEATH_WRAPPER = r"""
+import ctypes, os, signal, sys
+parent = int(sys.argv[1])
+if sys.platform == "linux":
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)
+    except Exception:
+        pass
+    if os.getppid() != parent:
+        os._exit(128 + int(signal.SIGTERM))
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+class _OwnedChildSpawner:
+    """Spawn owned children from one long-lived thread.
+
+    Linux PR_SET_PDEATHSIG is delivered when the creating *thread* exits, so
+    children must not be started from FastAPI worker threads.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="owned-child-spawner",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def spawn(self, command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        self._queue.put((command, log_path, done, box))
+        if not done.wait(timeout=30):
+            raise RuntimeError("Timed out starting owned inference child")
+        if "error" in box:
+            raise box["error"]
+        return box["proc"]
+
+    def _run(self) -> None:
+        while True:
+            command, log_path, done, box = self._queue.get()
+            try:
+                box["proc"] = _spawn_owned_child(command, log_path)
+            except Exception as error:  # noqa: BLE001
+                box["error"] = error
+            done.set()
+
+
+_SPAWNER = _OwnedChildSpawner()
+
+
+def _spawn_owned_child(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_handle = log_path.open("ab")
-    return subprocess.Popen(
-        command,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    wrapped = command
+    kwargs: dict[str, Any] = {
+        "stdout": log_handle,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+        if sys.platform == "linux":
+            frozen = getattr(sys, "frozen", False)
+            interpreter = "/usr/bin/python3" if frozen else sys.executable
+            if not frozen or os.access(interpreter, os.X_OK):
+                wrapped = [interpreter, "-I", "-S", "-c", _PARENT_DEATH_WRAPPER, str(os.getpid()), *command]
+    elif os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        return subprocess.Popen(wrapped, **kwargs)
+    finally:
+        log_handle.close()
+
+
+def default_runner(command: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+    return _SPAWNER.spawn(command, log_path)
 
 
 class LlamaServerProvider:
@@ -128,11 +204,21 @@ class LlamaServerProvider:
         if process is None:
             return
         if process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=5)
+                process.terminate()
             except Exception:
-                process.kill()
+                pass
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=1)
+                except Exception:
+                    pass
 
     def list_adapters(self) -> list[dict[str, Any]]:
         response = self.http.get(self._url("/lora-adapters"), timeout=5.0)
