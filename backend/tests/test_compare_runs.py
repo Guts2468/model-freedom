@@ -317,6 +317,8 @@ def test_offline_rejects_explicit_non_list_phase(compare_runs, tmp_path: Path, p
         {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": "not-a-list"},
         {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": [""]},
         {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": [1]},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": ["# only a comment"]},
+        {"id": "bad", "kind": "code", "prompt": "Write code", "expected_contains": ["return 1", "# also only comment"]},
         {"id": "bad", "kind": "retrieval", "prompt": "Find file"},
         {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": ""},
         {"id": "bad", "kind": "retrieval", "prompt": "Find file", "relevant_file": "notes/a.txt"},
@@ -391,6 +393,60 @@ def test_code_normalization_is_comment_aware_and_preserves_strings(compare_runs)
         compare_runs._normalize_code("s = 'it\\'s  # kept' # comment")
         == "s = 'it\\'s  # kept'"
     )
+    assert (
+        compare_runs._normalize_code('answer = f"{d["#  keep"]}"')
+        == 'answer = f"{d["#  keep"]}"'
+    )
+
+
+
+
+def test_code_scoring_preserves_hash_inside_fstring_literals(compare_runs) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ['answer = f"{d["#  keep"]}"'],
+    }
+    passing = compare_runs.score_task(task, 'answer = f"{d["#  keep"]}"\n')
+    failing = compare_runs.score_task(task, 'answer = f"{d["# keep"]}"\n')
+    assert passing["passed"] is True
+    assert failing["passed"] is False
+
+
+def test_phase_items_explicit_false_warmup_is_rejected_not_omitted(compare_runs) -> None:
+    with pytest.raises(compare_runs.CompareRunsError, match="warmup must be a list"):
+        compare_runs._phase_items({"warmup": False}, "warmup")
+
+
+def test_status_snapshot_differs_when_enabled_adapter_path_changes(compare_runs) -> None:
+    def status(adapter_path: str) -> dict:
+        return {
+            "loaded": True,
+            "model_path": "fixture.gguf",
+            "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0},
+            "adapters": [
+                {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": adapter_path},
+            ],
+        }
+
+    before = compare_runs._status_snapshot(status("/loras/a.gguf"))
+    after = compare_runs._status_snapshot(status("/loras/b.gguf"))
+    assert before["adapter_scales"][0]["path"] == "/loras/a.gguf"
+    assert after["adapter_scales"][0]["path"] == "/loras/b.gguf"
+    assert before != after
+
+
+@pytest.mark.parametrize("output", ["def broken(\n", "if x:\n    return 1\n  return 2"])
+def test_code_scoring_rejects_malformed_python_output(compare_runs, output) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ["return 1"],
+    }
+    result = compare_runs.score_task(task, output)
+    assert result["passed"] is False
+    assert "invalid Python for normalization" in (result["failure"] or "")
 
 
 def test_code_scoring_handles_quoted_hash_and_apostrophes_in_comments(compare_runs) -> None:

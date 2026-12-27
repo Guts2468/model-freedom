@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import io
 import ipaddress
 import json
 import math
 import sys
 import time
+import tokenize
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -395,64 +397,25 @@ def _json_exact_equal(actual: Any, expected: Any) -> bool:
 
 
 def _normalize_code(text: str) -> str:
-    """Collapse unquoted whitespace while preserving quoted literal contents."""
-    return _collapse_unquoted_whitespace(_strip_fences(text)).strip()
-
-
-def _collapse_unquoted_whitespace(text: str) -> str:
-    """Collapse whitespace outside Python strings and strip comments.
-
-    This is a small lexical pass only: string literals (including quoted ``#``
-    and escaped quotes) keep their exact contents, comments run from an
-    unquoted ``#`` to the end of the line (so apostrophes in comments are
-    ignored), and generated code is never executed.
-    """
+    """Collapse gaps between Python tokens, keeping literal spelling intact."""
     out: list[str] = []
-    index = 0
-    length = len(text)
-    pending_space = False
-    while index < length:
-        char = text[index]
-        if char == "#":
-            while index < length and text[index] not in "\r\n":
-                index += 1
-            continue
-        if char in "\"'":
-            backslashes = 0
-            cursor = index - 1
-            while cursor >= 0 and text[cursor] == "\\":
-                backslashes += 1
-                cursor -= 1
-            if backslashes % 2 == 0:
-                if pending_space and out:
-                    out.append(" ")
-                pending_space = False
-                quote = char
-                triple = text.startswith(quote * 3, index)
-                closer = quote * 3 if triple else quote
-                out.append(closer)
-                index += len(closer)
-                while index < length:
-                    if text[index] == "\\" and index + 1 < length:
-                        out.append(text[index : index + 2])
-                        index += 2
-                        continue
-                    if text.startswith(closer, index):
-                        out.append(closer)
-                        index += len(closer)
-                        break
-                    out.append(text[index])
-                    index += 1
+    previous_end = None
+    ignored = {
+        tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT,
+        tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER,
+    }
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(_strip_fences(text)).readline):
+            if token.type in ignored:
                 continue
-        if char.isspace():
-            pending_space = True
-            index += 1
-            continue
-        if pending_space and out:
-            out.append(" ")
-        pending_space = False
-        out.append(char)
-        index += 1
+            if token.type == tokenize.ERRORTOKEN:
+                raise CompareRunsError(f"invalid Python for normalization: {token.string!r}")
+            if previous_end is not None and token.start != previous_end:
+                out.append(" ")
+            out.append(token.string)
+            previous_end = token.end
+    except (tokenize.TokenError, SyntaxError) as error:
+        raise CompareRunsError(f"invalid Python for normalization: {error}") from error
     return "".join(out)
 
 
@@ -477,10 +440,26 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
             if not _json_exact_equal(parsed, task.get("expected")):
                 reasons.append("JSON did not match the expected value")
     elif kind == "code":
-        normalized = _normalize_code(text)
-        for snippet in task.get("expected_contains") or []:
-            if _normalize_code(str(snippet)) not in normalized:
-                reasons.append(f"missing code snippet: {snippet}")
+        try:
+            normalized = _normalize_code(text)
+        except CompareRunsError as error:
+            reasons.append(str(error))
+        else:
+            for snippet in task.get("expected_contains") or []:
+                snippet_text = str(snippet)
+                try:
+                    normalized_snippet = _normalize_code(snippet_text)
+                except CompareRunsError as error:
+                    reasons.append(
+                        f"invalid expected code snippet {snippet_text!r}: {error}"
+                    )
+                    continue
+                if not normalized_snippet:
+                    reasons.append(
+                        f"vacuous expected code snippet after normalization: {snippet_text!r}"
+                    )
+                elif normalized_snippet not in normalized:
+                    reasons.append(f"missing code snippet: {snippet}")
     elif kind == "retrieval":
         relevant = str(task.get("relevant_file") or "")
         if relevant and relevant not in text:
@@ -555,6 +534,19 @@ def _validate_string_list_field(
     return value
 
 
+def _validate_code_expected_snippet(snippet: str, task_id: str, path: Path) -> None:
+    try:
+        normalized = _normalize_code(snippet)
+    except CompareRunsError as error:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} expected_contains is not valid Python: {error}"
+        ) from error
+    if not normalized:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} expected_contains must not be comment-only or vacuous after normalization"
+        )
+
+
 def _validate_task_fields(task: dict[str, Any], task_id: str, path: Path) -> None:
     kind = task["kind"]
     if kind == "exact_json":
@@ -563,7 +555,9 @@ def _validate_task_fields(task: dict[str, Any], task_id: str, path: Path) -> Non
                 f"Invalid task schema in {path}: task {task_id} requires an expected value"
             )
     elif kind == "code":
-        _validate_string_list_field(task, "expected_contains", task_id, path)
+        snippets = _validate_string_list_field(task, "expected_contains", task_id, path)
+        for snippet in snippets:
+            _validate_code_expected_snippet(snippet, task_id, path)
     elif kind == "retrieval":
         relevant = task.get("relevant_file")
         if not isinstance(relevant, str) or not relevant.strip():
