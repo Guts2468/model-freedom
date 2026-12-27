@@ -129,7 +129,12 @@ _MAX_FOLDER_SCAN_DEPTH = 4
 
 
 def is_split_gguf_name(name: str) -> bool:
-    return _SHARD_GGUF.fullmatch(name) is not None
+    match = _SHARD_GGUF.fullmatch(name)
+    if match is None:
+        return False
+    part = int(match.group("part"))
+    total = int(match.group("total"))
+    return not (part == 1 and total == 1)
 
 
 def _iter_folder_files(folder: Path) -> list[Path]:
@@ -361,10 +366,8 @@ def create_core_router(store: Store) -> APIRouter:
         for model in models:
             path = Path(str(model["path"]))
             model["exists"] = path.exists()
-            split_count = (model.get("metadata") or {}).get("split.count")
-            if is_split_gguf_name(path.name) or (
-                isinstance(split_count, int) and split_count > 1
-            ):
+            metadata = model.get("metadata") or {}
+            if is_split_gguf_name(path.name) or metadata.get("split.count", 1) != 1:
                 # First-shard size is only a fraction of the model; never report
                 # a fit verdict from it without aggregating verified shards.
                 model["fit"] = "unknown"

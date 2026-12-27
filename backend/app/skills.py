@@ -15,7 +15,9 @@ FRONTMATTER_PROBE_BYTES = 4096
 MAX_SKILL_BYTES = 1_000_000
 
 
-def _read_bounded(path: Path, max_bytes: int, *, reject_oversize: bool) -> bytes | None:
+def _read_bounded(
+    path: Path, max_bytes: int, *, reject_oversize: bool, propagate_oserror: bool = False
+) -> bytes | None:
     """Read a regular, non-symlink file without consuming more than the bound.
 
     The size and file type are checked on an open descriptor (and matched
@@ -25,6 +27,8 @@ def _read_bounded(path: Path, max_bytes: int, *, reject_oversize: bool) -> bytes
     try:
         expected = os.lstat(path)
     except OSError:
+        if propagate_oserror:
+            raise
         return None
     if not stat.S_ISREG(expected.st_mode):
         return None
@@ -52,6 +56,8 @@ def _read_bounded(path: Path, max_bytes: int, *, reject_oversize: bool) -> bytes
             return None
         return data
     except OSError:
+        if propagate_oserror:
+            raise
         return None
     finally:
         if fd is not None:
@@ -70,8 +76,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -142,32 +148,35 @@ def save_skill(
     if not VALID_ID.match(skill_id):
         raise ValueError("Skill id must be letters, digits, dot, dash or underscore")
     skills_dir.mkdir(parents=True, exist_ok=True)
-    frontmatter = f"---\nname: {name}\ndescription: {description}\n---\n\n"
     flat_path = skills_dir / f"{skill_id}.md"
     folder = skills_dir / skill_id
     folder_skill = folder / "SKILL.md"
-    target = flat_path
-    try:
-        folder_info = os.lstat(folder)
-    except FileNotFoundError:
-        folder_info = None
-    if folder_info is not None and stat.S_ISLNK(folder_info.st_mode):
-        raise ValueError(f"Skill directory is a symlink: {folder}")
-    if folder_info is not None and stat.S_ISDIR(folder_info.st_mode):
-        try:
-            skill_info = os.lstat(folder_skill)
-        except FileNotFoundError:
-            skill_info = None
-        if skill_info is not None:
-            if stat.S_ISDIR(skill_info.st_mode):
-                raise ValueError(f"Skill file path is a directory: {folder_skill}")
-            target = folder_skill
-    # Existing flat records take precedence in load_skill, including duplicates.
-    if not flat_path.is_symlink() and flat_path.is_file():
-        target = flat_path
-    text = frontmatter + content.strip() + "\n"
-    if len(text.encode("utf-8")) > MAX_SKILL_BYTES:
+    if any(len(field) > MAX_SKILL_BYTES for field in (content, name, description)):
         raise ValueError(f"Skill exceeds {MAX_SKILL_BYTES} bytes including metadata")
+    body = content.strip() + "\n"
+    frontmatter = f"---\nname: {name}\ndescription: {description}\n---\n\n"
+    if len(frontmatter.encode("utf-8")) + len(body.encode("utf-8")) > MAX_SKILL_BYTES:
+        raise ValueError(f"Skill exceeds {MAX_SKILL_BYTES} bytes including metadata")
+    target = flat_path
+    if not flat_path.is_symlink() and flat_path.is_file():
+        pass
+    else:
+        try:
+            folder_info = os.lstat(folder)
+        except FileNotFoundError:
+            folder_info = None
+        if folder_info is not None and stat.S_ISLNK(folder_info.st_mode):
+            raise ValueError(f"Skill directory is a symlink: {folder}")
+        if folder_info is not None and stat.S_ISDIR(folder_info.st_mode):
+            try:
+                skill_info = os.lstat(folder_skill)
+            except FileNotFoundError:
+                skill_info = None
+            if skill_info is not None:
+                if stat.S_ISDIR(skill_info.st_mode):
+                    raise ValueError(f"Skill file path is a directory: {folder_skill}")
+                target = folder_skill
+    text = frontmatter + body
     _atomic_write_text(target, text)
     return _skill_from_file(target, skill_id) or {"id": skill_id, "name": name, "description": description}
 
@@ -192,8 +201,12 @@ def seed_builtin_skills(skills_dir: Path, builtin_dir: Path) -> None:
         return
     skills_dir.mkdir(parents=True, exist_ok=True)
     for source in sorted(builtin_dir.glob("*.md")):
+        skill_id = source.stem
+        if load_skill(skills_dir, skill_id) is not None:
+            continue
         target = skills_dir / source.name
-        if os.path.lexists(target) or os.path.lexists(skills_dir / source.stem):
+        folder_skill = skills_dir / skill_id / "SKILL.md"
+        if os.path.lexists(target) or os.path.lexists(folder_skill):
             continue
         data = _read_bounded(source, MAX_SKILL_BYTES, reject_oversize=True)
         if data is not None:
@@ -248,7 +261,9 @@ def _import_candidate(path: Path) -> tuple[str, str, str, str] | None:
     """Return (skill_id, name, description, content) for a candidate file."""
     if path.is_symlink() or not path.is_file():
         return None
-    data = _read_bounded(path, MAX_SKILL_BYTES, reject_oversize=True)
+    data = _read_bounded(
+        path, MAX_SKILL_BYTES, reject_oversize=True, propagate_oserror=True
+    )
     if data is None:
         return None
     text = data.decode("utf-8", errors="replace")
@@ -297,7 +312,11 @@ def import_skills_from_dir(
     errors: list[str] = []
     seen: set[str] = set()
     for path in discover_skill_files(source):
-        candidate = _import_candidate(path)
+        try:
+            candidate = _import_candidate(path)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
         if candidate is None:
             errors.append(str(path))
             continue

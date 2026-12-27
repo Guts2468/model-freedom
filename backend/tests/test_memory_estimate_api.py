@@ -407,3 +407,25 @@ def test_first_shard_is_not_the_entire_model(tmp_path: Path, monkeypatch) -> Non
     }).json()
     assert result["status"] == "unknown"
     assert "shard" in result["reasons"][0]
+
+def test_singleton_shard_suffix_returns_advisory(tmp_path: Path, monkeypatch) -> None:
+    """A lone -00001-of-00001.gguf file is not a multi-shard split."""
+    app = make_app(tmp_path)
+    client = TestClient(app)
+    model = tmp_path / "tiny-00001-of-00001.gguf"
+    write_gguf_kv(model, _dense_llama_items())
+    path = register_model(client, model)
+    enable_estimate_settings(app)
+    stub_vram(monkeypatch)
+
+    response = client.post(
+        "/api/models/memory-estimate",
+        json={"model_path": path, "n_ctx": 8, "n_gpu_layers": -1},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert_contract(payload)
+    assert payload["status"] == "advisory_within_reported_budget"
+    assert not any("shard" in reason.lower() for reason in payload["reasons"])
+    assert payload["advisory_headroom_bytes"] is not None

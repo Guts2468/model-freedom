@@ -94,7 +94,11 @@ def estimate_discovered_model(
     if not metadata:
         reasons.append("malformed or unreadable GGUF header")
         return _unknown(reasons)
-    if re.search(r"-\d{5}-of-\d{5}\.gguf$", confined.name, re.I) or metadata.get("split.count", 1) != 1:
+    shard = re.search(r"-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$", confined.name, re.I)
+    name_is_split = shard is not None and not (
+        int(shard.group("part")) == 1 and int(shard.group("total")) == 1
+    )
+    if name_is_split or metadata.get("split.count", 1) != 1:
         return _unknown(["Split GGUF estimates require the size of every shard."])
     metadata = dict(metadata)
     metadata["file_size_bytes"] = int(stat.st_size)

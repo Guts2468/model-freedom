@@ -260,3 +260,35 @@ def test_link_cannot_supply_missing_shard(tmp_path: Path) -> None:
     response = client.post("/api/models/register", json={"path": str(folder)})
     assert response.status_code == 422
     _assert_no_partial_registration(client)
+
+def test_singleton_shard_suffix_is_not_split(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.routers.core import is_split_gguf_name
+
+    assert not is_split_gguf_name("dense-00001-of-00001.gguf")
+    model = tmp_path / "dense-00001-of-00001.gguf"
+    _write_dense_gguf(model)
+    client = _client(tmp_path)
+    assert client.post("/api/models/register", json={"path": str(model)}).status_code == 200
+
+    models = client.get("/api/models").json()
+    assert len(models) == 1
+    assert models[0]["fit"] != "unknown"
+
+    monkeypatch.setattr(
+        "app.routers.core.device_status",
+        lambda: {"ram": {"total_bytes": 1 << 40, "available_bytes": 1 << 40}, "vram": {}},
+    )
+    models = client.get("/api/models").json()
+    assert models[0]["fit"] != "unknown"
+
+
+
+def test_invalid_singleton_shard_part_is_rejected(tmp_path: Path) -> None:
+    folder = tmp_path / "models"
+    _write(folder / "dense-00002-of-00001.gguf")
+    client = _client(tmp_path)
+
+    response = client.post("/api/models/register", json={"path": str(folder)})
+
+    assert response.status_code == 422, response.text
+    _assert_no_partial_registration(client)
