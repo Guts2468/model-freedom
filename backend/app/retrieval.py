@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from app.attachments import MAX_FILE_BYTES, _folder_files, _readable_file
+from app.attachments import _folder_files, _read_attachment
 from app.compaction import RECENT_TAIL_MESSAGES
 from app.store import Store
 
@@ -18,15 +18,10 @@ CHUNK_OVERLAP = 300
 
 
 def _read_text_file(path: Path, root: Path | None = None) -> tuple[str, str] | None:
-    if not _readable_file(path, root):
+    loaded = _read_attachment(path, root)
+    if loaded is None:
         return None
-    try:
-        file_stat = path.stat()
-        if file_stat.st_size > MAX_FILE_BYTES:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
+    data, file_stat = loaded
     if not data or b"\x00" in data[:4096]:
         return None
     digest = hashlib.sha256()

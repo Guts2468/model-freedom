@@ -189,7 +189,8 @@ def test_broken_links_and_special_files_are_skipped(tmp_path: Path):
     folder = tmp_path / "repo"
     folder.mkdir()
     (folder / "broken.txt").symlink_to(tmp_path / "missing.txt")
-    os.mkfifo(folder / "pipe.fifo")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(folder / "pipe.fifo")
     safe = folder / "safe.txt"
     safe.write_text("brokenlinksafe", encoding="utf-8")
     store = Store(tmp_path / "mf.db")

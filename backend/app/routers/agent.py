@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app import hooks as hook_lib
 from app import skills as skill_lib
+from app.file_tools import is_within_roots
 from app.store import Store
 
 
@@ -74,7 +75,10 @@ def create_agent_router(store: Store, skills_dir: Path) -> APIRouter:
             raise HTTPException(status_code=400, detail="Project folder path must be absolute")
         if not candidate.exists() or not candidate.is_dir():
             raise HTTPException(status_code=400, detail=f"Project folder not found: {candidate}")
-        return str(candidate.resolve())
+        resolved = candidate.resolve()
+        if not is_within_roots(resolved, store.list_scan_roots()):
+            raise HTTPException(status_code=403, detail="Choose a folder inside a scan root configured in Settings.")
+        return str(resolved)
 
     @router.get("/projects")
     def list_projects() -> list[dict[str, Any]]:
@@ -83,20 +87,15 @@ def create_agent_router(store: Store, skills_dir: Path) -> APIRouter:
     @router.post("/projects", status_code=status.HTTP_201_CREATED)
     def create_project(payload: ProjectCreate) -> dict[str, Any]:
         path = _resolve_project_path(payload.path)
-        project = store.create_project(payload.name.strip(), payload.description.strip(), path)
-        if path:
-            # A folder-backed project should be readable in the Library browser,
-            # which stays confined to scan roots.
-            store.add_scan_root(path)
-        return project
+        return store.create_project(payload.name.strip(), payload.description.strip(), path)
 
     @router.patch("/projects/{project_id}")
     def update_project(project_id: int, payload: ProjectUpdate) -> dict[str, Any]:
+        if store.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
         fields = payload.model_dump(exclude_unset=True)
         if fields.get("path") is not None:
             fields["path"] = _resolve_project_path(str(fields["path"]))
-            if fields["path"]:
-                store.add_scan_root(fields["path"])
         updated = store.update_project(project_id, fields)
         if updated is None:
             raise HTTPException(status_code=404, detail="Project not found")

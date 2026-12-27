@@ -47,7 +47,7 @@ class ProfilePayload(BaseModel):
     description: str = Field(default="", max_length=500)
     icon: str = Field(default="", max_length=16)
     skills: list[str] = Field(default_factory=list)
-    temperature: float | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     parameters: InferenceParameters = Field(default_factory=InferenceParameters)
     loras: list[LoraAdapter] = Field(default_factory=list)
 
@@ -69,9 +69,9 @@ def create_profiles_router(store: Store) -> APIRouter:
 
     @router.patch("/{profile_id}", response_model=dict[str, Any])
     def update_profile(profile_id: int, payload: ProfilePayload) -> dict[str, Any]:
-        fields = payload.model_dump()
+        fields = payload.model_dump(exclude_unset=True)
         if payload.temperature is not None:
-            fields["parameters"] = {**fields["parameters"], "temperature": payload.temperature}
+            fields["parameters"] = {**fields.get("parameters", {}), "temperature": payload.temperature}
         fields.pop("temperature", None)
         updated = store.update_profile(profile_id, fields)
         if updated is None:

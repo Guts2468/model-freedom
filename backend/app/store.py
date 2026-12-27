@@ -384,6 +384,8 @@ class Store:
         if existing is None:
             return None
         merged = {**existing, **config}
+        if "parameters" in config:
+            merged["parameters"] = {**(existing.get("parameters") or {}), **config["parameters"]}
         merged.pop("id", None)
         with self._connect() as connection:
             connection.execute(
@@ -425,6 +427,10 @@ class Store:
                 return False
             connection.execute(
                 "DELETE FROM messages WHERE chat_id = ? AND id >= ?", (chat_id, message_id)
+            )
+            connection.execute(
+                "DELETE FROM chat_summaries WHERE chat_id = ? AND last_message_id >= ?",
+                (chat_id, message_id),
             )
             connection.execute(
                 "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
@@ -618,7 +624,7 @@ class Store:
     def import_chat(self, exported: dict[str, Any]) -> int:
         chat_id = self.create_chat({"title": exported.get("title", "Imported chat")})
         for message in exported.get("messages", []):
-            self.append_message(chat_id, message["role"], message["content"])
+            self.append_message(chat_id, message["role"], message["content"], message.get("reasoning") or "")
         return chat_id
 
     def delete_chat(self, chat_id: int) -> bool:

@@ -10,7 +10,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **File System Access**: Read/write local files for RAG and computer use
 - **Chat Interface**: Streaming chat with loaded model
 - **Sidebar & layout**: Adjustable sidebar width, chat-list text scale, and show/hide for Projects, Recents, and individual sidebar tabs (persisted locally)
-- **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (new chats seed that folder into context)
+- **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (choose a folder inside a scan root configured in Settings. New chats seed that folder into context)
 - **Models & Library**: The Models tab selects/configures/loads models; the Library tab is the local file browser/editor
 - **Composer + menu**: The chat composer `+` menu attaches files, folders, links/paths, skills, and LoRA adapters with per-adapter strength (scale) controls; assistant replies can be copied or rerun
 - **File tools**: Enabled once from the sidebar (or Settings) and then on automatically for every chat; the tools prompt names the allowed scan roots and the OS so the model stops guessing foreign paths

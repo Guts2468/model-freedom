@@ -92,6 +92,7 @@ await check('skips active adapters, non-GGUF, projectors, stale records and unkn
   assert.match(advisorySkipReason(eligibility({ model: { ...model, format: 'safetensors' } })) || '', /GGUF/i);
   assert.match(advisorySkipReason(eligibility({ model: { ...model, exists: false } })) || '', /no longer present/i);
   assert.match(advisorySkipReason(eligibility({ model: { ...model, name: 'mmproj-model.gguf' } })) || '', /GGUF/i);
+  assert.equal(modelKind({ ...model, name: 'exploration.gguf' }), 'model');
   assert.equal(modelKind({ ...model, name: 'model-00001-of-00002.gguf' }), 'model');
   assert.equal(modelKind({ ...model, name: 'model-00002-of-00002.gguf' }), 'extra-shard');
   assert.match(advisorySkipReason(eligibility({ nCtx: null })) || '', /n_ctx/i);
@@ -607,7 +608,7 @@ await check('UI wiring matches load path, explains assumptions and resident mode
   assert.ok(/refreshKey=\{advisoryRefreshKey\}/.test(app));
   assert.ok(/onSettingsChanged=\{refreshRuntime\}/.test(app));
   assert.ok(/bumpAdvisory\(\);/.test(app), 'refresh is bumped on settings and inference status changes');
-  assert.ok(/bumpAdvisory\(\);[\s\S]*bumpAdvisory\(\);[\s\S]*bumpAdvisory\(\);/, 'settings, load and unload bump refresh');
+  assert.ok(/bumpAdvisory\(\);[\s\S]*bumpAdvisory\(\);[\s\S]*bumpAdvisory\(\);/.test(app), 'settings, load and unload bump refresh');
 
   const settingsPanel = readFileSync('src/components/SettingsPanel.tsx', 'utf8');
   assert.ok(/Advisory assumptions only/.test(settingsPanel));

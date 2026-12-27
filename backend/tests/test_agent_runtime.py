@@ -622,3 +622,19 @@ def test_tool_loop_streams_reasoning_events(tmp_path: Path):
     assert any("step-by-step thinking" in str(event.get("reasoning", "")) for event in events)
     assert result["status"] == "completed"
     assert result["final_text"] == "Final answer"
+
+
+def test_stop_while_reasoning_is_yielded():
+    from app.agent_runtime import run_tool_loop
+
+    stopped = False
+    iterator = run_tool_loop(
+        messages=[], roots=[], hooks=[], chat_id=None, is_cancelled=lambda: stopped,
+        complete=lambda *args, **kwargs: {"message": {"reasoning": "thinking", "content": "late"}},
+    )
+    while "reasoning" not in next(iterator):
+        pass
+    stopped = True
+    events, result = drain(iterator)
+    assert result["status"] == "cancelled"
+    assert not any(event.get("token") == "late" for event in events)

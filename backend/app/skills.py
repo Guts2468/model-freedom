@@ -126,6 +126,8 @@ def discover_skill_files(source_dir: Path, *, max_files: int = 2000, max_depth: 
             if len(found) >= max_files:
                 return found
             path = Path(current) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
             if filename == "SKILL.md":
                 found.append(path)
             elif filename.lower().endswith(".md") and filename.lower() not in {"readme.md", "description.md"}:
@@ -146,6 +148,8 @@ def count_source_skills(source_dir: Path) -> int:
 def _import_candidate(path: Path) -> tuple[str, str, str, str] | None:
     """Return (skill_id, name, description, content) for a candidate file."""
     try:
+        if path.is_symlink() or not path.is_file():
+            return None
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -168,7 +172,7 @@ def _import_candidate(path: Path) -> tuple[str, str, str, str] | None:
                 break
     # Strip leading H1 duplicate of the name from bodies copied out of Hermes.
     lines = body.splitlines()
-    if lines and lines[0].strip().startswith("# "):
+    if lines and lines[0].strip().casefold() == f"# {name}".casefold():
         lines = lines[1:]
         while lines and not lines[0].strip():
             lines = lines[1:]
@@ -199,7 +203,7 @@ def import_skills_from_dir(
             errors.append(str(path))
             continue
         skill_id, name, description, content = candidate
-        if skill_id in seen or ((skills_dir / f"{skill_id}.md").exists() and not overwrite):
+        if skill_id in seen or (not overwrite and any(p.exists() for p in (skills_dir / f"{skill_id}.md", skills_dir / skill_id / "SKILL.md"))):
             skipped.append(skill_id)
             continue
         seen.add(skill_id)

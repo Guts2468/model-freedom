@@ -30,7 +30,7 @@ export interface UseChatResult {
   runStatus: string | null;
   pendingAttachments: PendingAttachment[];
   fetchChats: () => Promise<void>;
-  createChat: (title: string, projectId?: number | null) => Promise<ChatSession | null>;
+  createChat: (title: string, projectId?: number | null, skills?: string[]) => Promise<ChatSession | null>;
   selectChat: (chat: ChatSession) => void;
   openChat: (id: number) => Promise<ChatSession | null>;
   sendMessage: (
@@ -105,11 +105,11 @@ export function useChat(): UseChatResult {
     }
   }, []);
 
-  const createChat = useCallback(async (title: string, projectId?: number | null) => {
+  const createChat = useCallback(async (title: string, projectId?: number | null, skills?: string[]) => {
     setError(null);
     const selectionBefore = currentChatRef.current;
     let promise!: Promise<ChatSession | null>;
-    promise = api.createChat(title, projectId)
+    promise = api.createChat(title, projectId, skills)
       .then(newChat => {
         setChats(prev => [...prev, newChat]);
         // Do not steal focus from a conversation the user opened while creating.
@@ -295,7 +295,7 @@ export function useChat(): UseChatResult {
       let assistantReasoning = '';
       let assistantPersisted = false;
       const persistAssistant = async () => {
-        if (assistantContent && !assistantPersisted) {
+        if ((assistantContent || assistantReasoning) && !assistantPersisted) {
           await api.appendMessage(chatId, 'assistant', assistantContent, assistantReasoning);
           assistantPersisted = true;
         }

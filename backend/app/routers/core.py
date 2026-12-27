@@ -130,14 +130,14 @@ def resolve_model_folder(folder: Path) -> Path:
     only safetensors, or nothing usable.
     """
     candidates: list[Path] = []
-    for path in sorted(folder.rglob("*.gguf")):
+    for path in sorted(p for p in folder.rglob("*") if p.suffix.lower() == ".gguf"):
         if not path.is_file():
             continue
         lowered = path.name.lower()
         if (
             lowered.startswith("mmproj")
             or lowered.startswith("mtp-")
-            or "lora" in lowered
+            or re.search(r"(?:^|[._ -])(?:lora|adapter)(?:[._ -]|$)", lowered)
             or lowered.endswith(".part")
         ):
             continue

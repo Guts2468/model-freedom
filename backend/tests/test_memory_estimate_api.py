@@ -392,3 +392,18 @@ def test_resident_model_prevents_double_counting_vram(tmp_path: Path, monkeypatc
         assert result["advisory_headroom_bytes"] is None
         assert result["components"]["estimated_total_bytes"] > 1
         assert any("resident" in reason for reason in result["reasons"])
+
+
+def test_first_shard_is_not_the_entire_model(tmp_path: Path, monkeypatch) -> None:
+    app = make_app(tmp_path)
+    client = TestClient(app)
+    model = tmp_path / "tiny-00001-of-00002.gguf"
+    write_gguf_kv(model, _dense_llama_items())
+    path = register_model(client, model)
+    enable_estimate_settings(app)
+    stub_vram(monkeypatch)
+    result = client.post("/api/models/memory-estimate", json={
+        "model_path": path, "n_ctx": 8, "n_gpu_layers": -1,
+    }).json()
+    assert result["status"] == "unknown"
+    assert "shard" in result["reasons"][0]

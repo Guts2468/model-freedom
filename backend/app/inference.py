@@ -245,7 +245,7 @@ class InferenceManager:
                 "backend": selected.value,
                 "model": resolved_model,
                 "parameters": merged,
-                "adapters": [[slot.get("path"), slot.get("scale"), slot.get("slot")] for slot in slots],
+                "adapters": [[slot.get("path"), slot.get("scale"), slot.get("slot"), slot.get("enabled", True)] for slot in slots],
                 "port": resolved_port,
                 "launch_flags": list(launch_flags or []),
             },

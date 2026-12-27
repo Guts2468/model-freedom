@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import type { FileEntry } from '../types';
 
@@ -18,44 +18,38 @@ export function FileBrowser({ onSettingsChanged, initialPath }: FileBrowserProps
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const sequence = useRef(0);
   useEffect(() => {
-    fetchSettings();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (initialPath && initialPath !== currentPath) {
-      void loadDirectory(initialPath);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let active = true;
+    void (async () => {
+      try {
+        const data = await api.settings();
+        if (!active) return;
+        setSettings(data);
+        const start = initialPath || (await api.scanRoots()).roots[0];
+        if (!active || !start) return;
+        setCurrentPath(start);
+        if (data.file_tools_enabled) await loadDirectory(start);
+      } catch (e) {
+        if (active) setError(e instanceof Error ? e.message : 'Failed to fetch settings');
+      }
+    })();
+    return () => { active = false; sequence.current++; };
   }, [initialPath]);
 
-  const fetchSettings = async () => {
-    try {
-      const data = await api.settings();
-      setSettings(data);
-      const roots = await api.scanRoots();
-      const start = roots.roots[0] || '';
-      if (start) setCurrentPath(start);
-      if (data.file_tools_enabled && start) {
-        loadDirectory(start);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to fetch settings');
-    }
-  };
-
   const loadDirectory = async (path: string) => {
+    const id = ++sequence.current;
     setLoading(true);
     setError(null);
     try {
       const data = await api.files.list(path);
+      if (id !== sequence.current) return;
       setEntries(data.entries || []);
       setCurrentPath(path);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'List failed');
+      if (id === sequence.current) setError(e instanceof Error ? e.message : 'List failed');
     } finally {
-      setLoading(false);
+      if (id === sequence.current) setLoading(false);
     }
   };
 

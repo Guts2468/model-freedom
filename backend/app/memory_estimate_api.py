@@ -9,6 +9,7 @@ unknown; this module never writes settings, scan results, or model state.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,8 @@ def estimate_discovered_model(
     if not metadata:
         reasons.append("malformed or unreadable GGUF header")
         return _unknown(reasons)
+    if re.search(r"-\d{5}-of-\d{5}\.gguf$", confined.name, re.I) or metadata.get("split.count", 1) != 1:
+        return _unknown(["Split GGUF estimates require the size of every shard."])
     metadata = dict(metadata)
     metadata["file_size_bytes"] = int(stat.st_size)
 

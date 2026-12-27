@@ -44,20 +44,23 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [advisoryDrafts, setAdvisoryDrafts] = useState<AdvisoryDrafts>(() => draftsFromSettings(null));
   const [advisoryDirty, setAdvisoryDirty] = useState<AdvisoryDirty>({});
   const [advisoryErrors, setAdvisoryErrors] = useState<AdvisoryErrors>({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [hfQuery, setHfQuery] = useState('');
   const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
 
   useEffect(() => {
-    void fetchSettings();
+    let active = true;
+    void fetchSettings(() => active);
     void fetchScanRoots();
+    return () => { active = false; };
   }, []);
 
-  const fetchSettings = async () => {
+  const fetchSettings = async (active: () => boolean) => {
     try {
       const data = await api.settings();
+      if (!active()) return;
       setSettings(data);
       setHfOptIn(!!data.hf_opt_in);
       setFileToolsEnabled(!!data.file_tools_enabled);
@@ -66,7 +69,9 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
       setAdvisoryDirty({});
       setAdvisoryErrors({});
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to fetch settings');
+      if (active()) setError(e instanceof Error ? e.message : 'Failed to fetch settings');
+    } finally {
+      if (active()) setLoading(false);
     }
   };
 

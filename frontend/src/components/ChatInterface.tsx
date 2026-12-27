@@ -231,9 +231,14 @@ export function ChatInterface({
       helper.style.position = 'fixed';
       helper.style.opacity = '0';
       document.body.appendChild(helper);
-      helper.select();
-      try { document.execCommand('copy'); } catch { /* ignore */ }
-      helper.remove();
+      try {
+        helper.select();
+        if (!document.execCommand('copy')) return;
+      } catch {
+        return;
+      } finally {
+        helper.remove();
+      }
     }
     setCopiedIdx(index);
     window.setTimeout(() => setCopiedIdx(current => (current === index ? null : current)), 1500);

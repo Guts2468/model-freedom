@@ -786,6 +786,10 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
     snapshot = _status_snapshot(status)
     tasks = load_tasks(Path(fixtures_dir))
 
+    def check_configuration() -> None:
+        if _status_snapshot(ensure_loaded_loopback(base_url)) != snapshot:
+            raise CompareRunsError("Inference configuration changed during benchmark")
+
     def execute(task: dict[str, Any], phase: str) -> dict[str, Any]:
         skip_reason = _live_skip_reason(task)
         if skip_reason:
@@ -800,11 +804,14 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             }
         payload = {
             "message": task["prompt"],
+            "parameters": snapshot["sampling"],
             "system_prompt": task.get("system_prompt") or "",
             "history": task.get("history") or [],
             "use_tools": False,
         }
+        check_configuration()
         assembled = _stream_chat(base_url, payload)
+        check_configuration()
         item = {
             "task_id": task["id"],
             "phase": phase,

@@ -211,6 +211,6 @@ For that input, KV cache is 512 MiB and the advisory total is weight proxy + KV 
 - Compute buffers, logits, batch (`n_batch`), and prompt-processing scratch are not derived. Put them in `runtime_overhead_bytes` if needed.
 - Adapter memory is a caller-supplied byte count, not a parsed LoRA rank/shape estimate.
 - Discovery still stores raw GGUF keys. Callers that want estimator inputs should run `extract_gguf_geometry` or `estimate_from_gguf_metadata`.
-- No API or UI wiring. Existing model-picker fit badges still use the file-size heuristic.
+- The model picker requests estimates from `POST /api/models/memory-estimate`. Settings supplies optional cache, runtime overhead and reserve assumptions. Missing inputs or a resident model can prevent a headroom verdict.
 - Output-layer counting was verified against the local llama.cpp sources named above, not against every installed `llama-server` binary.
 - MTP / `n_layer_nextn` extra blocks are not modeled; geometry uses `{arch}.block_count` only.

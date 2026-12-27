@@ -45,7 +45,7 @@ export const api = {
   deleteProfile: (id: number) => request<void>(`/profiles/${id}`, { method: 'DELETE' }),
 
   chats: () => request<import('../types').ChatSession[]>('/chats'),
-  createChat: (title: string, projectId?: number | null) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title, project_id: projectId ?? null }) }),
+  createChat: (title: string, projectId?: number | null, skills?: string[]) => request<import('../types').ChatSession>('/chats', { method: 'POST', body: JSON.stringify({ title, project_id: projectId ?? null, skills }) }),
   getChat: (id: number) => request<import('../types').ChatSession>(`/chats/${id}`),
   updateChat: (id: number, fields: { title?: string; project_id?: number | null; skills?: string[] }) => request<import('../types').ChatSession>(`/chats/${id}`, { method: 'PATCH', body: JSON.stringify(fields) }),
   appendMessage: (id: number, role: string, content: string, reasoning = '') => request<import('../types').ChatSession>(`/chats/${id}/messages`, { method: 'POST', body: JSON.stringify({ role, content, reasoning }) }),

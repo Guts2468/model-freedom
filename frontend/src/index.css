@@ -962,7 +962,7 @@ button.secondary:hover:not(:disabled) {
 }
 
 .directory-browser {
-  z-index: 50;
+  z-index: 80;
   display: block;
 }
 

@@ -352,17 +352,25 @@ export default function App() {
     }
   };
 
-  const handleNewChatWithProfile = (profile: Profile) => {
-    handleLoadProfile(profile);
+  const startChat = async (title: string, projectId: number | null, skillIds: string[] = []) => {
     setActiveTab('chat');
-    void chat.createChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId);
+    const created = await chat.createChat(title, projectId, skillIds);
+    if (!created) return;
+    const project = projects.find(item => item.id === created.project_id);
+    if (project) {
+      setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
+      setSelectedProjectId(project.id);
+      if (project.path) await chat.attachPaths([project.path], created.id);
+    }
   };
 
-  const handleNewChat = () => {
-    setActiveTab('chat');
-    setSelectedSkills([]);
-    void chat.createChat('New chat', selectedProjectId);
+  const handleNewChatWithProfile = (profile: Profile) => {
+    handleLoadProfile(profile);
+    const ids = (profile.skills ?? []).filter(id => skills.some(skill => skill.id === id));
+    void startChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId, ids);
   };
+
+  const handleNewChat = () => void startChat('New chat', selectedProjectId);
 
   const createProject = async () => {
     const name = newProjectName.trim();
@@ -406,20 +414,6 @@ export default function App() {
 
   const toggleProjectExpanded = (projectId: number) => {
     setExpandedProjects(prev => (prev.includes(projectId) ? prev.filter(id => id !== projectId) : [...prev, projectId]));
-  };
-
-  const createChatInProject = async (project: Project) => {
-    setActiveTab('chat');
-    setSelectedSkills([]);
-    const created = await chat.createChat('New chat', project.id);
-    if (created) {
-      setExpandedProjects(prev => (prev.includes(project.id) ? prev : [...prev, project.id]));
-      setSelectedProjectId(project.id);
-      if (project.path) {
-        // A folder-backed project seeds every new chat with that folder.
-        await chat.attachPaths([project.path], created.id);
-      }
-    }
   };
 
   const openChatInProject = async (chatId: number, projectId: number | null) => {
@@ -566,7 +560,7 @@ export default function App() {
                     if (event.key === 'Escape') setShowNewProject(false);
                   }}
                   placeholder="Folder path (optional)"
-                  title="Optional repo/folder this project groups chats around"
+                  title="Optional folder inside a scan root configured in Settings. New chats attach this folder."
                 />
                 <button type="button" className="mini-btn" onClick={() => void browseNewProjectFolder()} title="Pick a folder">…</button>
                 <button type="button" className="primary mini-btn" onClick={() => void createProject()} disabled={!newProjectName.trim()}>Add</button>
@@ -608,7 +602,7 @@ export default function App() {
                     type="button"
                     className="mini-btn"
                     title={`New chat in ${project.name}`}
-                    onClick={() => void createChatInProject(project)}
+                    onClick={() => void startChat('New chat', project.id)}
                   >＋</button>
                   <button
                     type="button"

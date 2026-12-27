@@ -48,14 +48,50 @@ def _readable_file(path: Path, root: Path | None = None) -> bool:
         return False
 
 
-def _read_text(path: Path, root: Path | None = None) -> str | None:
-    if not _readable_file(path, root):
-        return None
+def _open_attachment(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.name != "posix":
+        return os.open(path, flags)
+    absolute = path.absolute()
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(absolute.anchor, directory)
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES)
+        for part in absolute.parts[1:-1]:
+            child = os.open(part, directory, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(absolute.name, flags | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _read_attachment(path: Path, root: Path | None, *, truncate: bool = False) -> tuple[bytes, os.stat_result] | None:
+    """Read the verified object once, without reopening a checked pathname."""
+    try:
+        expected = path.lstat()
+        if not _readable_file(path, root):
+            return None
+        fd = _open_attachment(path)
+        try:
+            actual = os.fstat(fd)
+            if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(expected, actual):
+                return None
+            if not truncate and actual.st_size > MAX_FILE_BYTES:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                data = handle.read(MAX_FILE_BYTES if truncate else MAX_FILE_BYTES + 1)
+            return (data, actual) if len(data) <= MAX_FILE_BYTES else None
+        finally:
+            os.close(fd)
     except OSError:
         return None
+
+
+def _read_text(path: Path, root: Path | None = None) -> str | None:
+    loaded = _read_attachment(path, root, truncate=True)
+    if loaded is None:
+        return None
+    data, _ = loaded
     if not data or b"\x00" in data[:4096]:
         return None
     text = data.decode("utf-8", errors="replace")

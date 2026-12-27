@@ -119,6 +119,12 @@ def run_tool_loop(
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         if reasoning:
             yield {"reasoning": str(reasoning)}
+        if cancelled():
+            status = "cancelled"
+            error = "Cancelled by user"
+            cancel_announced = True
+            yield {"activity": "Cancelled"}
+            break
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             final_text = str(message.get("content") or "")

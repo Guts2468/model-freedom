@@ -218,11 +218,12 @@ def test_project_bound_to_folder_and_path_validation(client):
     (repo / "README.md").write_text("# repo", encoding="utf-8")
     other = tmp_path / "other"
     other.mkdir()
+    test_client.post("/api/scan-roots", json={"path": str(tmp_path)})
 
     created = test_client.post("/api/projects", json={"name": "Repo", "path": str(repo)}).json()
     assert created["path"] == str(repo.resolve())
     assert test_client.get("/api/projects").json()[0]["path"] == str(repo.resolve())
-    assert str(repo.resolve()) in test_client.get("/api/scan-roots").json()["roots"]
+    assert str(repo.resolve()) not in test_client.get("/api/scan-roots").json()["roots"]
 
     # A folder-backed project seeds its chats with the folder.
     chat = test_client.post("/api/chats", json={"title": "Repo chat", "project_id": created["id"]}).json()

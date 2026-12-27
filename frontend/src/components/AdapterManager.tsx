@@ -182,9 +182,9 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddTo
       <div className="adapter-hint">
         <strong>How adapters are used:</strong> imported adapters are only an inventory — they are not loaded
         automatically. To use one, click <em>Add to model</em> on the row below (or use the model picker in
-        the chat composer) and then press <em>Load</em>.
+        the chat composer) and then press <em>Load</em>. For a loaded model, unload and reload it with the adapter.
         <br />
-        <strong>Strength (LoRA scale):</strong> 0 turns an adapter off, 1 applies it at full trained strength, and
+        <strong>Strength (LoRA scale):</strong> vLLM selects the adapter without applying this scale. On backends supporting scale, 0 turns an adapter off, 1 applies it at full trained strength, and
         0.33 blends roughly one third of it into the base model. When stacking several adapters keep their sum
         near 1.0 so they don&apos;t drown out the base model.
       </div>
@@ -200,7 +200,7 @@ export function AdapterManager({ backend, baseModel, onInventoryChanged, onAddTo
               <th>Base model</th>
               <th>Format</th>
               <th>Rank</th>
-              <th title="LoRA strength (scale): 0 = off, 1 = full trained strength, 0.33 ≈ one third blended in">Strength ?</th>
+              <th title="Imported scale. The active composer scale may differ.">Imported scale</th>
               <th>Path</th>
               <th>Created</th>
               <th></th>

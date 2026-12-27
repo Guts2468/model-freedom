@@ -24,7 +24,7 @@ export function modelKind(model: ModelRecord): ModelKind {
   if (lower.startsWith('mmproj') || lower.startsWith('mtp-')) {
     return 'projector';
   }
-  if (lower.includes('lora') || lower.includes('adapter')) {
+  if (/(?:^|[._ -])(?:lora|adapter)(?:[._ -]|$)/.test(lower)) {
     return 'adapter';
   }
   const shard = lower.match(/-(\d{5})-of-(\d{5})\.gguf$/);

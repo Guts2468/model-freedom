@@ -226,7 +226,7 @@ export function ProfileManager({ onLoadProfile, onApplied, currentConfig, skills
         backend: currentConfig.backend,
         base_model: form.model,
         adapter_slots,
-        parameters: buildProfilePayload().parameters,
+        parameters: parametersFromConfig(currentConfig),
         launch_flags: [],
         port: currentConfig.port,
       });

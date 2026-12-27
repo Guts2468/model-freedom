@@ -340,3 +340,17 @@ def test_actual_router_completed_stream_is_accepted(compare_runs, tmp_path: Path
     assert assembled["done"] is True
     assert assembled["run_status"] == "completed"
     assert assembled["text"] == "router answer"
+
+
+def test_live_sampling_and_model_change(compare_runs, monkeypatch):
+    status = {"model_path": "original", "parameters": {"temperature": 0.0, "top_p": 1.0}}
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+
+    def stream(url, payload):
+        assert payload["parameters"] == status["parameters"]
+        status["model_path"] = "replacement"
+        return {}
+
+    monkeypatch.setattr(compare_runs, "_stream_chat", stream)
+    with pytest.raises(compare_runs.CompareRunsError, match="configuration changed"):
+        compare_runs.run_live("http://127.0.0.1:8765")
