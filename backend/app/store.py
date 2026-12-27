@@ -362,11 +362,38 @@ class Store:
             rows = connection.execute("SELECT path FROM scan_roots ORDER BY position").fetchall()
         return [row["path"] for row in rows]
 
+    @staticmethod
+    def _normalize_legacy_profile_config(config: dict[str, Any]) -> dict[str, Any]:
+        normalized = dict(config)
+        legacy_temperature = normalized.pop("temperature", None)
+        if legacy_temperature is not None:
+            params = dict(normalized.get("parameters") or {})
+            params.setdefault("temperature", legacy_temperature)
+            normalized["parameters"] = params
+        for key in ("icon", "description"):
+            if normalized.get(key) is None:
+                normalized[key] = ""
+        return normalized
+
+    @staticmethod
+    def _merge_profile_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        base = Store._normalize_legacy_profile_config(existing)
+        patch_fields = dict(patch)
+        merged = {**base, **patch_fields}
+        if "parameters" in patch_fields:
+            merged["parameters"] = {
+                **(base.get("parameters") or {}),
+                **patch_fields["parameters"],
+            }
+        merged.pop("id", None)
+        return Store._normalize_legacy_profile_config(merged)
+
     def save_profile(self, config: dict[str, Any]) -> int:
+        normalized = self._normalize_legacy_profile_config(config)
         with self._connect() as connection:
             cursor = connection.execute(
                 "INSERT INTO profiles (name, config_json) VALUES (?, ?)",
-                (config["name"], json.dumps(config)),
+                (normalized["name"], json.dumps(normalized)),
             )
             return int(cursor.lastrowid)
 
@@ -377,7 +404,7 @@ class Store:
             ).fetchone()
         if row is None:
             return None
-        profile = json.loads(row["config_json"])
+        profile = self._normalize_legacy_profile_config(json.loads(row["config_json"]))
         profile["id"] = row["id"]
         return profile
 
@@ -388,25 +415,36 @@ class Store:
             ).fetchall()
         profiles = []
         for row in rows:
-            profile = json.loads(row["config_json"])
+            profile = self._normalize_legacy_profile_config(json.loads(row["config_json"]))
             profile["id"] = row["id"]
             profiles.append(profile)
         return profiles
 
     def update_profile(self, profile_id: int, config: dict[str, Any]) -> dict[str, Any] | None:
-        existing = self.get_profile(profile_id)
-        if existing is None:
-            return None
-        merged = {**existing, **config}
-        if "parameters" in config:
-            merged["parameters"] = {**(existing.get("parameters") or {}), **config["parameters"]}
-        merged.pop("id", None)
-        with self._connect() as connection:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT id, config_json FROM profiles WHERE id = ?", (profile_id,)
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return None
+            existing = json.loads(row["config_json"])
+            existing["id"] = row["id"]
+            merged = self._merge_profile_config(existing, config)
             connection.execute(
                 "UPDATE profiles SET name = ?, config_json = ? WHERE id = ?",
                 (merged.get("name", existing.get("name", "")), json.dumps(merged), profile_id),
             )
-        return self.get_profile(profile_id)
+            connection.commit()
+            merged["id"] = profile_id
+            return merged
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def delete_profile(self, profile_id: int) -> None:
         with self._connect() as connection:
@@ -514,12 +552,26 @@ class Store:
             self._bump_transcript_version(connection, chat_id)
 
     @staticmethod
-    def _retire_suffix_runs(connection: sqlite3.Connection, chat_id: int, trigger: int | None) -> None:
+    def _retire_suffix_runs(
+        connection: sqlite3.Connection,
+        chat_id: int,
+        *,
+        deleted_from_message_id: int,
+        exclusive_trigger_cutoff: int,
+    ) -> None:
         # Keep audit history, but never re-index discarded or untraceable tool output.
+        # When multiple assistants share one user trigger, retire only runs linked
+        # to deleted assistants—not every run on that trigger.
         connection.execute(
-            """UPDATE agent_runs SET retrievable = 0 WHERE chat_id = ?
-               AND (trigger_message_id IS NULL OR trigger_message_id >= ?)""",
-            (chat_id, trigger if trigger is not None else 0),
+            """
+            UPDATE agent_runs SET retrievable = 0
+            WHERE chat_id = ? AND retrievable = 1 AND (
+                trigger_message_id IS NULL
+                OR trigger_message_id >= ?
+                OR (assistant_message_id IS NOT NULL AND assistant_message_id >= ?)
+            )
+            """,
+            (chat_id, exclusive_trigger_cutoff, deleted_from_message_id),
         )
 
     @staticmethod
@@ -566,7 +618,12 @@ class Store:
                 "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
                 (chat_id, message_id),
             )
-            self._retire_suffix_runs(connection, chat_id, cutoff)
+            self._retire_suffix_runs(
+                connection,
+                chat_id,
+                deleted_from_message_id=message_id,
+                exclusive_trigger_cutoff=cutoff,
+            )
             self._sync_tool_result_fts(connection, chat_id, max_trigger_message_id=cutoff)
             self._bump_transcript_version(connection, chat_id)
         return True
@@ -615,6 +672,7 @@ class Store:
                 raise TranscriptConflictError(
                     "Transcript changed while rerunning; reload the chat before retrying"
                 )
+            cutoff = self._suffix_run_cutoff(connection, chat_id, from_message_id)
             connection.execute(
                 "DELETE FROM messages WHERE chat_id = ? AND id >= ?",
                 (chat_id, from_message_id),
@@ -636,7 +694,12 @@ class Store:
                 "INSERT INTO messages_fts (message_id, chat_id, content) VALUES (?, ?, ?)",
                 (assistant_message_id, chat_id, new_content),
             )
-            self._retire_suffix_runs(connection, chat_id, trigger_message_id)
+            self._retire_suffix_runs(
+                connection,
+                chat_id,
+                deleted_from_message_id=from_message_id,
+                exclusive_trigger_cutoff=cutoff,
+            )
             if run_id is not None:
                 connection.execute(
                     "UPDATE agent_runs SET assistant_message_id = ?, retrievable = 1 WHERE id = ? AND chat_id = ?",
@@ -645,7 +708,7 @@ class Store:
             self._sync_tool_result_fts(
                 connection,
                 chat_id,
-                max_trigger_message_id=trigger_message_id,
+                max_trigger_message_id=cutoff,
                 include_run_ids=[run_id] if run_id is not None else [],
             )
             self._bump_transcript_version(connection, chat_id)

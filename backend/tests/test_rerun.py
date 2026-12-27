@@ -892,3 +892,132 @@ def test_rerun_prefix_does_not_duplicate_user_prompt(
         if message.get("role") == "user" and message.get("content") == "prompt with system gap"
     ]
     assert user_turns == ["prompt with system gap"]
+
+def _seed_shared_trigger_sibling_assistants(
+    client: TestClient,
+    store: Store,
+    tmp_path: Path,
+) -> dict[str, Any]:
+    """Two assistant messages and runs on the same user trigger, each with tool results."""
+    kept_path = tmp_path / "kept-sibling.txt"
+    discard_path = tmp_path / "discard-sibling.txt"
+    kept_path.write_text("KEPT-SIBLING-TOOL")
+    discard_path.write_text("DISCARD-SIBLING-TOOL")
+    chat_id = client.post("/api/chats", json={"title": "Shared trigger"}).json()["id"]
+    u1 = _append(client, chat_id, "user", "warmup")
+    _append(client, chat_id, "assistant", "warmup-answer")
+    u2 = _append(client, chat_id, "user", "shared trigger question")
+
+    kept_run = store.create_run(chat_id, {}, trigger_message_id=u2)
+    store.add_run_event(kept_run, "tool_result", {"content": "KEPT-SIBLING-TOOL"})
+    a_keep = _append(client, chat_id, "assistant", "KEPT-ASSISTANT-ANSWER", "kept-reasoning")
+
+    discard_run = store.create_run(chat_id, {}, trigger_message_id=u2)
+    store.add_run_event(discard_run, "tool_result", {"content": "DISCARD-SIBLING-TOOL"})
+    a_discard = _append(client, chat_id, "assistant", "DISCARD-ASSISTANT-ANSWER", "discard-reasoning")
+
+    store.sync_tool_result_fts(chat_id)
+    return {
+        "chat_id": chat_id,
+        "u2": u2,
+        "a_keep": a_keep,
+        "a_discard": a_discard,
+        "kept_run": kept_run,
+        "discard_run": discard_run,
+        "version": store.get_chat_version(chat_id),
+    }
+
+
+def _run_retrievable_flags(store: Store, chat_id: int, run_ids: list[int]) -> dict[int, int]:
+    with store._connect() as connection:
+        rows = connection.execute(
+            "SELECT id, retrievable FROM agent_runs WHERE chat_id = ? AND id IN ({})".format(
+                ",".join("?" for _ in run_ids)
+            ),
+            [chat_id, *run_ids],
+        ).fetchall()
+    return {int(row["id"]): int(row["retrievable"]) for row in rows}
+
+
+def test_truncation_retires_only_deleted_assistant_on_shared_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_shared_trigger_sibling_assistants(client, store, tmp_path)
+
+    assert store.delete_messages_from(seed["chat_id"], seed["a_discard"]) is True
+    chat = store.get_chat(seed["chat_id"])
+    assert [m["content"] for m in chat["messages"]] == [
+        "warmup",
+        "warmup-answer",
+        "shared trigger question",
+        "KEPT-ASSISTANT-ANSWER",
+    ]
+    flags = _run_retrievable_flags(store, seed["chat_id"], [seed["kept_run"], seed["discard_run"]])
+    assert flags[seed["kept_run"]] == 1
+    assert flags[seed["discard_run"]] == 0
+
+    fts = _tool_fts(store, seed["chat_id"])
+    assert "KEPT-SIBLING-TOOL" in fts
+    assert "DISCARD-SIBLING-TOOL" not in fts
+
+    store.sync_tool_result_fts(seed["chat_id"])
+    refreshed = _tool_fts(store, seed["chat_id"])
+    assert "KEPT-SIBLING-TOOL" in refreshed
+    assert "DISCARD-SIBLING-TOOL" not in refreshed
+
+
+def test_rerun_retires_only_replaced_assistant_on_shared_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = FakeStreamProvider([])
+    client, store, _ = _harness(tmp_path, monkeypatch, provider)
+    seed = _seed_shared_trigger_sibling_assistants(client, store, tmp_path)
+
+    provider.complete_fn = lambda messages, tools, tool_choice: {
+        "message": {
+            "role": "assistant",
+            "content": "REPLACED-ASSISTANT-ANSWER",
+            "reasoning_content": "replaced-reasoning",
+        },
+        "timings": None,
+    }
+    response = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "shared trigger question",
+            "history": [
+                {"role": "user", "content": "warmup"},
+                {"role": "assistant", "content": "warmup-answer"},
+            ],
+            "chat_id": seed["chat_id"],
+            "use_tools": True,
+            "rerun_from_message_id": seed["a_discard"],
+            "expected_transcript_version": seed["version"],
+        },
+    )
+    assert response.status_code == 200
+    events = _sse(response.text)
+    assert next(event for event in events if "rerun_committed" in event)["rerun_committed"] is True
+
+    chat = store.get_chat(seed["chat_id"])
+    assert [m["content"] for m in chat["messages"]] == [
+        "warmup",
+        "warmup-answer",
+        "shared trigger question",
+        "KEPT-ASSISTANT-ANSWER",
+        "REPLACED-ASSISTANT-ANSWER",
+    ]
+    flags = _run_retrievable_flags(store, seed["chat_id"], [seed["kept_run"], seed["discard_run"]])
+    assert flags[seed["kept_run"]] == 1
+    assert flags[seed["discard_run"]] == 0
+
+    fts = _tool_fts(store, seed["chat_id"])
+    assert "KEPT-SIBLING-TOOL" in fts
+    assert "DISCARD-SIBLING-TOOL" not in fts
+
+    store.sync_tool_result_fts(seed["chat_id"])
+    refreshed = _tool_fts(store, seed["chat_id"])
+    assert "KEPT-SIBLING-TOOL" in refreshed
+    assert "DISCARD-SIBLING-TOOL" not in refreshed
