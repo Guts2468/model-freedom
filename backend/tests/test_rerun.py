@@ -939,13 +939,19 @@ def _run_retrievable_flags(store: Store, chat_id: int, run_ids: list[int]) -> di
     return {int(row["id"]): int(row["retrievable"]) for row in rows}
 
 
+@pytest.mark.parametrize("legacy_trigger", [True, False])
 def test_truncation_retires_only_deleted_assistant_on_shared_trigger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    legacy_trigger: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = FakeStreamProvider([])
     client, store, _ = _harness(tmp_path, monkeypatch, provider)
     seed = _seed_shared_trigger_sibling_assistants(client, store, tmp_path)
 
+    if legacy_trigger:
+        with store._connect() as connection:
+            connection.execute(
+                "UPDATE agent_runs SET trigger_message_id = NULL WHERE id = ?", (seed["kept_run"],)
+            )
     assert store.delete_messages_from(seed["chat_id"], seed["a_discard"]) is True
     chat = store.get_chat(seed["chat_id"])
     assert [m["content"] for m in chat["messages"]] == [

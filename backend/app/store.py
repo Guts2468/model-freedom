@@ -566,9 +566,8 @@ class Store:
             """
             UPDATE agent_runs SET retrievable = 0
             WHERE chat_id = ? AND retrievable = 1 AND (
-                trigger_message_id IS NULL
-                OR trigger_message_id >= ?
-                OR (assistant_message_id IS NOT NULL AND assistant_message_id >= ?)
+                (assistant_message_id IS NULL AND (trigger_message_id IS NULL OR trigger_message_id >= ?))
+                OR assistant_message_id >= ?
             )
             """,
             (chat_id, exclusive_trigger_cutoff, deleted_from_message_id),
@@ -624,7 +623,7 @@ class Store:
                 deleted_from_message_id=message_id,
                 exclusive_trigger_cutoff=cutoff,
             )
-            self._sync_tool_result_fts(connection, chat_id, max_trigger_message_id=cutoff)
+            self._sync_tool_result_fts(connection, chat_id)
             self._bump_transcript_version(connection, chat_id)
         return True
 
@@ -705,12 +704,7 @@ class Store:
                     "UPDATE agent_runs SET assistant_message_id = ?, retrievable = 1 WHERE id = ? AND chat_id = ?",
                     (assistant_message_id, run_id, chat_id),
                 )
-            self._sync_tool_result_fts(
-                connection,
-                chat_id,
-                max_trigger_message_id=cutoff,
-                include_run_ids=[run_id] if run_id is not None else [],
-            )
+            self._sync_tool_result_fts(connection, chat_id)
             self._bump_transcript_version(connection, chat_id)
             new_version = current_version + 1
             connection.commit()
