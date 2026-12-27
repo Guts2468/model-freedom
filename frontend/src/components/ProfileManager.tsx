@@ -60,6 +60,36 @@ const emptyForm = {
   skills: [] as string[],
 };
 
+export type ProfileFormState = typeof emptyForm;
+
+/** Build the POST/PATCH payload without dropping the editor's custom prompt template. */
+export function profilePayloadFromForm(
+  form: ProfileFormState,
+  base?: Profile,
+  currentConfig?: EditorState,
+) {
+  const config = currentConfig;
+  const baseParameters = base?.parameters ?? (config ? parametersFromConfig(config) : FALLBACK_PARAMETERS);
+  const parameters = {
+    ...baseParameters,
+    n_ctx: form.nCtx,
+    temperature: form.temperature,
+    top_p: form.topP,
+  };
+  const loras = base?.loras ?? config?.lora_adapters.filter(adapter => adapter.enabled) ?? [];
+  return {
+    name: form.name.trim(),
+    icon: form.icon.trim(),
+    description: form.description.trim(),
+    model_path: form.model,
+    system_prompt: form.systemPrompt,
+    prompt_template: base?.prompt_template ?? currentConfig?.prompt_template ?? '',
+    skills: form.skills,
+    parameters,
+    loras,
+  };
+}
+
 export function ProfileManager({ onLoadProfile, onApplied, currentConfig, skills, onNewChatWithProfile }: ProfileManagerProps) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [servingProfiles, setServingProfiles] = useState<ServingProfile[]>([]);
@@ -139,28 +169,7 @@ export function ProfileManager({ onLoadProfile, onApplied, currentConfig, skills
     }));
   };
 
-  const buildProfilePayload = (base?: Profile) => {
-    const config = currentConfig;
-    const baseParameters = base?.parameters ?? (config ? parametersFromConfig(config) : FALLBACK_PARAMETERS);
-    const parameters = {
-      ...baseParameters,
-      n_ctx: form.nCtx,
-      temperature: form.temperature,
-      top_p: form.topP,
-    };
-    const loras = base?.loras ?? config?.lora_adapters.filter(adapter => adapter.enabled) ?? [];
-    return {
-      name: form.name.trim(),
-      icon: form.icon.trim(),
-      description: form.description.trim(),
-      model_path: form.model,
-      system_prompt: form.systemPrompt,
-      prompt_template: base?.prompt_template ?? '',
-      skills: form.skills,
-      parameters,
-      loras,
-    };
-  };
+  const buildProfilePayload = (base?: Profile) => profilePayloadFromForm(form, base, currentConfig);
 
   const handleSave = async () => {
     if (!form.name.trim() || !form.model) {

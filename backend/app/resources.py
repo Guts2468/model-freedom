@@ -12,6 +12,7 @@ import platformdirs
 
 APP_NAME = "model-freedom"
 DB_FILENAME = "model-freedom.db"
+OWNED_PID_FILENAME = "owned-inference.pid"
 
 
 def is_frozen() -> bool:
@@ -129,6 +130,34 @@ def prepare_database(db_path: str | Path | None = None) -> Path:
             migrate_legacy_db(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def effective_db_path(
+    db_path: str | Path | None = None, *, data_dir: str | Path | None = None
+) -> Path:
+    """Resolve the backend's effective DB path without creating or migrating it.
+
+    `data_dir` is the backend's working directory / user-data directory; a
+    relative MODEL_FREEDOM_DB resolves against it, exactly as the backend sees it.
+    """
+    if db_path is not None:
+        path = Path(db_path).expanduser()
+    elif os.getenv("MODEL_FREEDOM_DB"):
+        path = Path(os.environ["MODEL_FREEDOM_DB"]).expanduser()
+    elif data_dir is not None:
+        path = Path(data_dir).expanduser() / DB_FILENAME
+    else:
+        path = default_db_path()
+    if not path.is_absolute() and data_dir is not None:
+        path = Path(data_dir).expanduser() / path
+    return path
+
+
+def owned_inference_pid_file(
+    db_path: str | Path | None = None, *, data_dir: str | Path | None = None
+) -> Path:
+    """PID record path used by InferenceManager for the effective database."""
+    return effective_db_path(db_path, data_dir=data_dir).parent / "logs" / OWNED_PID_FILENAME
 
 
 def parse_meminfo(text: str) -> dict[str, int | None]:

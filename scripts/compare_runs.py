@@ -11,6 +11,7 @@ import argparse
 import codecs
 import ipaddress
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -394,7 +395,48 @@ def _json_exact_equal(actual: Any, expected: Any) -> bool:
 
 
 def _normalize_code(text: str) -> str:
-    return " ".join(_strip_fences(text).split())
+    """Collapse unquoted whitespace while preserving quoted literal contents."""
+    return _collapse_unquoted_whitespace(_strip_fences(text)).strip()
+
+
+def _collapse_unquoted_whitespace(text: str) -> str:
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    pending_space = False
+    while index < length:
+        char = text[index]
+        if char in "\"'" and (index == 0 or text[index - 1] != "\\"):
+            if pending_space and out:
+                out.append(" ")
+            pending_space = False
+            quote = char
+            triple = text.startswith(quote * 3, index)
+            closer = quote * 3 if triple else quote
+            out.append(closer)
+            index += len(closer)
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    out.append(text[index : index + 2])
+                    index += 2
+                    continue
+                if text.startswith(closer, index):
+                    out.append(closer)
+                    index += len(closer)
+                    break
+                out.append(text[index])
+                index += 1
+            continue
+        if char.isspace():
+            pending_space = True
+            index += 1
+            continue
+        if pending_space and out:
+            out.append(" ")
+        pending_space = False
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
@@ -413,7 +455,7 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
     elif kind == "code":
         normalized = _normalize_code(text)
         for snippet in task.get("expected_contains") or []:
-            if " ".join(str(snippet).split()) not in normalized:
+            if _normalize_code(str(snippet)) not in normalized:
                 reasons.append(f"missing code snippet: {snippet}")
     elif kind == "retrieval":
         relevant = str(task.get("relevant_file") or "")
@@ -461,12 +503,48 @@ def tokens_per_second(
     return completion_tokens / generation_s
 
 
+SUPPORTED_TASK_KINDS = {"exact_json", "code", "retrieval", "constraints"}
+
+
+def _read_json(path: Path) -> Any:
+    if not path.is_file():
+        raise CompareRunsError(f"Missing file: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise CompareRunsError(f"Could not read {path}: {error}") from error
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise CompareRunsError(f"Malformed JSON in {path}: {error.msg}") from error
+
+
 def load_tasks(fixtures_dir: Path) -> list[dict[str, Any]]:
-    payload = json.loads((fixtures_dir / "tasks.json").read_text(encoding="utf-8"))
+    path = fixtures_dir / "tasks.json"
+    payload = _read_json(path)
+    if not isinstance(payload, dict):
+        raise CompareRunsError(f"Invalid task schema in {path}: expected a JSON object")
     tasks = payload.get("tasks")
     if not isinstance(tasks, list) or not tasks:
-        raise CompareRunsError(f"No tasks found in {fixtures_dir / 'tasks.json'}")
-    return tasks
+        raise CompareRunsError(f"No tasks found in {path}")
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            raise CompareRunsError(f"Invalid task schema in {path}: task {index} must be an object")
+        task_id = task.get("id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise CompareRunsError(f"Invalid task schema in {path}: task {index} is missing a string id")
+        if task_id in seen:
+            raise CompareRunsError(f"Invalid task schema in {path}: duplicate task id {task_id}")
+        kind = task.get("kind")
+        if kind not in SUPPORTED_TASK_KINDS:
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} has unsupported kind {kind!r}"
+            )
+        seen.add(task_id)
+        validated.append(task)
+    return validated
 
 
 def load_recorded_runs(fixtures_dir: Path) -> list[dict[str, Any]]:
@@ -475,10 +553,66 @@ def load_recorded_runs(fixtures_dir: Path) -> list[dict[str, Any]]:
         raise CompareRunsError(f"Recorded runs directory missing: {runs_dir}")
     runs = []
     for path in sorted(runs_dir.glob("*.json")):
-        runs.append(json.loads(path.read_text(encoding="utf-8")))
+        payload = _read_json(path)
+        if not isinstance(payload, dict):
+            raise CompareRunsError(f"Invalid recorded run schema in {path}: expected a JSON object")
+        runs.append(payload)
     if not runs:
         raise CompareRunsError(f"No recorded runs in {runs_dir}")
     return runs
+
+
+def _phase_items(recorded: dict[str, Any], phase: str) -> list[dict[str, Any]]:
+    items = recorded.get(phase) or []
+    if not isinstance(items, list):
+        raise CompareRunsError(
+            f"Invalid recorded run schema for {recorded.get('name')!r}: {phase} must be a list"
+        )
+    validated: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise CompareRunsError(
+                f"Invalid recorded run schema for {recorded.get('name')!r}: {phase}[{index}] must be an object"
+            )
+        validated.append(item)
+    return validated
+
+
+def _validate_recorded_tasks(
+    recorded: dict[str, Any],
+    task_ids: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    known = set(task_ids)
+    run_name = recorded.get("name") or "unnamed"
+    warmup = _phase_items(recorded, "warmup")
+    measured = _phase_items(recorded, "measured")
+
+    def collect(items: list[dict[str, Any]], phase: str) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for item in items:
+            task_id = item.get("task_id")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise CompareRunsError(f"Recorded run {run_name} requires a nonempty {phase} task_id string")
+            if task_id not in known:
+                raise CompareRunsError(
+                    f"Recorded run {run_name} has unknown {phase} task {task_id!r}"
+                )
+            if task_id in found:
+                raise CompareRunsError(
+                    f"Recorded run {run_name} has duplicate {phase} task {task_id}"
+                )
+            found[str(task_id)] = item
+        return found
+
+    collect(warmup, "warmup")
+    measured_by_id = collect(measured, "measured")
+    missing = [task_id for task_id in task_ids if task_id not in measured_by_id]
+    if missing:
+        raise CompareRunsError(
+            f"Recorded run {run_name} is missing measured tasks: {', '.join(missing)}"
+        )
+    ordered_measured = [measured_by_id[task_id] for task_id in task_ids]
+    return warmup, ordered_measured
 
 
 def _stream_failure(
@@ -599,16 +733,19 @@ def _summarize_run(run_meta: dict[str, Any], warmup: list[dict[str, Any]], measu
 
 def run_offline(fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict[str, Any]:
     fixtures = Path(fixtures_dir)
-    tasks = {task["id"]: task for task in load_tasks(fixtures)}
+    task_list = load_tasks(fixtures)
+    tasks = {task["id"]: task for task in task_list}
+    task_ids = [task["id"] for task in task_list]
     reports = []
     for recorded in load_recorded_runs(fixtures):
+        warmup_items, measured_items = _validate_recorded_tasks(recorded, task_ids)
         warmup = [
             _score_recorded_item(tasks.get(item.get("task_id")), item, "warmup")
-            for item in recorded.get("warmup") or []
+            for item in warmup_items
         ]
         measured = [
             _score_recorded_item(tasks.get(item.get("task_id")), item, "measured")
-            for item in recorded.get("measured") or []
+            for item in measured_items
         ]
         reports.append(_summarize_run(recorded, warmup, measured))
     reports.sort(key=lambda item: str(item.get("name") or ""))
@@ -747,17 +884,65 @@ def _stream_chat(base_url: str, payload: dict[str, Any], timeout: float = 120.0)
     return assembled
 
 
-def _status_snapshot(status: dict[str, Any]) -> dict[str, Any]:
-    adapters = []
-    for adapter in status.get("adapters") or []:
-        if isinstance(adapter, dict):
-            adapters.append(
-                {
-                    "id": adapter.get("id", adapter.get("slot")),
-                    "scale": adapter.get("scale", adapter.get("alpha")),
-                    "path": adapter.get("path"),
-                }
+def _adapter_scale(adapter: dict[str, Any]) -> float:
+    if "scale" in adapter and adapter.get("scale") is not None:
+        value = adapter.get("scale")
+    elif "alpha" in adapter and adapter.get("alpha") is not None:
+        value = adapter.get("alpha")
+    else:
+        raise CompareRunsError("Ambiguous adapter mapping: enabled adapter is missing a scale")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CompareRunsError(f"Ambiguous adapter mapping: invalid adapter scale {value!r}")
+    try:
+        scale = float(value)
+    except OverflowError as exc:
+        raise CompareRunsError("Invalid adapter scale") from exc
+    if not math.isfinite(scale):
+        raise CompareRunsError("Invalid adapter scale: expected a finite number")
+    return scale
+
+
+def _enabled_adapter_selections(status: dict[str, Any]) -> list[dict[str, Any]]:
+    backend = str(status.get("backend") or "")
+    raw_adapters = status.get("adapters") or []
+    if not isinstance(raw_adapters, list):
+        raise CompareRunsError("Ambiguous adapter mapping: status adapters must be a list")
+    enabled: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_slots: set[int] = set()
+    for adapter in raw_adapters:
+        if not isinstance(adapter, dict):
+            raise CompareRunsError("Ambiguous adapter mapping: adapter entries must be objects")
+        if adapter.get("enabled", True) is False:
+            continue
+        adapter_id = adapter.get("id")
+        if isinstance(adapter_id, bool) or not isinstance(adapter_id, (int, str)):
+            raise CompareRunsError(
+                "Ambiguous adapter mapping: enabled adapters need an int or string id"
             )
+        key = str(adapter_id)
+        if key in seen_ids:
+            raise CompareRunsError(f"Ambiguous adapter mapping: duplicate adapter id {adapter_id!r}")
+        seen_ids.add(key)
+        selection: dict[str, Any] = {"id": adapter_id, "scale": _adapter_scale(adapter)}
+        slot = adapter.get("slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+                raise CompareRunsError(f"Ambiguous adapter mapping: invalid adapter slot {slot!r}")
+            if slot in seen_slots:
+                raise CompareRunsError(f"Ambiguous adapter mapping: duplicate adapter slot {slot}")
+            seen_slots.add(slot)
+            selection["slot"] = slot
+        enabled.append(selection)
+    if enabled and backend == "vllm_http":
+        raise CompareRunsError(
+            "Unsupported adapter mapping: vllm_http cannot apply per-request LoRA scales"
+        )
+    return enabled
+
+
+def _status_snapshot(status: dict[str, Any]) -> dict[str, Any]:
+    adapters = _enabled_adapter_selections(status)
     parameters = status.get("parameters") if isinstance(status.get("parameters"), dict) else {}
     sampling_keys = (
         "temperature",
@@ -808,6 +993,7 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             "system_prompt": task.get("system_prompt") or "",
             "history": task.get("history") or [],
             "use_tools": False,
+            "adapters": [dict(adapter) for adapter in snapshot["adapter_scales"]],
         }
         check_configuration()
         assembled = _stream_chat(base_url, payload)
@@ -935,6 +1121,9 @@ def main(argv: list[str] | None = None) -> int:
             report = run_offline(args.fixtures)
     except CompareRunsError as error:
         print(str(error), file=sys.stderr)
+        return 2
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        print(f"Compare failed: {error}", file=sys.stderr)
         return 2
     if args.json:
         json.dump(report, sys.stdout, indent=2, sort_keys=True)

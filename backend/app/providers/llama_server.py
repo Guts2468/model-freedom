@@ -16,6 +16,25 @@ from typing import Any, Callable, Iterator
 import httpx
 
 
+def resolve_lora_path(raw: str) -> str:
+    """Resolve a LoRA path and reject values llama-server cannot delimit.
+
+    llama-server documents --lora as a comma-separated list with no escaping
+    for commas inside a filename, so a path containing a comma cannot be
+    passed without changing adapter boundaries.
+    """
+    path = Path(str(raw)).expanduser()
+    resolved = str(path.resolve())
+    if "," in resolved:
+        raise RuntimeError(
+            "LoRA adapter path cannot be passed to llama-server because it "
+            f"contains a comma: {resolved}. llama-server --lora accepts only "
+            "a comma-separated list with no path escaping; move or rename the "
+            "adapter so its path contains no comma."
+        )
+    return resolved
+
+
 def default_port_checker(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -161,7 +180,7 @@ class LlamaServerProvider:
             adapter_path = Path(str(slot["path"])).expanduser()
             if not adapter_path.is_file():
                 raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
-            lora_paths.append(str(adapter_path.resolve()))
+            lora_paths.append(resolve_lora_path(str(adapter_path)))
         if lora_paths:
             # llama.cpp deprecated repeated --lora flags: only the last one is
             # honored. Pass every adapter as one comma-separated list instead.

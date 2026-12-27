@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import type { LayoutConfig, NavTab, Settings } from '../types';
 import { pickDirectory } from '../desktopBridge';
@@ -49,12 +49,31 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [hfQuery, setHfQuery] = useState('');
   const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     let active = true;
     void fetchSettings(() => active);
     void fetchScanRoots();
     return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      previouslyFocused?.focus();
+    };
   }, []);
 
   const fetchSettings = async (active: () => boolean) => {
@@ -168,10 +187,17 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   };
 
   return (
-    <div className="settings-panel">
+    <div
+      className="settings-panel"
+      ref={panelRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+      tabIndex={-1}
+    >
       <div className="settings-header">
-        <h3>Settings</h3>
-        <button onClick={onClose}>✕</button>
+        <h3 id="settings-title">Settings</h3>
+        <button onClick={onClose} aria-label="Close settings">✕</button>
       </div>
       
       <div className="settings-section">
@@ -293,24 +319,28 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
       <div className="settings-section">
         <h4>Sidebar &amp; layout</h4>
         <div className="config-row">
-          <label>Sidebar width: {layout.sidebarWidth}px</label>
+          <label htmlFor="layout-sidebar-width">Sidebar width: {layout.sidebarWidth}px</label>
           <input
+            id="layout-sidebar-width"
             type="range"
             min={200}
             max={460}
             step={10}
             value={layout.sidebarWidth}
+            aria-label="Sidebar width"
             onChange={e => onLayoutChange({ sidebarWidth: Number(e.target.value) })}
           />
         </div>
         <div className="config-row">
-          <label>Chat list text size: {Math.round(layout.recentsScale * 100)}%</label>
+          <label htmlFor="layout-recents-scale">Chat list text size: {Math.round(layout.recentsScale * 100)}%</label>
           <input
+            id="layout-recents-scale"
             type="range"
             min={0.7}
             max={1.2}
             step={0.05}
             value={layout.recentsScale}
+            aria-label="Chat list text size"
             onChange={e => onLayoutChange({ recentsScale: Number(e.target.value) })}
           />
         </div>

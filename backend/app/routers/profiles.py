@@ -1,7 +1,7 @@
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.store import Store
 
@@ -52,6 +52,51 @@ class ProfilePayload(BaseModel):
     loras: list[LoraAdapter] = Field(default_factory=list)
 
 
+class ProfilePatchPayload(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    model_path: str | None = Field(default=None, min_length=1)
+    system_prompt: str | None = None
+    prompt_template: str | None = None
+    description: str | None = Field(default=None, max_length=500)
+    icon: str | None = Field(default=None, max_length=16)
+    skills: list[str] | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    parameters: InferenceParameters | None = None
+    loras: list[LoraAdapter] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null_for_non_clearable_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in (
+                "name",
+                "model_path",
+                "system_prompt",
+                "prompt_template",
+                "skills",
+                "parameters",
+                "loras",
+            ):
+                if key in data and data[key] is None:
+                    raise ValueError(f"{key} cannot be null")
+        return data
+
+
+def _normalize_temperature(fields: dict[str, Any]) -> dict[str, Any]:
+    """Apply top-level temperature consistently on POST and PATCH.
+
+    Precedence: explicit non-null top-level temperature > explicit nested
+    parameters.temperature > stored/default value. An explicit top-level null
+    clears only the override, leaving the nested value untouched.
+    """
+    if "temperature" not in fields:
+        return fields
+    temperature = fields.pop("temperature")
+    if temperature is not None:
+        fields["parameters"] = {**(fields.get("parameters") or {}), "temperature": temperature}
+    return fields
+
+
 def create_profiles_router(store: Store) -> APIRouter:
     router = APIRouter(prefix="/api/profiles", tags=["profiles"])
 
@@ -61,18 +106,20 @@ def create_profiles_router(store: Store) -> APIRouter:
 
     @router.post("", status_code=201, response_model=dict[str, Any])
     def save_profile(payload: ProfilePayload) -> dict[str, Any]:
-        profile_id = store.save_profile(payload.model_dump())
+        fields = payload.model_dump()
+        fields = _normalize_temperature(fields)
+        profile_id = store.save_profile(fields)
         profile = store.get_profile(profile_id)
         if profile is None:
             raise HTTPException(status_code=500, detail="Saved profile could not be read")
         return profile
 
     @router.patch("/{profile_id}", response_model=dict[str, Any])
-    def update_profile(profile_id: int, payload: ProfilePayload) -> dict[str, Any]:
+    def update_profile(profile_id: int, payload: ProfilePatchPayload) -> dict[str, Any]:
         fields = payload.model_dump(exclude_unset=True)
-        if payload.temperature is not None:
-            fields["parameters"] = {**fields.get("parameters", {}), "temperature": payload.temperature}
-        fields.pop("temperature", None)
+        if payload.parameters is not None:
+            fields["parameters"] = payload.parameters.model_dump(exclude_unset=True)
+        fields = _normalize_temperature(fields)
         updated = store.update_profile(profile_id, fields)
         if updated is None:
             raise HTTPException(status_code=404, detail="Profile not found")

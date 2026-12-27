@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "verify:advisory": "node scripts/verify-memory-advisory.mjs",
+    "verify:profiles": "node scripts/verify-profile-adapters.mjs",
     "verify:rerun": "node scripts/verify-rerun.mjs",
+    "verify:mounted": "python3 scripts/verify-mounted.py",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -19,6 +21,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "0.28.2",
     "typescript": "^5.9.0",
     "vite": "^7.1.0"
   }

@@ -13,6 +13,7 @@ import {
 } from '../lib/advisory';
 import type { HealthStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
+import { parseScaleDraft } from './ChatInterface';
 
 interface ModelPickerProps {
   models: ModelRecord[];
@@ -165,6 +166,7 @@ export function ModelPicker({
   const [browser, setBrowser] = useState<'gguf' | 'directory' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [scaleDrafts, setScaleDrafts] = useState<Record<string, string>>({});
   const containerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [panelPos, setPanelPos] = useState<PanelPosition | null>(null);
@@ -314,6 +316,18 @@ export function ModelPicker({
     setBrowser('directory');
   };
 
+  const commitScaleDraft = (path: string, fallback: number) => {
+    const draft = scaleDrafts[path];
+    if (draft === undefined) return;
+    const value = parseScaleDraft(draft, fallback);
+    setScaleDrafts(prev => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    if (value !== fallback) onSetAdapterScale(path, value);
+  };
+
   const enableHub = async () => {
     setBusy(true);
     setError(null);
@@ -418,15 +432,19 @@ export function ModelPicker({
       <section>
         <h4>
           Adapters (LoRA)
-          {attachedAdapters.length > 0 ? ` · ${attachedAdapters.length} attached` : ''}
+          {attachedAdapters.filter(adapter => adapter.enabled).length > 0
+            ? ` · ${attachedAdapters.filter(adapter => adapter.enabled).length} attached`
+            : ''}
         </h4>
         {adapters.length === 0 ? (
           <p className="muted">No adapters in your inventory yet. Import them on the Adapters tab.</p>
         ) : (
           adapters.map(adapter => {
             const attached = attachedAdapters.find(item => item.path === adapter.path);
-            const checked = !!attached;
+            const checked = !!attached?.enabled;
             const scale = attached?.scale ?? attached?.alpha ?? adapter.scale ?? adapter.alpha ?? 1;
+            const draft = scaleDrafts[adapter.path];
+            const adapterName = adapter.name || adapter.path.split('/').pop();
             return (
               <div key={adapter.path} className="picker-adapter-row">
                 <label>
@@ -435,7 +453,7 @@ export function ModelPicker({
                     checked={checked}
                     onChange={() => onToggleAdapter(adapter)}
                   />
-                  <span>{adapter.name || adapter.path.split('/').pop()}</span>
+                  <span>{adapterName}</span>
                 </label>
                 {adapter.role && <span className="muted">{adapter.role}</span>}
                 {checked && (
@@ -451,10 +469,15 @@ export function ModelPicker({
                       className="adapter-scale"
                       min={0}
                       max={2}
-                      step={0.05}
-                      value={scale}
+                      step="any"
+                      value={draft ?? String(scale)}
                       title="LoRA strength (scale): 0 = off, 1 = full trained strength, 0.33 ≈ one third blended in. With several adapters, keep the sum near 1.0."
-                      onChange={event => onSetAdapterScale(adapter.path, Number(event.target.value))}
+                      aria-label={`LoRA strength for ${adapterName}`}
+                      onChange={event => setScaleDrafts(prev => ({ ...prev, [adapter.path]: event.target.value }))}
+                      onBlur={() => commitScaleDraft(adapter.path, scale)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') commitScaleDraft(adapter.path, scale);
+                      }}
                     />
                   </>
                 )}

@@ -522,6 +522,30 @@ class Store:
             (chat_id, trigger if trigger is not None else 0),
         )
 
+    @staticmethod
+    def _suffix_run_cutoff(
+        connection: sqlite3.Connection, chat_id: int, from_message_id: int
+    ) -> int:
+        """Exclusive trigger cutoff that keeps only fully retained completed turns."""
+        rows = connection.execute(
+            "SELECT id, role FROM messages WHERE chat_id = ? AND id < ? ORDER BY id",
+            (chat_id, from_message_id),
+        ).fetchall()
+        pending_user: int | None = None
+        last_complete_user: int | None = None
+        for row in rows:
+            role = row["role"]
+            if role == "user":
+                pending_user = int(row["id"])
+            elif role == "assistant" and pending_user is not None:
+                last_complete_user = pending_user
+                pending_user = None
+        if pending_user is not None:
+            return pending_user
+        if last_complete_user is None:
+            return 0
+        return last_complete_user + 1
+
     def delete_messages_from(self, chat_id: int, message_id: int) -> bool:
         """Delete a message and everything after it (explicit truncation only)."""
         with self._connect() as connection:
@@ -530,10 +554,7 @@ class Store:
             ).fetchone()
             if row is None:
                 return False
-            last_user = connection.execute(
-                "SELECT MAX(id) FROM messages WHERE chat_id = ? AND role = 'user' AND id < ?",
-                (chat_id, message_id),
-            ).fetchone()[0]
+            cutoff = self._suffix_run_cutoff(connection, chat_id, message_id)
             connection.execute(
                 "DELETE FROM messages WHERE chat_id = ? AND id >= ?", (chat_id, message_id)
             )
@@ -545,8 +566,8 @@ class Store:
                 "DELETE FROM messages_fts WHERE chat_id = ? AND message_id >= ?",
                 (chat_id, message_id),
             )
-            self._retire_suffix_runs(connection, chat_id, last_user)
-            self._sync_tool_result_fts(connection, chat_id, max_trigger_message_id=last_user)
+            self._retire_suffix_runs(connection, chat_id, cutoff)
+            self._sync_tool_result_fts(connection, chat_id, max_trigger_message_id=cutoff)
             self._bump_transcript_version(connection, chat_id)
         return True
 
@@ -583,10 +604,14 @@ class Store:
                 raise TranscriptConflictError(f"Chat {chat_id} not found")
             current_version = int(version_row["transcript_version"])
             target = connection.execute(
-                "SELECT id FROM messages WHERE chat_id = ? AND id = ?",
+                "SELECT id, role FROM messages WHERE chat_id = ? AND id = ?",
                 (chat_id, from_message_id),
             ).fetchone()
-            if current_version != expected_version or target is None:
+            if (
+                current_version != expected_version
+                or target is None
+                or target["role"] != "assistant"
+            ):
                 raise TranscriptConflictError(
                     "Transcript changed while rerunning; reload the chat before retrying"
                 )

@@ -99,9 +99,87 @@ def test_temperature_patch_preserves_profile(tmp_path: Path) -> None:
     payload["skills"] = ["review"]
     created = client.post("/api/profiles", json=payload).json()
     url = f"/api/profiles/{created['id']}"
-    patch = {key: created[key] for key in ("name", "model_path")}
-    assert client.patch(url, json={**patch, "temperature": 5}).status_code == 422
-    updated = client.patch(url, json={**patch, "temperature": 0}).json()
+    assert client.patch(url, json={"temperature": 5}).status_code == 422
+    updated = client.patch(url, json={"temperature": 0}).json()
     assert updated["parameters"] == {**created["parameters"], "temperature": 0}
     assert updated["skills"] == ["review"]
     assert updated["loras"] == created["loras"]
+    assert updated["system_prompt"] == created["system_prompt"]
+    assert updated["prompt_template"] == created["prompt_template"]
+
+
+def test_patch_single_field_preserves_everything_and_persists(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    created = client.post("/api/profiles", json=profile_payload()).json()
+    url = f"/api/profiles/{created['id']}"
+
+    updated = client.patch(url, json={"description": "Only this field changed"})
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["description"] == "Only this field changed"
+    for key in ("name", "model_path", "system_prompt", "prompt_template", "icon", "skills", "parameters", "loras"):
+        assert body[key] == created[key]
+
+    # A fresh client against the same DB file proves the merge was persisted.
+    reloaded = make_client(tmp_path).get(url).json()
+    assert reloaded == body
+
+
+def test_patch_partial_nested_parameters_and_explicit_clearing(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    created = client.post("/api/profiles", json=profile_payload()).json()
+    url = f"/api/profiles/{created['id']}"
+
+    updated = client.patch(url, json={"parameters": {"top_p": 0.4, "n_ctx": 16384}}).json()
+    assert updated["parameters"] == {**created["parameters"], "top_p": 0.4, "n_ctx": 16384}
+    assert updated["parameters"]["temperature"] == created["parameters"]["temperature"]
+
+    assert client.patch(url, json={"parameters": {"top_p": 1.5}}).status_code == 422
+    assert client.patch(url, json={"name": ""}).status_code == 422
+    assert client.patch(url, json={"name": None}).status_code == 422
+
+    cleared = client.patch(
+        url,
+        json={"description": "", "system_prompt": "", "prompt_template": "", "skills": [], "loras": []},
+    ).json()
+    assert cleared["description"] == ""
+    assert cleared["system_prompt"] == ""
+    assert cleared["prompt_template"] == ""
+    assert cleared["skills"] == []
+    assert cleared["loras"] == []
+    assert cleared["parameters"] == updated["parameters"]
+
+
+def test_post_and_patch_temperature_precedence_zero_and_clearing(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    payload = profile_payload()
+    payload["temperature"] = 0.0
+    created = client.post("/api/profiles", json=payload)
+    assert created.status_code == 201
+    assert created.json()["parameters"]["temperature"] == 0.0
+    assert "temperature" not in created.json()
+
+    url = f"/api/profiles/{created.json()['id']}"
+    assert client.patch(url, json={"temperature": -0.1}).status_code == 422
+    assert client.patch(url, json={"parameters": {"temperature": 3}}).status_code == 422
+
+    # Top-level temperature wins over nested temperature on PATCH.
+    patched = client.patch(url, json={"temperature": 1.25, "parameters": {"temperature": 0.6}}).json()
+    assert patched["parameters"]["temperature"] == 1.25
+    assert patched["parameters"]["n_ctx"] == created.json()["parameters"]["n_ctx"]
+
+    # Explicit top-level null clears only the override; the nested value wins.
+    cleared = client.patch(url, json={"temperature": None, "parameters": {"temperature": 0.6}}).json()
+    assert cleared["parameters"]["temperature"] == 0.6
+    assert client.patch(url, json={"temperature": None}).json()["parameters"]["temperature"] == 0.6
+
+    # POST honors the same precedence with an invalid nested value rejected.
+    bad = dict(profile_payload(), temperature=0.0)
+    bad["parameters"]["temperature"] = 5.0
+    assert client.post("/api/profiles", json=bad).status_code == 422
+
+    explicit_nested = dict(profile_payload(), temperature=None)
+    explicit_nested["parameters"]["temperature"] = 0.0
+    assert client.post("/api/profiles", json=explicit_nested).json()["parameters"]["temperature"] == 0.0
+
+    assert client.patch("/api/profiles/99999", json={"description": "missing"}).status_code == 404

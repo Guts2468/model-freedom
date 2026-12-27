@@ -1,7 +1,7 @@
 import { useState, useEffect, type CSSProperties } from 'react';
 import { ModelList } from './components/ModelList';
 import { ModelConfigEditor } from './components/ModelConfigEditor';
-import { ChatInterface } from './components/ChatInterface';
+import { ChatInterface, parseScaleDraft } from './components/ChatInterface';
 import { FileBrowser } from './components/FileBrowser';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ProfileManager } from './components/ProfileManager';
@@ -152,6 +152,29 @@ function enabledAdapters(config: EditorState) {
     }));
 }
 
+/** Do not discard saved skill IDs while the skills catalog is still loading. */
+export function resolveSkillIds(ids: string[], catalog: { id: string }[]): string[] {
+  if (catalog.length === 0) return [...ids];
+  const known = new Set(catalog.map(skill => skill.id));
+  return ids.filter(id => known.has(id));
+}
+
+/** Effective LoRA payload sent to /api/inference/load, in enabled declaration order. */
+export function requestAdaptersFromConfig(config: EditorState) {
+  return config.lora_adapters
+    .filter(adapter => adapter.enabled)
+    .map((adapter, index) => ({
+      path: adapter.path,
+      alpha: adapter.scale ?? adapter.alpha,
+      scale: adapter.scale ?? adapter.alpha,
+      enabled: adapter.enabled,
+      id: adapter.id ?? index,
+      slot: index,
+      name: adapter.name,
+      role: adapter.role || 'general',
+    }));
+}
+
 export default function App() {
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelRecord | null>(null);
@@ -272,10 +295,14 @@ export default function App() {
 
   const toggleAdapterInModel = (adapter: LoRAAdapter) => {
     setConfig(prev => {
-      if (prev.lora_adapters.some(item => item.path === adapter.path)) {
+      const existing = prev.lora_adapters.find(item => item.path === adapter.path);
+      if (existing) {
+        // Keep disabled adapters in place so re-enabling never removes or duplicates them.
         return {
           ...prev,
-          lora_adapters: prev.lora_adapters.filter(item => item.path !== adapter.path),
+          lora_adapters: prev.lora_adapters.map(item =>
+            item.path === adapter.path ? { ...item, enabled: !item.enabled } : item,
+          ),
         };
       }
       const scale = adapter.scale ?? adapter.alpha ?? 1;
@@ -290,12 +317,13 @@ export default function App() {
   };
 
   const setAdapterScaleInModel = (path: string, scale: number) => {
-    const value = Number.isFinite(scale) ? Math.min(2, Math.max(0, scale)) : 1;
     setConfig(prev => ({
       ...prev,
-      lora_adapters: prev.lora_adapters.map(adapter =>
-        adapter.path === path ? { ...adapter, scale: value, alpha: value } : adapter,
-      ),
+      lora_adapters: prev.lora_adapters.map(adapter => {
+        if (adapter.path !== path) return adapter;
+        const value = parseScaleDraft(String(scale), adapter.scale ?? adapter.alpha);
+        return { ...adapter, scale: value, alpha: value };
+      }),
     }));
   };
 
@@ -309,16 +337,7 @@ export default function App() {
     setError(null);
     try {
       const params = editorToParams(config);
-      const loras = config.lora_adapters.filter(a => a.enabled).map((a, index) => ({
-        path: a.path,
-        alpha: a.scale ?? a.alpha,
-        scale: a.scale ?? a.alpha,
-        enabled: a.enabled,
-        id: a.id ?? index,
-        slot: index,
-        name: a.name,
-        role: a.role || 'general',
-      }));
+      const loras = requestAdaptersFromConfig(config);
       const result = await api.loadModel(modelPath, params, loras, config.backend, config.port);
       setInferenceStatus(result);
       bumpAdvisory();
@@ -348,7 +367,7 @@ export default function App() {
     setSelectedModel(models.find(m => m.path === profile.model_path) || null);
     setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
     if (Array.isArray(profile.skills)) {
-      setSelectedSkills(profile.skills.filter((id: string) => skills.some(skill => skill.id === id)));
+      setSelectedSkills(resolveSkillIds(profile.skills, skills));
     }
   };
 
@@ -356,7 +375,7 @@ export default function App() {
     setActiveTab('chat');
     const created = await chat.createChat(title, projectId, skillIds);
     if (!created) return;
-    setSelectedSkills(skillIds.filter(id => skills.some(skill => skill.id === id)));
+    setSelectedSkills(resolveSkillIds(skillIds, skills));
     const project = projects.find(item => item.id === created.project_id);
     if (project) {
       setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
@@ -367,7 +386,7 @@ export default function App() {
 
   const handleNewChatWithProfile = (profile: Profile) => {
     handleLoadProfile(profile);
-    const ids = (profile.skills ?? []).filter(id => skills.some(skill => skill.id === id));
+    const ids = resolveSkillIds(profile.skills ?? [], skills);
     void startChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId, ids);
   };
 
@@ -680,7 +699,7 @@ export default function App() {
               <span className="user-sub">Model Freedom</span>
             </span>
           </div>
-          <button className="gear-btn" onClick={() => setShowSettings(true)} title="Settings">⚙</button>
+          <button className="gear-btn" onClick={() => setShowSettings(true)} title="Settings" aria-label="Settings">⚙</button>
         </div>
       </aside>
 

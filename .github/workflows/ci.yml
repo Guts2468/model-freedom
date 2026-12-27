@@ -38,5 +38,7 @@ jobs:
         run: npm --prefix frontend run verify:advisory
       - name: Verify chat reruns
         run: npm --prefix frontend run verify:rerun
+      - name: Verify profiles and adapters
+        run: npm --prefix frontend run verify:profiles
       - name: Build frontend
         run: npm --prefix frontend run build

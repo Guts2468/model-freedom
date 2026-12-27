@@ -12,9 +12,11 @@ Remaining gaps outside the single /api/chat/stream request scope:
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
+import select
 import shutil
 import signal
 import subprocess
@@ -24,9 +26,10 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.resources import OWNED_PID_FILENAME
 from app.providers.base import ServingBackend
 from app.providers.llama_cpp_inprocess import DEFAULT_PARAMETERS, LlamaCppInprocessProvider
-from app.providers.llama_server import LlamaServerProvider
+from app.providers.llama_server import LlamaServerProvider, resolve_lora_path
 from app.providers.vllm_http import VllmHttpProvider
 
 try:
@@ -39,7 +42,7 @@ except Exception:
 # reach the provider (e.g. a bench run that asks for 16 tokens).
 PASSTHROUGH_PARAMETERS: tuple[str, ...] = ("max_tokens",)
 DEFAULT_SHUTDOWN_DRAIN_S = 2.0
-OWNED_PID_FILENAME = "owned-inference.pid"
+_PIDFD_UNSUPPORTED_ERRNOS = frozenset({errno.ENOSYS, errno.EINVAL, errno.EPERM})
 
 
 def owned_inference_pid_path(log_dir: Path | None) -> Path | None:
@@ -138,6 +141,59 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _open_owned_pid_handle(pid: int, record: dict[str, Any]) -> tuple[int | None, bool]:
+    """Pin the recorded process identity before signaling.
+
+    Returns (pidfd, verified). Where pidfd is supported, holding the descriptor
+    prevents PID reuse while identity is checked and signals go through
+    signal.pidfd_send_signal(fd, ...), which is bound to that exact process.
+    Without pidfd, returns (None, True) only after an identity check and the
+    caller rechecks immediately before each os.kill.
+    """
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send = getattr(signal, "pidfd_send_signal", None)
+    if callable(pidfd_open) and callable(pidfd_send):
+        try:
+            fd = pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return None, False
+        except OSError as error:
+            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS:
+                raise
+        else:
+            # The descriptor pins this process instance, so /proc/<pid>/stat
+            # cannot refer to a recycled PID while it is open.
+            recorded_start = record.get("starttime")
+            current = read_process_identity(pid)
+            if (
+                recorded_start is None
+                or current is None
+                or str(recorded_start) != str(current.get("starttime"))
+                or not _pid_alive(pid)
+            ):
+                os.close(fd)
+                return None, False
+            return fd, True
+    return (None, True) if _identity_matches(record) and _pid_alive(pid) else (None, False)
+
+
+def _handle_alive(pid: int, fd: int | None) -> bool:
+    if fd is not None:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        # A readable pidfd means the process exited (including zombie).
+        return not poller.poll(0)
+    return _pid_alive(pid)
+
+
+def _signal_owned_pid(pid: int, fd: int | None, record: dict[str, Any], sig: int) -> None:
+    if fd is not None:
+        signal.pidfd_send_signal(fd, sig)
+        return
+    if _identity_matches(record):
+        os.kill(pid, sig)
+
+
 def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0) -> None:
     """Stop a previously recorded owned inference child. Never scans other PIDs."""
     if pid_file is None:
@@ -154,23 +210,36 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
     except (KeyError, TypeError, ValueError):
         path.unlink(missing_ok=True)
         return
-    if pid <= 0 or pid == os.getpid() or not _pid_alive(pid) or not _identity_matches(record):
+    if pid <= 0 or pid == os.getpid():
         path.unlink(missing_ok=True)
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        fd, verified = _open_owned_pid_handle(pid, record)
     except OSError:
         path.unlink(missing_ok=True)
         return
-    deadline = time.time() + timeout_s
-    while time.time() < deadline and _pid_alive(pid):
-        time.sleep(0.05)
-    if _pid_alive(pid) and _identity_matches(record):
+    if not verified:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        if not _handle_alive(pid, fd):
+            return
         try:
-            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            _signal_owned_pid(pid, fd, record, signal.SIGTERM)
         except OSError:
-            pass
-    path.unlink(missing_ok=True)
+            return
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while time.monotonic() < deadline and _handle_alive(pid, fd):
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if _handle_alive(pid, fd):
+            try:
+                _signal_owned_pid(pid, fd, record, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                pass
+    finally:
+        path.unlink(missing_ok=True)
+        if fd is not None:
+            os.close(fd)
 
 
 class InferenceBusyError(RuntimeError):
@@ -445,6 +514,13 @@ class InferenceManager:
             slot.setdefault("scale", adapter.get("alpha", 1.0))
             slots.append(slot)
 
+        if selected == ServingBackend.llama_server:
+            for slot in slots:
+                if slot.get("path"):
+                    # Validate before unloading the active provider so an
+                    # unsupported adapter path cannot replace a working model.
+                    resolve_lora_path(str(slot["path"]))
+
         resolved_model = str(path.resolve()) if path.exists() else model_path
         resolved_port = port or (18081 if selected == ServingBackend.llama_server else 18082)
         signature = json.dumps(
@@ -452,7 +528,18 @@ class InferenceManager:
                 "backend": selected.value,
                 "model": resolved_model,
                 "parameters": merged,
-                "adapters": [[slot.get("path"), slot.get("scale"), slot.get("slot"), slot.get("enabled", True)] for slot in slots],
+                "adapters": [
+                    [
+                        slot.get("id"),
+                        slot.get("adapter_id"),
+                        slot.get("name"),
+                        slot.get("path"),
+                        slot.get("scale"),
+                        slot.get("slot"),
+                        slot.get("enabled", True),
+                    ]
+                    for slot in slots
+                ],
                 "port": resolved_port,
                 "launch_flags": list(launch_flags or []),
             },

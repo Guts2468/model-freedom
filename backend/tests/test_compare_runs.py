@@ -151,6 +151,55 @@ def test_code_answer_scoring_requires_expected_snippets(compare_runs) -> None:
     assert failing["passed"] is False
 
 
+def test_code_scoring_checks_each_expected_snippet_independently(compare_runs) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ["def add(a, b):", "return a + b"],
+    }
+    missing_signature = compare_runs.score_task(task, "def add(x, y):\n    return a + b\n")
+    missing_body = compare_runs.score_task(task, "def add(a, b):\n    return a - b\n")
+    assert missing_signature["passed"] is False
+    assert "def add(a, b):" in missing_signature["failure"]
+    assert missing_body["passed"] is False
+    assert "return a + b" in missing_body["failure"]
+
+
+def test_code_scoring_preserves_whitespace_inside_quoted_literals(compare_runs) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ['print("hello world")'],
+    }
+    matching = compare_runs.score_task(task, 'print("hello world")\n')
+    collapsed_literal = compare_runs.score_task(task, 'print("hello  world")\n')
+    unquoted_spacing = compare_runs.score_task(
+        {"id": "code_answer", "kind": "code", "expected_contains": ["return a + b"]},
+        "return   a   +   b\n",
+    )
+    assert matching["passed"] is True
+    assert collapsed_literal["passed"] is False
+    assert unquoted_spacing["passed"] is True
+
+
+def test_constraint_prefix_and_marker_are_checked_independently(compare_runs) -> None:
+    task = {
+        "id": "retained_constraints",
+        "kind": "constraints",
+        "must_include": ["KEEP:"],
+        "must_start_with": "KEEP:",
+    }
+    missing_prefix = compare_runs.score_task(task, "answer KEEP: 4")
+    missing_marker = compare_runs.score_task(
+        {**task, "must_include": ["DONE"]},
+        "KEEP: 4",
+    )
+    assert missing_prefix["passed"] is False
+    assert "did not start with KEEP:" in missing_prefix["failure"]
+    assert missing_marker["passed"] is False
+    assert "missing constraint marker DONE" in missing_marker["failure"]
+
+
 def test_retrieval_scoring_requires_relevant_file_and_marker(compare_runs) -> None:
     task = {
         "id": "relevant_file_retrieval",
@@ -370,3 +419,185 @@ def _write_minimal_fixtures(
     }
     (runs / "solo.json").write_text(json.dumps(run), encoding="utf-8")
     return fixtures
+
+
+def test_offline_rejects_missing_measured_task(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "code_answer",
+                "kind": "code",
+                "prompt": "add",
+                "expected_contains": ["def add(a, b):"],
+            }
+        ],
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="missing"):
+        compare_runs.run_offline(fixtures)
+
+
+def test_offline_rejects_duplicate_measured_task(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    run_path = fixtures / "runs" / "solo.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    run["measured"].append(dict(run["measured"][0]))
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    with pytest.raises(compare_runs.CompareRunsError, match="duplicate"):
+        compare_runs.run_offline(fixtures)
+
+
+def test_offline_rejects_unknown_recorded_task(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "not_a_real_task",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="unknown"):
+        compare_runs.run_offline(fixtures)
+
+
+def test_offline_keeps_warmup_excluded_and_skips_visible(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "needs_persistence",
+                "kind": "constraints",
+                "prompt": "repeat the constraint",
+                "must_include": ["KEEP:"],
+            }
+        ],
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    run_path = fixtures / "runs" / "solo.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    run["warmup"] = [
+        {
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": false}"}\n\ndata: {"done": true}\n\n',
+        }
+    ]
+    run["measured"].append(
+        {
+            "task_id": "needs_persistence",
+            "status": "skipped",
+            "skip_reason": "explicit skip remains visible",
+        }
+    )
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    report = compare_runs.run_offline(fixtures)
+    summary = report["runs"][0]
+    assert report["warmup_excluded"] is True
+    assert summary["pass_count"] == 1
+    assert summary["skip_count"] == 1
+    assert summary["measured"][1]["status"] == "skipped"
+    assert summary["measured"][1]["skip_reason"] == "explicit skip remains visible"
+    assert summary["warmup"][0]["status"] == "fail"
+
+
+def test_offline_measured_order_follows_tasks_json(compare_runs, tmp_path: Path) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "code_answer",
+                "kind": "code",
+                "prompt": "add",
+                "expected_contains": ["def add(a, b):"],
+            }
+        ],
+        measured={
+            "task_id": "code_answer",
+            "sse": 'data: {"token": "def add(a, b):\\n    return a + b"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    run_path = fixtures / "runs" / "solo.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    run["measured"].append(
+        {
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\"ok\\": true, \\"n\\": 2}"}\n\ndata: {"done": true}\n\n',
+        }
+    )
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    report = compare_runs.run_offline(fixtures)
+    assert [item["task_id"] for item in report["runs"][0]["measured"]] == [
+        "exact_json",
+        "code_answer",
+    ]
+    assert report["task_ids"] == ["exact_json", "code_answer"]
+
+
+def _cli(fixtures: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--fixtures", str(fixtures), "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+
+
+def test_cli_missing_tasks_file_is_actionable_without_traceback(tmp_path: Path) -> None:
+    fixtures = tmp_path / "compare_runs"
+    (fixtures / "runs").mkdir(parents=True)
+    completed = _cli(fixtures)
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "Traceback" not in combined
+    assert "tasks.json" in combined
+    assert "missing" in combined.lower() or "not found" in combined.lower()
+
+
+def test_cli_malformed_json_is_actionable_without_traceback(tmp_path: Path) -> None:
+    fixtures = tmp_path / "compare_runs"
+    runs = fixtures / "runs"
+    runs.mkdir(parents=True)
+    (fixtures / "tasks.json").write_text("{not json", encoding="utf-8")
+    (runs / "solo.json").write_text("{}", encoding="utf-8")
+    completed = _cli(fixtures)
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "Traceback" not in combined
+    assert "JSON" in combined or "json" in combined.lower()
+    assert "tasks.json" in combined
+
+
+def test_cli_invalid_task_schema_is_actionable_without_traceback(tmp_path: Path) -> None:
+    fixtures = tmp_path / "compare_runs"
+    runs = fixtures / "runs"
+    runs.mkdir(parents=True)
+    (fixtures / "tasks.json").write_text(
+        json.dumps({"tasks": [{"kind": "exact_json", "expected": {"ok": True}}]}),
+        encoding="utf-8",
+    )
+    (runs / "solo.json").write_text(
+        json.dumps({"name": "solo", "warmup": [], "measured": []}),
+        encoding="utf-8",
+    )
+    completed = _cli(fixtures)
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "Traceback" not in combined
+    assert "schema" in combined.lower() or "id" in combined.lower()
+
+
+def test_unhashable_recorded_task_id(compare_runs):
+    with pytest.raises(compare_runs.CompareRunsError, match="task_id"):
+        compare_runs._validate_recorded_tasks({"measured": [{"task_id": []}]}, ["a"])

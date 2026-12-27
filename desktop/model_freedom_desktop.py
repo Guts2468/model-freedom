@@ -59,6 +59,7 @@ _ensure_backend_on_path()
 from app.inference import reap_owned_inference_children  # noqa: E402
 from app.resources import frontend_dist as resolve_frontend_dist  # noqa: E402
 from app.resources import icon_path as resolve_icon_path  # noqa: E402
+from app.resources import owned_inference_pid_file  # noqa: E402
 from app.resources import user_data_dir  # noqa: E402
 
 
@@ -426,7 +427,10 @@ class ModelFreedomLauncher(QMainWindow):
         print(f"Inference unload status={status}")
 
     def _owned_pid_file(self) -> Path:
-        return self.data_dir / "logs" / "owned-inference.pid"
+        # Share the backend's effective DB path calculation (MODEL_FREEDOM_DB,
+        # relative paths against the backend cwd, default user-data DB).
+        # Path arithmetic only: never initialize or migrate the database here.
+        return owned_inference_pid_file(data_dir=self.data_dir)
 
     def _finish_smoke(self, code: int) -> None:
         self._closing = True

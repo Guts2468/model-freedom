@@ -376,7 +376,7 @@ export interface DeviceStatus {
   gpu: HealthStatus['gpu'];
 }
 
-export type FitHint = 'fits' | 'tight' | 'too-large';
+export type FitHint = 'fits' | 'tight' | 'too-large' | 'unknown';
 
 export interface HubVariant {
   filename: string;

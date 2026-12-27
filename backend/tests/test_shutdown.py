@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -100,6 +101,12 @@ def _pid_alive(pid: int) -> bool:
 def _wait_dead(pid: int, timeout: float = TIMEOUT) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            if stat[stat.rfind(")") + 2] == "Z":
+                return True
+        except OSError:
+            return True
         if not _pid_alive(pid):
             return True
         time.sleep(0.05)
@@ -475,17 +482,165 @@ def test_desktop_cleanup_reaps_owned_child_and_skips_outsiders(tmp_path: Path) -
 
 
 def test_force_stop_rechecks_pid_identity(tmp_path, monkeypatch):
+    import errno
     from app import inference
 
     pid_file = tmp_path / "owned.pid"
     pid_file.write_text('{"pid": 99999, "starttime": "first"}')
-    identities = iter(["first", "replacement"])
+    identities = iter(["first", "first", "replacement"])
     calls = []
     monkeypatch.setattr(inference, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(inference, "read_process_identity", lambda pid: {"starttime": next(identities)})
+    monkeypatch.setattr(os, "pidfd_open", lambda pid, flags=0: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no pidfd")))
     monkeypatch.setattr(os, "kill", lambda pid, sig: calls.append(sig))
     inference.reap_owned_inference_children(pid_file, timeout_s=0)
     assert calls == [signal.SIGTERM]
+
+
+def test_effective_pid_path_tracks_database_configuration(tmp_path: Path, monkeypatch) -> None:
+    from app.resources import effective_db_path, owned_inference_pid_file
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.delenv("MODEL_FREEDOM_DB", raising=False)
+    monkeypatch.setenv("MODEL_FREEDOM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MODEL_FREEDOM_USE_USER_DATA", "1")
+
+    assert effective_db_path(data_dir=data_dir) == data_dir / "model-freedom.db"
+    assert owned_inference_pid_file(data_dir=data_dir) == data_dir / "logs" / "owned-inference.pid"
+
+    external = tmp_path / "external" / "custom.db"
+    monkeypatch.setenv("MODEL_FREEDOM_DB", str(external))
+    assert effective_db_path(data_dir=data_dir) == external
+    assert owned_inference_pid_file(data_dir=data_dir) == external.parent / "logs" / "owned-inference.pid"
+
+    monkeypatch.setenv("MODEL_FREEDOM_DB", "relative/custom.db")
+    assert effective_db_path(data_dir=data_dir) == data_dir / "relative" / "custom.db"
+    assert owned_inference_pid_file(data_dir=data_dir) == data_dir / "relative" / "logs" / "owned-inference.pid"
+
+    assert not (data_dir / "model-freedom.db").exists()
+    assert not (external.parent / "logs").exists()
+    assert not (data_dir / "relative").exists()
+
+
+def _launcher_for_cleanup(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from desktop.model_freedom_desktop import ModelFreedomLauncher
+
+    launcher = ModelFreedomLauncher.__new__(ModelFreedomLauncher)
+    launcher._closing = False
+    launcher._cleaned = False
+    launcher.backend_process = None
+    launcher.backend_port = 1
+    launcher.data_dir = tmp_path / "data"
+    launcher.data_dir.mkdir(parents=True, exist_ok=True)
+    return launcher
+
+
+@pytest.mark.parametrize("db_override", ["external/custom.db", None])
+def test_desktop_cleanup_reaps_owned_child_at_effective_pid_path(
+    tmp_path: Path, monkeypatch, db_override: str | None
+) -> None:
+    from app.resources import owned_inference_pid_file
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MODEL_FREEDOM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MODEL_FREEDOM_USE_USER_DATA", "1")
+    if db_override is None:
+        monkeypatch.delenv("MODEL_FREEDOM_DB", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_FREEDOM_DB", db_override)
+    pid_file = owned_inference_pid_file(data_dir=data_dir)
+
+    owned = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    outsider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    write_owned_pid_record(pid_file, owned.pid)
+    launcher = _launcher_for_cleanup(tmp_path)
+    try:
+        launcher.cleanup()
+        assert _wait_dead(owned.pid), "owned inference child survived cleanup"
+        assert outsider.poll() is None
+    finally:
+        if owned.poll() is None:
+            owned.kill()
+            owned.wait(timeout=2)
+        outsider.kill()
+        outsider.wait(timeout=2)
+
+
+def test_reap_refuses_stale_process_start_time(tmp_path: Path) -> None:
+    from app.inference import reap_owned_inference_children
+
+    outsider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid_file = tmp_path / "owned-inference.pid"
+    pid_file.write_text(
+        json.dumps({"pid": outsider.pid, "starttime": "definitely-not-this-process"})
+    )
+    try:
+        reap_owned_inference_children(pid_file, timeout_s=0.1)
+        time.sleep(0.1)
+        assert outsider.poll() is None
+    finally:
+        outsider.kill()
+        outsider.wait(timeout=2)
+
+
+def test_reap_signals_only_through_verified_pidfd(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    from app import inference
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid_file = tmp_path / "owned-inference.pid"
+    write_owned_pid_record(pid_file, child.pid)
+    signaled: list[int] = []
+    killed: list[int] = []
+    real_send = signal.pidfd_send_signal
+    real_kill = os.kill
+
+    def fake_send(fd: int, sig: int, *args: object) -> None:
+        signaled.append(sig)
+        return real_send(fd, sig, *args)
+
+    def fake_kill(pid: int, sig: int) -> None:
+        if sig != 0:
+            killed.append(sig)
+        return real_kill(pid, sig)
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", fake_send)
+    monkeypatch.setattr(inference.os, "kill", fake_kill)
+    try:
+        inference.reap_owned_inference_children(pid_file, timeout_s=TIMEOUT)
+        assert _wait_dead(child.pid)
+        assert signaled == [signal.SIGTERM]
+        assert killed == []
+    finally:
+        monkeypatch.undo()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+
+
+def test_reap_fails_closed_when_pidfd_identity_is_ambiguous(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    from app import inference
+
+    outsider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid_file = tmp_path / "owned-inference.pid"
+    pid_file.write_text(json.dumps({"pid": outsider.pid, "starttime": "stale"}))
+    signals: list[int] = []
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig, *a: signals.append(sig))
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(sig) if sig != 0 else None)
+    try:
+        inference.reap_owned_inference_children(pid_file, timeout_s=0.1)
+        assert signals == []
+        assert outsider.poll() is None
+    finally:
+        monkeypatch.undo()
+        outsider.kill()
+        outsider.wait(timeout=2)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux child wrapper")
