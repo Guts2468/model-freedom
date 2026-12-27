@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import type { LayoutConfig, NavTab, Settings } from '../types';
 import { pickDirectory } from '../desktopBridge';
@@ -13,6 +13,14 @@ import {
   type AdvisorySettingKey,
 } from '../lib/settingsAssumptions';
 import { DirectoryBrowser } from './DirectoryBrowser';
+
+function focusableElements(root: HTMLElement): HTMLElement[] {
+  const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    element => !element.hasAttribute('disabled') && element.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
 
 interface SettingsPanelProps {
   onClose: () => void;
@@ -49,12 +57,79 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [hfQuery, setHfQuery] = useState('');
   const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const browserLayerRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const browserOpenRef = useRef(browserOpen);
+  const browseButtonRef = useRef<HTMLButtonElement>(null);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (browserOpenRef.current && !browserOpen) {
+      const button = browseButtonRef.current;
+      (button && !button.disabled ? button : panelRef.current)?.focus();
+    }
+    browserOpenRef.current = browserOpen;
+  }, [browserOpen]);
 
   useEffect(() => {
     let active = true;
     void fetchSettings(() => active);
     void fetchScanRoots();
     return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (browserOpenRef.current) {
+          setBrowserOpen(false);
+          return;
+        }
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      // The nested DirectoryBrowser traps its own Tab focus lifecycle.
+      if (browserOpenRef.current) return;
+      const container = panelRef.current;
+      if (!container) return;
+      const items = focusableElements(container);
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const activeEl = document.activeElement;
+      if (event.shiftKey) {
+        if (activeEl === first || activeEl === container || !container.contains(activeEl)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeEl === last || activeEl === container || !container.contains(activeEl)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    const blockPointer = (event: Event) => {
+      const container = browserOpenRef.current ? browserLayerRef.current : panelRef.current;
+      if (!container) return;
+      const target = event.target;
+      if (target instanceof Node && !container.contains(target)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', blockPointer, true);
+    document.addEventListener('click', blockPointer, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', blockPointer, true);
+      document.removeEventListener('click', blockPointer, true);
+      previouslyFocused?.focus();
+    };
   }, []);
 
   const fetchSettings = async (active: () => boolean) => {
@@ -168,10 +243,24 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   };
 
   return (
-    <div className="settings-panel">
+    <>
+      <div
+        className="settings-backdrop"
+        aria-hidden="true"
+        style={{ position: 'fixed', inset: 0, zIndex: 999, background: 'rgba(0, 0, 0, 0.45)' }}
+        onPointerDown={event => event.preventDefault()}
+      />
+      <div
+      className="settings-panel"
+      ref={panelRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+      tabIndex={-1}
+    >
       <div className="settings-header">
-        <h3>Settings</h3>
-        <button onClick={onClose}>✕</button>
+        <h3 id="settings-title">Settings</h3>
+        <button onClick={onClose} aria-label="Close settings">✕</button>
       </div>
       
       <div className="settings-section">
@@ -243,6 +332,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           />
           <button onClick={handleAddRoot} disabled={loading}>Add Root</button>
           <button
+            ref={browseButtonRef}
             onClick={async () => {
               const native = await pickDirectory();
               if (native) {
@@ -268,6 +358,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           </button>
         </div>
         {browserOpen && (
+          <div className="directory-browser-layer" ref={browserLayerRef} style={{ position: 'relative', zIndex: 1002 }}>
           <DirectoryBrowser
             title="Choose a scan root"
             mode="directory"
@@ -286,6 +377,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
               }
             }}
           />
+          </div>
         )}
         <button onClick={handleScan} disabled={loading} className="secondary">Scan Now</button>
       </div>
@@ -293,24 +385,28 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
       <div className="settings-section">
         <h4>Sidebar &amp; layout</h4>
         <div className="config-row">
-          <label>Sidebar width: {layout.sidebarWidth}px</label>
+          <label htmlFor="layout-sidebar-width">Sidebar width: {layout.sidebarWidth}px</label>
           <input
+            id="layout-sidebar-width"
             type="range"
             min={200}
             max={460}
             step={10}
             value={layout.sidebarWidth}
+            aria-label="Sidebar width"
             onChange={e => onLayoutChange({ sidebarWidth: Number(e.target.value) })}
           />
         </div>
         <div className="config-row">
-          <label>Chat list text size: {Math.round(layout.recentsScale * 100)}%</label>
+          <label htmlFor="layout-recents-scale">Chat list text size: {Math.round(layout.recentsScale * 100)}%</label>
           <input
+            id="layout-recents-scale"
             type="range"
             min={0.7}
             max={1.2}
             step={0.05}
             value={layout.recentsScale}
+            aria-label="Chat list text size"
             onChange={e => onLayoutChange({ recentsScale: Number(e.target.value) })}
           />
         </div>
@@ -484,5 +580,6 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
       </div>
       {error && <div className="error">Error: {error}</div>}
     </div>
+    </>
   );
 }

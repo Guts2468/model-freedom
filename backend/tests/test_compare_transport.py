@@ -354,3 +354,218 @@ def test_live_sampling_and_model_change(compare_runs, monkeypatch):
     monkeypatch.setattr(compare_runs, "_stream_chat", stream)
     with pytest.raises(compare_runs.CompareRunsError, match="configuration changed"):
         compare_runs.run_live("http://127.0.0.1:8765")
+
+
+def _completed_stream(text: str = "KEEP: ready") -> dict:
+    return {
+        "text": text,
+        "error": None,
+        "done": True,
+        "run_status": "completed",
+        "prompt_tokens": 4,
+        "completion_tokens": 2,
+        "elapsed_s": 0.1,
+        "ttft_s": 0.01,
+        "tokens_per_second": 20.0,
+    }
+
+
+def test_status_snapshot_keeps_enabled_adapter_ids_and_zero_scales(compare_runs) -> None:
+    snapshot = compare_runs._status_snapshot(
+        {
+            "loaded": True,
+            "model_path": "fixture.gguf",
+            "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0},
+            "adapters": [
+                {"id": 7, "slot": 0, "scale": 0.0, "enabled": True, "path": "/loras/a.gguf"},
+                {"id": 8, "slot": 1, "scale": 0.8, "enabled": False, "path": "/loras/b.gguf"},
+                {"id": "writer", "slot": 2, "alpha": 0.4, "enabled": True, "path": "/loras/c.gguf"},
+            ],
+        }
+    )
+    assert snapshot["adapter_scales"] == [
+        {"id": 7, "scale": 0.0, "slot": 0, "path": "/loras/a.gguf"},
+        {"id": "writer", "scale": 0.4, "slot": 2, "path": "/loras/c.gguf"},
+    ]
+
+
+def test_status_snapshot_detects_adapter_path_change_with_same_identity(compare_runs) -> None:
+    def status(path: str) -> dict:
+        return {
+            "loaded": True,
+            "model_path": "fixture.gguf",
+            "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0},
+            "adapters": [
+                {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": path},
+            ],
+        }
+
+    before = compare_runs._status_snapshot(status("/loras/a.gguf"))
+    after = compare_runs._status_snapshot(status("/loras/b.gguf"))
+    assert before["adapter_scales"] == [
+        {"id": 7, "scale": 0.5, "slot": 0, "path": "/loras/a.gguf"}
+    ]
+    assert after["adapter_scales"] == [
+        {"id": 7, "scale": 0.5, "slot": 0, "path": "/loras/b.gguf"}
+    ]
+    assert before != after
+
+
+def test_run_live_aborts_when_adapter_path_changes(compare_runs, monkeypatch, tmp_path: Path) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_server",
+        "parameters": {"n_ctx": 1024, "temperature": 0.0},
+        "adapters": [
+            {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": "/loras/a.gguf"},
+        ],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(
+        compare_runs,
+        "load_tasks",
+        lambda fixtures: [
+            {
+                "id": "json",
+                "kind": "exact_json",
+                "prompt": "Return JSON",
+                "expected": {"ok": True},
+            }
+        ],
+    )
+
+    def stream(url, payload):
+        status["adapters"][0]["path"] = "/loras/b.gguf"
+        return _completed_stream('{"ok": true}')
+
+    monkeypatch.setattr(compare_runs, "_stream_chat", stream)
+    with pytest.raises(compare_runs.CompareRunsError, match="configuration changed"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+
+
+def test_run_live_rejects_llama_cpp_inprocess_adapters(
+    compare_runs, monkeypatch, tmp_path: Path
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_cpp_inprocess",
+        "parameters": {"temperature": 0.0},
+        "adapters": [
+            {"id": 7, "slot": 0, "scale": 0.5, "enabled": True, "path": "/loras/a.gguf"},
+        ],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(compare_runs, "load_tasks", lambda fixtures: [])
+    monkeypatch.setattr(
+        compare_runs,
+        "_stream_chat",
+        lambda url, payload: (_ for _ in ()).throw(
+            AssertionError("must not score adapters that modify shared scales")
+        ),
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="llama_cpp_inprocess"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+
+
+def test_run_live_sends_reported_adapter_ids_and_scales_for_warmup_and_measured(
+    compare_runs, monkeypatch, tmp_path: Path
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_server",
+        "parameters": {"n_ctx": 1024, "temperature": 0.0, "top_p": 1.0},
+        "adapters": [
+            {"id": 7, "slot": 0, "scale": 0.0, "enabled": True, "path": "/loras/a.gguf"},
+            {"id": 8, "slot": 1, "scale": 1.0, "enabled": False, "path": "/loras/b.gguf"},
+        ],
+    }
+    payloads: list[dict] = []
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(
+        compare_runs,
+        "load_tasks",
+        lambda fixtures: [
+            {
+                "id": "json",
+                "kind": "exact_json",
+                "prompt": "Return JSON",
+                "expected": {"ok": True},
+            }
+        ],
+    )
+
+    def stream(url, payload):
+        payloads.append(payload)
+        return _completed_stream('{"ok": true}')
+
+    monkeypatch.setattr(compare_runs, "_stream_chat", stream)
+    report = compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+    claimed = report["runs"][0]["adapter_scales"]
+    assert claimed == [{"id": 7, "scale": 0.0, "slot": 0, "path": "/loras/a.gguf"}]
+    assert len(payloads) == 2
+    from app.routers.inference import ChatStreamRequest
+
+    for payload in payloads:
+        assert payload["adapters"] == [{"id": 7, "scale": 0.0, "slot": 0}]
+        assert payload["parameters"] == {"temperature": 0.0, "top_p": 1.0}
+        assert payload["use_tools"] is False
+        ChatStreamRequest.model_validate(payload)
+
+
+def test_run_live_rejects_ambiguous_adapter_mapping(compare_runs, monkeypatch, tmp_path: Path) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "llama_server",
+        "parameters": {"temperature": 0.0},
+        "adapters": [
+            {"slot": 0, "scale": 0.5, "enabled": True},
+            {"id": 0, "slot": 1, "scale": 0.7, "enabled": True},
+        ],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(compare_runs, "load_tasks", lambda fixtures: [])
+    monkeypatch.setattr(
+        compare_runs,
+        "_stream_chat",
+        lambda url, payload: (_ for _ in ()).throw(AssertionError("must not score ambiguous adapters")),
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="adapter"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+
+
+def test_run_live_rejects_unsupported_vllm_adapter_mapping(
+    compare_runs, monkeypatch, tmp_path: Path
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "fixture.gguf",
+        "backend": "vllm_http",
+        "parameters": {"temperature": 0.0},
+        "adapters": [{"id": "lora-a", "scale": 1.0, "enabled": True}],
+    }
+    monkeypatch.setattr(compare_runs, "ensure_loaded_loopback", lambda url: status)
+    monkeypatch.setattr(compare_runs, "load_tasks", lambda fixtures: [])
+    monkeypatch.setattr(
+        compare_runs,
+        "_stream_chat",
+        lambda url, payload: (_ for _ in ()).throw(AssertionError("must not score unsupported adapters")),
+    )
+    with pytest.raises(compare_runs.CompareRunsError, match="Unsupported"):
+        compare_runs.run_live("http://127.0.0.1:8765", tmp_path)
+
+
+@pytest.mark.parametrize("adapters", [
+    [{"id": 1, "scale": float("nan")}],
+    [{"id": 1, "scale": float("inf")}],
+    [{"id": 1, "scale": 0, "slot": 0}, {"id": 2, "scale": 1, "slot": 0}],
+    [{"id": 1, "scale": 1, "slot": -1}],
+])
+def test_invalid_live_adapter_values(compare_runs, adapters):
+    with pytest.raises(compare_runs.CompareRunsError, match="adapter"):
+        compare_runs._enabled_adapter_selections({"backend": "llama_server", "adapters": adapters})

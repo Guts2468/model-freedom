@@ -12,7 +12,7 @@ Default mode is offline: recorded SSE fixtures under `scripts/fixtures/compare_r
 - Loopback openers bypass environment proxies and retain redirect refusal.
 - Offline mode performs no network requests and creates no run records.
 - Live retrieval is skipped because attaching files would write chats on the running app store.
-- Persistence-only tasks are skipped unless isolated temporary state is available.
+- Persistence-only tasks are skipped unless isolated temporary state is available. Explicit recorded skips stay visible in the report and do not count as passes.
 - `tokens_per_second` is reported only when a reliable completion token count is present.
 
 ## Commands
@@ -36,11 +36,17 @@ Opt-in loopback benchmark of an already loaded model (backend default `http://12
 python scripts/compare_runs.py --live --base-url http://127.0.0.1:8765 --json
 ```
 
-Non-loopback URLs are rejected.
+Non-loopback URLs are rejected. Missing files, malformed JSON, and invalid task schemas exit with an actionable error and no traceback.
 
 ## Report fields
 
-Each run records model, adapter scales, context, and sampling when the fixture or `/api/inference/status` provides them. Measured tasks record time to the first nonblank answer token in a complete SSE event (reasoning and blank tokens are excluded), elapsed time, pass/fail/skip, and failures. Warm-up results are listed separately and excluded from pass counts.
+Each run records model, adapter scales, context, and sampling when the fixture or `/api/inference/status` provides them. Live mode reads enabled adapters from status and retains each enabled adapter's `id`, `scale`, `slot`, and `path` in the snapshot and drift check, including zero scales. Chat requests send only the `id`, `scale`, and `slot` fields accepted by `ChatStreamRequest`, on both warmup and measured `/api/chat/stream` requests so the published score matches provider adapter selection. Ambiguous mappings (missing or duplicate IDs, invalid slots, or invalid paths) and unsupported mappings such as `vllm_http` or `llama_cpp_inprocess` adapters are rejected instead of scored; `llama_cpp_inprocess` is refused because it mutates shared adapter scales per request. Sampling values from the loaded model are reused, and the benchmark aborts if model, adapters (including paths), context, or sampling change mid-run.
+
+Measured tasks record time to the first nonblank answer token in a complete SSE event (reasoning and blank tokens are excluded), elapsed time, pass/fail/skip, and failures. Warm-up results are listed separately and excluded from pass counts. Offline recorded runs must supply warmup and measured as JSON lists when present; explicit `false`, `0`, `null`, strings, or objects are rejected. They must include every measured task exactly once; missing, duplicate, or unknown task IDs are rejected before summarizing. Measured rows follow `tasks.json` order.
+
+Task schemas validate required fields per kind so malformed tasks cannot pass vacuously: `exact_json` requires `expected`, `code` requires a nonempty `expected_contains` list of nonempty strings, `retrieval` requires a nonempty `relevant_file` and nonempty `must_include` list (with optional `must_exclude`), and `constraints` requires a nonempty `must_include` list, a nonempty `must_start_with` string, or both.
+
+Code scoring collapses unquoted whitespace and discards Python comments entirely (including comments containing apostrophes) while preserving whitespace inside quoted string literals (including `#` characters inside string literals). Generated code is never executed. Each expected snippet and each constraint prefix or marker is checked independently.
 
 A successful stream must reach `done: true` without an error or malformed event. Live streams must also report `run_status: "completed"`, matching `backend/app/routers/inference.py`; partial, cancelled, failed, missing-terminal, and malformed streams fail even when their answer text would otherwise score correctly. Offline fixtures may omit `run_status`, but may not omit `done`.
 
@@ -50,7 +56,7 @@ A successful stream must reach `done: true` without an error or malformed event.
 cd backend && .venv/bin/python -m pytest tests/test_compare_runs.py tests/test_compare_transport.py -q
 ```
 
-The tests cover fragmented UTF-8 and CRLF SSE events, complete-event TTFT measurement, stream errors and terminal validity, proxy handling, missing metrics, skipped tasks, and deterministic offline scoring. Router validation uses a fake local provider and temporary database; no test contacts a live model.
+The tests cover fragmented UTF-8 and CRLF SSE events, complete-event TTFT measurement, stream errors and terminal validity, proxy handling, missing metrics, skipped tasks, adapter request mapping and path drift, explicit phase validation, per-kind task schema validation, comment-aware quoted-literal code scoring, fixture scores (baseline 4/4, candidate 3/4), CLI error handling, and deterministic offline scoring. Router validation uses a fake local provider and temporary database; no test contacts a live model.
 
 ## Limitations
 

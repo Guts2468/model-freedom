@@ -9,6 +9,15 @@ import type { ChatAdapterSelection, CompiledContext, InferenceParameters, LoRAAd
 const SCALE_HELP =
   "LoRA strength (scale): 0 turns the adapter off; 1 applies it at full trained strength; 0.33 blends roughly one third of the adapter into the base model. When stacking several adapters keep their sum near 1.0 so they don't drown out the base model.";
 
+/** Validate a typed LoRA scale on commit; preserve the previous value on invalid input. */
+export function parseScaleDraft(draft: string, fallback: number): number {
+  const trimmed = draft.trim();
+  if (trimmed === '') return fallback;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0 || value > 2) return fallback;
+  return value;
+}
+
 function taskDraftFromState(state: TaskState) {
   return {
     goal: state.goal,
@@ -85,6 +94,19 @@ export function ChatInterface({
   const [taskState, setTaskState] = useState<TaskState | null>(null);
   const [taskDraft, setTaskDraft] = useState({ goal: '', constraints: '', definitionOfDone: '', nextAction: '' });
   const [taskError, setTaskError] = useState('');
+  const [scaleDrafts, setScaleDrafts] = useState<Record<string, string>>({});
+
+  const commitScaleDraft = (path: string, fallback: number) => {
+    const draft = scaleDrafts[path];
+    if (draft === undefined) return;
+    const value = parseScaleDraft(draft, fallback);
+    setScaleDrafts(prev => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    if (value !== fallback) onSetAdapterScale?.(path, value);
+  };
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const taskPanelRef = useRef<HTMLDivElement>(null);
@@ -253,6 +275,14 @@ export function ChatInterface({
   const streamingElsewhereChat = streamingElsewhere
     ? chat.chats.find(item => item.id === streamingChatId)
     : null;
+  // A rerun keeps the original assistant message (with id) on screen until the
+  // server commits a replacement. Only an unsaved in-progress reply is live.
+  const liveAssistant = Boolean(
+    streaming
+    && !streamingElsewhere
+    && lastAssistantIndex >= 0
+    && chatMessages[lastAssistantIndex]?.id == null,
+  );
 
   const composer = (
     <div className="composer">
@@ -392,8 +422,9 @@ export function ChatInterface({
                     )}
                     {inventoryAdapters.map(adapter => {
                       const attached = attachedAdapters.find(item => item.path === adapter.path);
-                      const checked = !!attached;
+                      const checked = !!attached?.enabled;
                       const scale = attached?.scale ?? attached?.alpha ?? adapter.scale ?? adapter.alpha ?? 1;
+                      const draft = scaleDrafts[adapter.path];
                       return (
                         <div key={adapter.path} className="picker-adapter-row menu-adapter-row">
                           <label>
@@ -414,10 +445,15 @@ export function ChatInterface({
                                 className="adapter-scale"
                                 min={0}
                                 max={2}
-                                step={0.05}
-                                value={scale}
+                                step="any"
+                                value={draft ?? String(scale)}
                                 title={SCALE_HELP}
-                                onChange={event => onSetAdapterScale?.(adapter.path, Number(event.target.value))}
+                                aria-label={`LoRA strength for ${adapter.name || adapter.path.split('/').pop()}`}
+                                onChange={event => setScaleDrafts(prev => ({ ...prev, [adapter.path]: event.target.value }))}
+                                onBlur={() => commitScaleDraft(adapter.path, scale)}
+                                onKeyDown={event => {
+                                  if (event.key === 'Enter') commitScaleDraft(adapter.path, scale);
+                                }}
                               />
                             </>
                           )}
@@ -580,11 +616,11 @@ export function ChatInterface({
             </div>
             {msg.role === 'assistant' && msg.reasoning && (
               <details
-                className={`thinking-block ${streaming && idx === lastAssistantIndex && !streamingElsewhere ? 'live' : ''}`}
-                open={streaming && idx === lastAssistantIndex && !streamingElsewhere ? true : undefined}
+                className={`thinking-block ${liveAssistant && idx === lastAssistantIndex ? 'live' : ''}`}
+                open={liveAssistant && idx === lastAssistantIndex ? true : undefined}
               >
                 <summary>
-                  {streaming && idx === lastAssistantIndex && !streamingElsewhere ? 'Thinking…' : 'Thinking process'}
+                  {liveAssistant && idx === lastAssistantIndex ? 'Thinking…' : 'Thinking process'}
                 </summary>
                 <div className="thinking-content">
                   <ReactMarkdown>{msg.reasoning}</ReactMarkdown>

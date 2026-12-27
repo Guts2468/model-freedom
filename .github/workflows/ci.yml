@@ -38,5 +38,16 @@ jobs:
         run: npm --prefix frontend run verify:advisory
       - name: Verify chat reruns
         run: npm --prefix frontend run verify:rerun
+      - name: Verify profiles and adapters
+        run: npm --prefix frontend run verify:profiles
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright Chromium for mounted UI checks
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Verify mounted UI (mock API + Vite loopback)
+        run: npm --prefix frontend run verify:mounted
       - name: Build frontend
         run: npm --prefix frontend run build

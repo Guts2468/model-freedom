@@ -54,29 +54,42 @@ def _tool_signature(name: str, arguments: Any) -> str:
 
 
 def _replay_executor(events: list[dict[str, Any]]) -> Callable[[str, Any, list[str]], str]:
-    """Replay recorded tool results without executing any tool again."""
-    calls_by_id: dict[str, tuple[str, str]] = {}
-    results_by_id: dict[str, str] = {}
+    """Replay recorded tool results in occurrence order without executing tools."""
+    pending: dict[str, list[int]] = {}
+    occurrences: list[dict[str, Any]] = []
     for event in events:
         kind = event.get("kind")
         payload = event.get("payload") or {}
         call_id = str(payload.get("id", ""))
         if kind == "tool_call":
             name = str(payload.get("name", ""))
-            calls_by_id[call_id] = (name, _tool_signature(name, payload.get("arguments") or {}))
-        elif kind == "tool_result":
-            results_by_id[call_id] = str(
-                payload.get("content") or payload.get("content_preview") or ""
+            arguments = payload.get("arguments") or {}
+            occurrences.append(
+                {
+                    "signature": _tool_signature(name, arguments),
+                    "result": None,
+                    "used": False,
+                }
             )
-    pool: dict[str, list[str]] = {}
-    for call_id, (_, signature) in calls_by_id.items():
-        if call_id in results_by_id:
-            pool.setdefault(signature, []).append(results_by_id[call_id])
+            pending.setdefault(call_id, []).append(len(occurrences) - 1)
+        elif kind == "tool_result":
+            waiting = pending.get(call_id) or []
+            if waiting:
+                index = waiting.pop(0)
+                occurrences[index]["result"] = str(
+                    payload.get("content") or payload.get("content_preview") or ""
+                )
 
     def replay(name: str, arguments: Any, roots: list[str]) -> str:
-        remaining = pool.get(_tool_signature(name, arguments))
-        if remaining:
-            return remaining.pop(0)
+        signature = _tool_signature(name, arguments)
+        for occurrence in occurrences:
+            if (
+                not occurrence["used"]
+                and occurrence["result"] is not None
+                and occurrence["signature"] == signature
+            ):
+                occurrence["used"] = True
+                return str(occurrence["result"])
         return (
             "Error: tool execution disabled during rerun to prevent duplicate "
             f"side effects ({name})."
@@ -103,6 +116,8 @@ def _prepare_rerun(store: Store, payload: ChatStreamRequest) -> dict[str, Any]:
     )
     if index is None:
         raise HTTPException(status_code=409, detail="Message to rerun no longer exists")
+    if messages[index]["role"] != "assistant":
+        raise HTTPException(status_code=400, detail="Rerun target must be an assistant message")
     user_index = index - 1
     while user_index >= 0 and messages[user_index]["role"] != "user":
         user_index -= 1
@@ -335,7 +350,7 @@ def create_inference_router() -> APIRouter:
                     inference=active,
                     allow_compaction=rerun is None,
                     tools_enabled=tools_enabled,
-                    prefix_max_message_id=rerun["from_message_id"] if rerun is not None else None,
+                    prefix_max_message_id=rerun["user_message_id"] if rerun is not None else None,
                     max_tool_result_event_id=max_tool_result_event_id,
                     sync_fts=rerun is None,
                 )

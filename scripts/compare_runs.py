@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import io
 import ipaddress
 import json
+import math
 import sys
 import time
+import tokenize
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -394,7 +397,26 @@ def _json_exact_equal(actual: Any, expected: Any) -> bool:
 
 
 def _normalize_code(text: str) -> str:
-    return " ".join(_strip_fences(text).split())
+    """Collapse gaps between Python tokens, keeping literal spelling intact."""
+    out: list[str] = []
+    previous_end = None
+    ignored = {
+        tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT,
+        tokenize.NL, tokenize.NEWLINE, tokenize.ENDMARKER,
+    }
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(_strip_fences(text)).readline):
+            if token.type in ignored:
+                continue
+            if token.type == tokenize.ERRORTOKEN:
+                raise CompareRunsError(f"invalid Python for normalization: {token.string!r}")
+            if previous_end is not None and token.start != previous_end:
+                out.append(" ")
+            out.append(token.string)
+            previous_end = token.end
+    except (tokenize.TokenError, SyntaxError) as error:
+        raise CompareRunsError(f"invalid Python for normalization: {error}") from error
+    return "".join(out)
 
 
 def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
@@ -402,7 +424,14 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
     text = output or ""
     reasons: list[str] = []
 
-    if kind == "exact_json":
+    try:
+        _validate_task_fields(task, str(task.get("id") or ""), Path("<task>"))
+    except CompareRunsError as error:
+        reasons.append(str(error))
+
+    if reasons:
+        pass
+    elif kind == "exact_json":
         try:
             parsed = _extract_json_value(text)
         except (json.JSONDecodeError, TypeError, ValueError) as error:
@@ -411,10 +440,26 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
             if not _json_exact_equal(parsed, task.get("expected")):
                 reasons.append("JSON did not match the expected value")
     elif kind == "code":
-        normalized = _normalize_code(text)
-        for snippet in task.get("expected_contains") or []:
-            if " ".join(str(snippet).split()) not in normalized:
-                reasons.append(f"missing code snippet: {snippet}")
+        try:
+            normalized = _normalize_code(text)
+        except CompareRunsError as error:
+            reasons.append(str(error))
+        else:
+            for snippet in task.get("expected_contains") or []:
+                snippet_text = str(snippet)
+                try:
+                    normalized_snippet = _normalize_code(snippet_text)
+                except CompareRunsError as error:
+                    reasons.append(
+                        f"invalid expected code snippet {snippet_text!r}: {error}"
+                    )
+                    continue
+                if not normalized_snippet:
+                    reasons.append(
+                        f"vacuous expected code snippet after normalization: {snippet_text!r}"
+                    )
+                elif normalized_snippet not in normalized:
+                    reasons.append(f"missing code snippet: {snippet}")
     elif kind == "retrieval":
         relevant = str(task.get("relevant_file") or "")
         if relevant and relevant not in text:
@@ -461,12 +506,128 @@ def tokens_per_second(
     return completion_tokens / generation_s
 
 
+SUPPORTED_TASK_KINDS = {"exact_json", "code", "retrieval", "constraints"}
+
+
+def _validate_string_list_field(
+    task: dict[str, Any],
+    field: str,
+    task_id: str,
+    path: Path,
+    *,
+    allow_empty: bool = False,
+) -> list[str]:
+    value = task.get(field)
+    if not isinstance(value, list):
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} requires {field} to be a list of strings"
+        )
+    if not value and not allow_empty:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} requires a nonempty {field} list"
+        )
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} {field} must contain nonempty strings"
+            )
+    return value
+
+
+def _validate_code_expected_snippet(snippet: str, task_id: str, path: Path) -> None:
+    try:
+        normalized = _normalize_code(snippet)
+    except CompareRunsError as error:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} expected_contains is not valid Python: {error}"
+        ) from error
+    if not normalized:
+        raise CompareRunsError(
+            f"Invalid task schema in {path}: task {task_id} expected_contains must not be comment-only or vacuous after normalization"
+        )
+
+
+def _validate_task_fields(task: dict[str, Any], task_id: str, path: Path) -> None:
+    kind = task["kind"]
+    if kind == "exact_json":
+        if "expected" not in task:
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires an expected value"
+            )
+    elif kind == "code":
+        snippets = _validate_string_list_field(task, "expected_contains", task_id, path)
+        for snippet in snippets:
+            _validate_code_expected_snippet(snippet, task_id, path)
+    elif kind == "retrieval":
+        relevant = task.get("relevant_file")
+        if not isinstance(relevant, str) or not relevant.strip():
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires a nonempty relevant_file string"
+            )
+        _validate_string_list_field(task, "must_include", task_id, path)
+        if "must_exclude" in task:
+            _validate_string_list_field(
+                task, "must_exclude", task_id, path, allow_empty=True
+            )
+    elif kind == "constraints":
+        markers: list[str] = []
+        if "must_include" in task:
+            markers = _validate_string_list_field(
+                task, "must_include", task_id, path, allow_empty=True
+            )
+        prefix = task.get("must_start_with")
+        if "must_start_with" in task and (
+            not isinstance(prefix, str) or not prefix.strip()
+        ):
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} must_start_with must be a nonempty string"
+            )
+        if not markers and not isinstance(prefix, str):
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} requires must_include or must_start_with"
+            )
+
+
+def _read_json(path: Path) -> Any:
+    if not path.is_file():
+        raise CompareRunsError(f"Missing file: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise CompareRunsError(f"Could not read {path}: {error}") from error
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise CompareRunsError(f"Malformed JSON in {path}: {error.msg}") from error
+
+
 def load_tasks(fixtures_dir: Path) -> list[dict[str, Any]]:
-    payload = json.loads((fixtures_dir / "tasks.json").read_text(encoding="utf-8"))
+    path = fixtures_dir / "tasks.json"
+    payload = _read_json(path)
+    if not isinstance(payload, dict):
+        raise CompareRunsError(f"Invalid task schema in {path}: expected a JSON object")
     tasks = payload.get("tasks")
     if not isinstance(tasks, list) or not tasks:
-        raise CompareRunsError(f"No tasks found in {fixtures_dir / 'tasks.json'}")
-    return tasks
+        raise CompareRunsError(f"No tasks found in {path}")
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            raise CompareRunsError(f"Invalid task schema in {path}: task {index} must be an object")
+        task_id = task.get("id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise CompareRunsError(f"Invalid task schema in {path}: task {index} is missing a string id")
+        if task_id in seen:
+            raise CompareRunsError(f"Invalid task schema in {path}: duplicate task id {task_id}")
+        kind = task.get("kind")
+        if kind not in SUPPORTED_TASK_KINDS:
+            raise CompareRunsError(
+                f"Invalid task schema in {path}: task {task_id} has unsupported kind {kind!r}"
+            )
+        _validate_task_fields(task, task_id, path)
+        seen.add(task_id)
+        validated.append(task)
+    return validated
 
 
 def load_recorded_runs(fixtures_dir: Path) -> list[dict[str, Any]]:
@@ -475,10 +636,68 @@ def load_recorded_runs(fixtures_dir: Path) -> list[dict[str, Any]]:
         raise CompareRunsError(f"Recorded runs directory missing: {runs_dir}")
     runs = []
     for path in sorted(runs_dir.glob("*.json")):
-        runs.append(json.loads(path.read_text(encoding="utf-8")))
+        payload = _read_json(path)
+        if not isinstance(payload, dict):
+            raise CompareRunsError(f"Invalid recorded run schema in {path}: expected a JSON object")
+        runs.append(payload)
     if not runs:
         raise CompareRunsError(f"No recorded runs in {runs_dir}")
     return runs
+
+
+def _phase_items(recorded: dict[str, Any], phase: str) -> list[dict[str, Any]]:
+    if phase not in recorded:
+        return []
+    items = recorded[phase]
+    if not isinstance(items, list):
+        raise CompareRunsError(
+            f"Invalid recorded run schema for {recorded.get('name')!r}: {phase} must be a list"
+        )
+    validated: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise CompareRunsError(
+                f"Invalid recorded run schema for {recorded.get('name')!r}: {phase}[{index}] must be an object"
+            )
+        validated.append(item)
+    return validated
+
+
+def _validate_recorded_tasks(
+    recorded: dict[str, Any],
+    task_ids: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    known = set(task_ids)
+    run_name = recorded.get("name") or "unnamed"
+    warmup = _phase_items(recorded, "warmup")
+    measured = _phase_items(recorded, "measured")
+
+    def collect(items: list[dict[str, Any]], phase: str) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for item in items:
+            task_id = item.get("task_id")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise CompareRunsError(f"Recorded run {run_name} requires a nonempty {phase} task_id string")
+            if task_id not in known:
+                raise CompareRunsError(
+                    f"Recorded run {run_name} has unknown {phase} task {task_id!r}"
+                )
+            if task_id in found:
+                raise CompareRunsError(
+                    f"Recorded run {run_name} has duplicate {phase} task {task_id}"
+                )
+            found[str(task_id)] = item
+        return found
+
+    collect(warmup, "warmup")
+    measured_by_id = collect(measured, "measured")
+    missing = [task_id for task_id in task_ids if task_id not in measured_by_id]
+    if missing:
+        raise CompareRunsError(
+            f"Recorded run {run_name} is missing measured tasks: {', '.join(missing)}"
+        )
+    ordered_measured = [measured_by_id[task_id] for task_id in task_ids]
+    return warmup, ordered_measured
 
 
 def _stream_failure(
@@ -599,16 +818,19 @@ def _summarize_run(run_meta: dict[str, Any], warmup: list[dict[str, Any]], measu
 
 def run_offline(fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict[str, Any]:
     fixtures = Path(fixtures_dir)
-    tasks = {task["id"]: task for task in load_tasks(fixtures)}
+    task_list = load_tasks(fixtures)
+    tasks = {task["id"]: task for task in task_list}
+    task_ids = [task["id"] for task in task_list]
     reports = []
     for recorded in load_recorded_runs(fixtures):
+        warmup_items, measured_items = _validate_recorded_tasks(recorded, task_ids)
         warmup = [
             _score_recorded_item(tasks.get(item.get("task_id")), item, "warmup")
-            for item in recorded.get("warmup") or []
+            for item in warmup_items
         ]
         measured = [
             _score_recorded_item(tasks.get(item.get("task_id")), item, "measured")
-            for item in recorded.get("measured") or []
+            for item in measured_items
         ]
         reports.append(_summarize_run(recorded, warmup, measured))
     reports.sort(key=lambda item: str(item.get("name") or ""))
@@ -747,17 +969,84 @@ def _stream_chat(base_url: str, payload: dict[str, Any], timeout: float = 120.0)
     return assembled
 
 
-def _status_snapshot(status: dict[str, Any]) -> dict[str, Any]:
-    adapters = []
-    for adapter in status.get("adapters") or []:
-        if isinstance(adapter, dict):
-            adapters.append(
-                {
-                    "id": adapter.get("id", adapter.get("slot")),
-                    "scale": adapter.get("scale", adapter.get("alpha")),
-                    "path": adapter.get("path"),
-                }
+def _adapter_scale(adapter: dict[str, Any]) -> float:
+    if "scale" in adapter and adapter.get("scale") is not None:
+        value = adapter.get("scale")
+    elif "alpha" in adapter and adapter.get("alpha") is not None:
+        value = adapter.get("alpha")
+    else:
+        raise CompareRunsError("Ambiguous adapter mapping: enabled adapter is missing a scale")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CompareRunsError(f"Ambiguous adapter mapping: invalid adapter scale {value!r}")
+    try:
+        scale = float(value)
+    except OverflowError as exc:
+        raise CompareRunsError("Invalid adapter scale") from exc
+    if not math.isfinite(scale):
+        raise CompareRunsError("Invalid adapter scale: expected a finite number")
+    return scale
+
+
+def _enabled_adapter_selections(status: dict[str, Any]) -> list[dict[str, Any]]:
+    backend = str(status.get("backend") or "")
+    raw_adapters = status.get("adapters") or []
+    if not isinstance(raw_adapters, list):
+        raise CompareRunsError("Ambiguous adapter mapping: status adapters must be a list")
+    enabled: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_slots: set[int] = set()
+    for adapter in raw_adapters:
+        if not isinstance(adapter, dict):
+            raise CompareRunsError("Ambiguous adapter mapping: adapter entries must be objects")
+        if adapter.get("enabled", True) is False:
+            continue
+        adapter_id = adapter.get("id")
+        if isinstance(adapter_id, bool) or not isinstance(adapter_id, (int, str)):
+            raise CompareRunsError(
+                "Ambiguous adapter mapping: enabled adapters need an int or string id"
             )
+        key = str(adapter_id)
+        if key in seen_ids:
+            raise CompareRunsError(f"Ambiguous adapter mapping: duplicate adapter id {adapter_id!r}")
+        seen_ids.add(key)
+        selection: dict[str, Any] = {"id": adapter_id, "scale": _adapter_scale(adapter)}
+        slot = adapter.get("slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+                raise CompareRunsError(f"Ambiguous adapter mapping: invalid adapter slot {slot!r}")
+            if slot in seen_slots:
+                raise CompareRunsError(f"Ambiguous adapter mapping: duplicate adapter slot {slot}")
+            seen_slots.add(slot)
+            selection["slot"] = slot
+        if "path" in adapter:
+            path = adapter.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise CompareRunsError(
+                    f"Ambiguous adapter mapping: invalid adapter path {path!r}"
+                )
+            selection["path"] = path
+        enabled.append(selection)
+    if enabled and backend == "vllm_http":
+        raise CompareRunsError(
+            "Unsupported adapter mapping: vllm_http cannot apply per-request LoRA scales"
+        )
+    if enabled and backend == "llama_cpp_inprocess":
+        raise CompareRunsError(
+            "Unsupported adapter mapping: llama_cpp_inprocess modifies shared adapter scales per request"
+        )
+    return enabled
+
+
+def _chat_adapter_request(adapter: dict[str, Any]) -> dict[str, Any]:
+    """Project a snapshot adapter onto ChatAdapterSelection's schema fields."""
+    request: dict[str, Any] = {"id": adapter["id"], "scale": adapter["scale"]}
+    if "slot" in adapter:
+        request["slot"] = adapter["slot"]
+    return request
+
+
+def _status_snapshot(status: dict[str, Any]) -> dict[str, Any]:
+    adapters = _enabled_adapter_selections(status)
     parameters = status.get("parameters") if isinstance(status.get("parameters"), dict) else {}
     sampling_keys = (
         "temperature",
@@ -808,6 +1097,9 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             "system_prompt": task.get("system_prompt") or "",
             "history": task.get("history") or [],
             "use_tools": False,
+            "adapters": [
+                _chat_adapter_request(adapter) for adapter in snapshot["adapter_scales"]
+            ],
         }
         check_configuration()
         assembled = _stream_chat(base_url, payload)
@@ -837,7 +1129,7 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
         "id": "warmup",
         "kind": "constraints",
         "prompt": "Reply with the single word ready.",
-        "must_include": [],
+        "must_include": ["ready"],
     }
     warmup = [execute(warmup_task, "warmup")]
     measured = [execute(task, "measured") for task in tasks]
@@ -935,6 +1227,9 @@ def main(argv: list[str] | None = None) -> int:
             report = run_offline(args.fixtures)
     except CompareRunsError as error:
         print(str(error), file=sys.stderr)
+        return 2
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        print(f"Compare failed: {error}", file=sys.stderr)
         return 2
     if args.json:
         json.dump(report, sys.stdout, indent=2, sort_keys=True)

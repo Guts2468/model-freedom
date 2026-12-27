@@ -1,4 +1,5 @@
 import hashlib
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -119,32 +120,108 @@ class MemoryEstimateRequest(BaseModel):
     n_gpu_layers: int | None = None
 
 
-_SHARD_GGUF = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_SHARD_GGUF = re.compile(
+    r"^(?P<basename>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
+)
+_MAX_SPLIT_PARTS = 1000
+_MAX_FOLDER_SCAN_ENTRIES = 10_000
+_MAX_FOLDER_SCAN_DEPTH = 4
+
+
+def is_split_gguf_name(name: str) -> bool:
+    match = _SHARD_GGUF.fullmatch(name)
+    if match is None:
+        return False
+    part = int(match.group("part"))
+    total = int(match.group("total"))
+    return not (part == 1 and total == 1)
+
+
+def _iter_folder_files(folder: Path) -> list[Path]:
+    """Walk a model folder without following symlinks, within fixed bounds."""
+    found: list[Path] = []
+    pending = [(folder, 0)]
+    remaining = _MAX_FOLDER_SCAN_ENTRIES
+    while pending:
+        current, depth = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise ValueError("Model folder exceeds the bounded scan limit")
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < _MAX_FOLDER_SCAN_DEPTH:
+                            pending.append((Path(entry.path), depth + 1))
+                    elif entry.is_file(follow_symlinks=False):
+                        found.append(Path(entry.path))
+        except OSError as error:
+            raise ValueError(f"Cannot read model folder: {current}") from error
+    found.sort()
+    return found
+
+
+def _is_gguf_helper(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered.startswith("mmproj")
+        or lowered.startswith("mtp-")
+        or bool(re.search(r"(?:^|[._ -])(?:lora|adapter)(?:[._ -]|$)", lowered))
+        or lowered.endswith(".part")
+    )
+
+
+def _validate_split_families(families: dict[tuple[Path, str], dict[str, Any]]) -> None:
+    for (parent, basename), family in families.items():
+        total = family["total"]
+        parts = family["parts"]
+        if len(parts) != total or min(parts) != 1 or max(parts) != total:
+            raise ValueError(
+                f"Incomplete split GGUF set for {basename} in {parent}: "
+                f"expected parts 1..{total}, found {sorted(parts)}"
+            )
 
 
 def resolve_model_folder(folder: Path) -> Path:
     """Resolve a model folder to the GGUF file llama-server should load.
 
-    Picks the single loadable GGUF (first shard of a split set). Raises a
-    ValueError with an actionable message when the folder has several models,
-    only safetensors, or nothing usable.
+    Picks the single loadable GGUF (first shard of a validated split set).
+    Raises a ValueError with an actionable message when a split set is
+    incomplete/inconsistent, the folder has several models, only safetensors,
+    or nothing usable.
     """
+    files = _iter_folder_files(folder)
     candidates: list[Path] = []
-    for path in sorted(p for p in folder.rglob("*") if p.suffix.lower() == ".gguf"):
-        if not path.is_file():
+    families: dict[tuple[Path, str], dict[str, Any]] = {}
+    for path in files:
+        if path.suffix.lower() != ".gguf" or not path.is_file():
             continue
-        lowered = path.name.lower()
-        if (
-            lowered.startswith("mmproj")
-            or lowered.startswith("mtp-")
-            or re.search(r"(?:^|[._ -])(?:lora|adapter)(?:[._ -]|$)", lowered)
-            or lowered.endswith(".part")
-        ):
+        if _is_gguf_helper(path.name):
             continue
-        match = _SHARD_GGUF.search(path.name)
-        if match and int(match.group(1)) > 1:
-            continue  # llama-server loads the split set from its first shard
-        candidates.append(path)
+        match = _SHARD_GGUF.fullmatch(path.name)
+        if match is None:
+            candidates.append(path)
+            continue
+        total = int(match.group("total"))
+        part = int(match.group("part"))
+        if not 1 <= total <= _MAX_SPLIT_PARTS or not 1 <= part <= total:
+            raise ValueError(f"Invalid split GGUF part number in {path.name}")
+        key = (path.parent.resolve(), match.group("basename"))
+        family = families.get(key)
+        if family is None:
+            family = {"total": total, "parts": {}}
+            families[key] = family
+        elif family["total"] != total:
+            raise ValueError(
+                f"Inconsistent split GGUF total in {path.parent}: "
+                f"{match.group('basename')} declares {total} and {family['total']} parts"
+            )
+        if part in family["parts"]:
+            raise ValueError(f"Duplicate split GGUF part {part} in {path.parent}: {path.name}")
+        family["parts"][part] = path
+    _validate_split_families(families)
+    for family in families.values():
+        candidates.append(family["parts"][1])  # llama-server loads split sets from the first shard
     if len(candidates) == 1:
         return candidates[0]
     if len(candidates) > 1:
@@ -154,7 +231,7 @@ def resolve_model_folder(folder: Path) -> Path:
             f"Folder contains {len(candidates)} GGUF models: {names}{more}. "
             "Pick a specific file, or point at a folder with one model."
         )
-    if any(folder.rglob("*.safetensors")):
+    if any(item.suffix.lower() == ".safetensors" for item in files):
         raise ValueError(
             "This folder is a Hugging Face safetensors model. llama-server only serves GGUF files; "
             "convert it first with llama.cpp's convert_hf_to_gguf.py, then load the resulting .gguf."
@@ -289,7 +366,13 @@ def create_core_router(store: Store) -> APIRouter:
         for model in models:
             path = Path(str(model["path"]))
             model["exists"] = path.exists()
-            model["fit"] = classify_fit(int(model.get("size_bytes") or 0), device)
+            metadata = model.get("metadata") or {}
+            if is_split_gguf_name(path.name) or metadata.get("split.count", 1) != 1:
+                # First-shard size is only a fraction of the model; never report
+                # a fit verdict from it without aggregating verified shards.
+                model["fit"] = "unknown"
+            else:
+                model["fit"] = classify_fit(int(model.get("size_bytes") or 0), device)
         return models
 
     @router.post("/models/memory-estimate")

@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""Mounted React verification for composer, model picker, Settings, and reruns.
+
+Starts a synthetic local API and Vite, then drives Chromium through Playwright.
+No real user data, model files, or external services are used.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+API_HOST = "127.0.0.1"
+API: str
+
+LOCK = threading.Lock()
+STREAM_GATE = threading.Event()
+STREAM_GATE.set()
+STATE = {
+    "settings_delay_s": 0.0,
+    "settings_fail": False,
+    "stream_hold": False,
+    "load_calls": [],
+    "streams_started": 0,
+    "streams_finished": 0,
+    "last_stream_had_rerun": False,
+}
+SETTINGS = {
+    "hf_opt_in": False,
+    "file_tools_enabled": False,
+    "vllm_opt_in": False,
+    "setup_complete": True,
+    "skill_router_enabled": False,
+    "memory_estimate_cache_type_k": None,
+    "memory_estimate_cache_type_v": None,
+    "memory_estimate_runtime_overhead_bytes": None,
+    "memory_estimate_reserve_bytes": None,
+}
+MODEL = {
+    "path": "/synthetic/tiny.gguf",
+    "name": "tiny.gguf",
+    "format": "gguf",
+    "size_bytes": 1048576,
+    "modified_at": 1,
+    "exists": True,
+    "metadata": {"quantization": "Q4_K_M", "architecture": "llama", "context_length": 4096},
+}
+ADAPTER = {
+    "id": 1,
+    "path": "/synthetic/style.gguf",
+    "name": "Style",
+    "alpha": 1.0,
+    "scale": 1.0,
+    "enabled": True,
+    "role": "general",
+}
+CHAT = {
+    "id": 1,
+    "title": "Synthetic chat",
+    "project_id": None,
+    "skills": [],
+    "transcript_version": 1,
+    "attachments": [],
+    "messages": [
+        {"id": 1, "role": "user", "content": "hello"},
+        {"id": 2, "role": "assistant", "content": "ORIGINAL-ANSWER", "reasoning": "ORIGINAL-REASONING"},
+    ],
+}
+INFERENCE = {"backend_available": True, "loaded": False, "adapters": [], "backend": "llama_server"}
+
+
+def reset_chat() -> None:
+    CHAT.update({
+        "transcript_version": 1,
+        "messages": [
+            {"id": 1, "role": "user", "content": "hello"},
+            {"id": 2, "role": "assistant", "content": "ORIGINAL-ANSWER", "reasoning": "ORIGINAL-REASONING"},
+        ],
+    })
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _send(self, status, payload):
+        body = payload if isinstance(payload, (bytes, bytearray)) else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/health":
+            return self._send(200, {
+                "status": "ok", "local_only": True, "database": "ok", "telemetry": False,
+                "llama_server": {"available": True, "path": "/synthetic/llama-server", "detail": "synthetic"},
+            })
+        if path == "/api/settings":
+            with LOCK:
+                delay = STATE["settings_delay_s"]
+            if delay:
+                time.sleep(delay)
+            with LOCK:
+                return self._send(200, dict(SETTINGS))
+        if path == "/api/scan-roots":
+            return self._send(200, {"roots": ["/synthetic"]})
+        if path == "/api/fs/browse" or path.startswith("/api/fs/browse?"):
+            query = parse_qs(urlparse(self.path).query)
+            current = (query.get("path") or ["/synthetic"])[0]
+            parent = "/synthetic" if current != "/synthetic" else None
+            if current == "/synthetic":
+                entries = [{"name": "models", "path": "/synthetic/models", "is_dir": True, "size_bytes": 0}]
+            else:
+                entries = [{"name": "tiny.gguf", "path": f"{current}/tiny.gguf", "is_dir": False, "size_bytes": 1024}]
+            return self._send(200, {"path": current, "parent": parent, "entries": entries})
+        if path == "/api/models":
+            return self._send(200, [MODEL])
+        if path == "/api/inference/status":
+            with LOCK:
+                return self._send(200, dict(INFERENCE))
+        if path == "/api/adapters":
+            return self._send(200, [ADAPTER])
+        if path in {"/api/projects", "/api/skills", "/api/serving-profiles"}:
+            return self._send(200, [])
+        if path == "/api/chats":
+            return self._send(200, [CHAT])
+        if path == "/api/chats/1":
+            return self._send(200, CHAT)
+        if path == "/api/chats/1/context":
+            return self._send(200, {"total_tokens": 12, "budget_tokens": 4096, "sections": []})
+        if path == "/__harness/state":
+            with LOCK:
+                return self._send(200, {
+                    "load_calls": list(STATE["load_calls"]),
+                    "inference": dict(INFERENCE),
+                    "streams_started": STATE["streams_started"],
+                    "streams_finished": STATE["streams_finished"],
+                    "last_stream_had_rerun": STATE["last_stream_had_rerun"],
+                })
+        return self._send(404, {"detail": f"missing {path}"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        body = self._read_json()
+        if path == "/__harness/config":
+            with LOCK:
+                if "settings_delay_s" in body:
+                    STATE["settings_delay_s"] = float(body["settings_delay_s"])
+                if "settings_fail" in body:
+                    STATE["settings_fail"] = bool(body["settings_fail"])
+                if "stream_hold" in body:
+                    STATE["stream_hold"] = bool(body["stream_hold"])
+                    if STATE["stream_hold"]:
+                        STREAM_GATE.clear()
+                    else:
+                        STREAM_GATE.set()
+                if body.get("release_stream"):
+                    STREAM_GATE.set()
+                if body.get("reset_loads"):
+                    STATE["load_calls"] = []
+                if body.get("reset_streams"):
+                    STATE["streams_started"] = 0
+                    STATE["streams_finished"] = 0
+                    STATE["last_stream_had_rerun"] = False
+                if body.get("reset_chat"):
+                    reset_chat()
+                if body.get("unload"):
+                    INFERENCE.update({"loaded": False, "model_path": None, "adapters": []})
+            return self._send(200, {"ok": True})
+        if path == "/api/scan-roots":
+            root = body.get("path") or body.get("root")
+            return self._send(200, {"roots": ["/synthetic"]})
+        if path == "/api/settings":
+            with LOCK:
+                fail = STATE["settings_fail"]
+                delay = STATE["settings_delay_s"]
+            if delay:
+                time.sleep(delay)
+            if fail:
+                return self._send(500, {"detail": "synthetic save failed"})
+            with LOCK:
+                SETTINGS.update(body)
+                return self._send(200, dict(SETTINGS))
+        if path == "/api/inference/load":
+            with LOCK:
+                STATE["load_calls"].append(body)
+                INFERENCE.update({
+                    "backend_available": True,
+                    "loaded": True,
+                    "model_path": body.get("model_path"),
+                    "parameters": body.get("parameters"),
+                    "adapters": body.get("loras") or [],
+                    "backend": body.get("backend") or "llama_server",
+                })
+                return self._send(200, dict(INFERENCE))
+        if path == "/api/inference/unload":
+            with LOCK:
+                INFERENCE.update({"loaded": False, "model_path": None, "adapters": []})
+            return self._send(200, {"unloaded": True})
+        if path == "/api/models/memory-estimate":
+            return self._send(200, {
+                "status": "advisory_within_reported_budget",
+                "estimated_total_bytes": 200000000,
+                "free_vram_bytes": 8000000000,
+                "components": {"estimated_total_bytes": 200000000, "kv_cache_bytes": 1000000, "weight_proxy_bytes": 1048576},
+                "disclaimer": "Advisory estimate only",
+            })
+        if path == "/api/chat/stream":
+            is_rerun = bool(body.get("rerun_from_message_id"))
+            with LOCK:
+                hold = STATE["stream_hold"]
+                STATE["streams_started"] += 1
+                STATE["last_stream_had_rerun"] = is_rerun
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if hold and not STREAM_GATE.wait(timeout=30):
+                self.wfile.write(b"data: {\"error\":\"stream hold timed out\"}\n\n\n")
+                self.wfile.flush()
+                with LOCK:
+                    STATE["streams_finished"] += 1
+                return
+            # Commit before notifying the client. Only the refreshed chat carries this text.
+            with LOCK:
+                if is_rerun:
+                    CHAT["messages"] = [
+                        {"id": 1, "role": "user", "content": "hello"},
+                        {"id": 3, "role": "assistant", "content": "SAVED-REPLACEMENT", "reasoning": "NEW-REASONING"},
+                    ]
+                    CHAT["transcript_version"] = 2
+                STATE["streams_finished"] += 1
+            events = [
+                {"reasoning": "NEW-REASONING"},
+                {"token": "REPLACEMENT"},
+                {"rerun_committed": True, "message_id": 3, "transcript_version": 2},
+                {"run_status": "completed"},
+                {"done": True},
+            ]
+            for event in events:
+                payload = json.dumps(event, separators=(",", ":"))
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            return
+        return self._send(404, {"detail": f"missing {path}"})
+
+    def do_PATCH(self):
+        return self._send(200, CHAT)
+
+    def do_DELETE(self):
+        return self._send(204, b"")
+
+
+def api(path, payload=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        API + path,
+        data=data,
+        method="POST" if payload is not None else "GET",
+        headers={"Content-Type": "application/json"} if payload is not None else {},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else None
+
+
+def wait_http(url, server, timeout=20):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError("Vite exited before becoming ready")
+        try:
+            with urllib.request.urlopen(url, timeout=1) as resp:
+                if resp.status < 500:
+                    return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(0.15)
+    raise RuntimeError(f"timed out waiting for {url}: {last}")
+
+
+def accessible_name(locator):
+    return locator.evaluate(
+        """el => el.getAttribute('aria-label')
+            || el.getAttribute('aria-labelledby')
+            || (el.labels && el.labels[0] && el.labels[0].textContent)
+            || ''"""
+    )
+
+
+def replace_typed(locator, text):
+    locator.click(click_count=3)
+    locator.type(text, delay=30)
+
+
+def ensure_playwright_browsers():
+    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    home_cache = Path.home() / ".cache" / "ms-playwright"
+    if configured and not Path(configured).exists() and home_cache.exists():
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(home_cache)
+    elif not configured and home_cache.exists():
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(home_cache)
+
+
+def run_checks(app_url):
+    results = []
+
+    def report(name, ok, detail):
+        status = "PASS" if ok else "FAIL"
+        print(f"{status} {name}: {detail}", flush=True)
+        results.append(ok)
+        return ok
+
+    api("/__harness/config", {
+        "reset_loads": True, "reset_chat": True, "unload": True,
+        "settings_delay_s": 0, "settings_fail": False, "stream_hold": False,
+    })
+
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.goto(app_url, wait_until="networkidle")
+        page.wait_for_selector("button.model-picker-toggle")
+        page.click("button.model-picker-toggle")
+        page.wait_for_selector(".model-picker-panel")
+        opener = page.get_by_role("button", name="Browse GGUF", exact=True)
+        opener.click()
+        dialog = page.locator(".directory-browser")
+        dialog.wait_for()
+        folder = dialog.locator(".browse-list button").last
+        folder.wait_for(timeout=3000)
+        close = dialog.get_by_role("button", name="Close browser")
+        close.focus()
+        page.keyboard.press("Shift+Tab")
+        report("model browser wraps reverse Tab", folder.evaluate(
+            "el => document.activeElement === el"
+        ), "focus remains inside")
+        page.keyboard.press("Tab")
+        report("model browser wraps forward Tab", close.evaluate(
+            "el => document.activeElement === el"
+        ), "close button focused")
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="detached", timeout=3000)
+        report("model browser restores opener focus", opener.count() == 1 and opener.evaluate(
+            "el => document.activeElement === el"
+        ), "picker remains open")
+        page.click("button.picker-row")
+        page.click("button.primary:has-text('Load')")
+        page.wait_for_selector("text=Ready when you are")
+        page.locator(".recent-item").first.click()
+        page.wait_for_selector("text=ORIGINAL-ANSWER")
+        loads_before = api("/__harness/state")["load_calls"]
+
+        page.click("button.plus-btn")
+        page.wait_for_selector(".composer-menu")
+        composer_row = page.locator(".composer-menu .menu-adapter-row")
+        composer_row.locator("input[type=checkbox]").check()
+        scale = composer_row.locator("input.adapter-scale")
+        replace_typed(scale, "0.33")
+        typed = scale.input_value()
+        report("composer types 0.33", typed == "0.33", f"value={typed!r}")
+        scale.press("Enter")
+        after_enter = scale.input_value()
+        report("composer Enter commits 0.33", after_enter in {"0.33", "0.330"}, f"value={after_enter!r}")
+        replace_typed(scale, "0")
+        scale.press("Enter")
+        after_zero = scale.input_value()
+        report("composer Enter commits zero", after_zero in {"0", "0.0"}, f"value={after_zero!r}")
+        replace_typed(scale, "0.33")
+        scale.blur()
+        after_blur = scale.input_value()
+        report("composer blur commits 0.33", after_blur in {"0.33", "0.330"}, f"value={after_blur!r}")
+        composer_row.locator("input[type=checkbox]").uncheck()
+        checked = composer_row.locator("input[type=checkbox]").is_checked()
+        scale_inputs = composer_row.locator("input.adapter-scale").count()
+        report("composer disable hides scale and unchecks", (not checked) and scale_inputs == 0, f"checked={checked} scale_inputs={scale_inputs}")
+        composer_row.locator("input[type=checkbox]").check()
+        restored = composer_row.locator("input.adapter-scale").input_value()
+        report("composer re-enable restores one scale", restored in {"0.33", "0.330"}, f"value={restored!r}")
+        composer_name = accessible_name(composer_row.locator("input.adapter-scale"))
+        report("composer scale has accessible name", bool(str(composer_name).strip()), f"name={composer_name!r}")
+        page.mouse.click(10, 10)
+        report("composer outside click dismisses", page.locator(".composer-menu").count() == 0, f"menus={page.locator('.composer-menu').count()}")
+
+        page.click("button.model-picker-toggle")
+        page.wait_for_selector(".model-picker-panel")
+        picker_row = page.locator(".model-picker-panel .picker-adapter-row")
+        report("picker shows enabled adapter checked", picker_row.locator("input[type=checkbox]").is_checked(), "checked")
+        picker_scale = picker_row.locator("input.adapter-scale")
+        replace_typed(picker_scale, "1")
+        picker_scale.blur()
+        picker_scale = picker_row.locator("input.adapter-scale")
+        picker_scale.click(click_count=3)
+        intermediates = []
+        for ch in ["0", ".", "3", "3"]:
+            picker_scale.type(ch, delay=30)
+            intermediates.append(picker_scale.input_value())
+        picker_typed = picker_scale.input_value()
+        report(
+            "picker types 0.33",
+            picker_typed == "0.33",
+            f"intermediates={intermediates!r} typed={picker_typed!r}",
+        )
+        picker_scale.press("Enter")
+        picker_enter = picker_scale.input_value()
+        report("picker Enter keeps 0.33", picker_enter in {"0.33", "0.330"}, f"value={picker_enter!r}")
+        replace_typed(picker_scale, "0")
+        picker_scale.blur()
+        picker_zero = picker_scale.input_value()
+        report("picker blur commits zero", picker_zero in {"0", "0.0"}, f"value={picker_zero!r}")
+        picker_row.locator("input[type=checkbox]").click()
+        picker_checked_after = picker_row.locator("input[type=checkbox]").is_checked()
+        picker_scale_count = picker_row.locator("input.adapter-scale").count()
+        report("picker disable unchecks and hides scale", (not picker_checked_after) and picker_scale_count == 0, f"checked={picker_checked_after} scale_inputs={picker_scale_count}")
+        picker_row.locator("input[type=checkbox]").click()
+        picker_restored = picker_row.locator("input.adapter-scale").input_value()
+        report("picker re-enable restores one scale", picker_restored in {"0", "0.0"}, f"value={picker_restored!r}")
+        picker_name = accessible_name(picker_row.locator("input.adapter-scale"))
+        report("picker scale has accessible name", bool(str(picker_name).strip()), f"name={picker_name!r}")
+        page.mouse.click(10, 10)
+        report("picker outside click dismisses", page.locator(".model-picker-panel").count() == 0, f"panels={page.locator('.model-picker-panel').count()}")
+
+        loads_after = api("/__harness/state")["load_calls"]
+        report("adapter edits never auto-load", len(loads_after) == len(loads_before), f"before={len(loads_before)} after={len(loads_after)}")
+
+        page.click("button.gear-btn")
+        page.wait_for_selector(".settings-panel")
+        slider_names = page.locator(".settings-panel input[type=range]").evaluate_all(
+            """els => els.map(el => el.getAttribute('aria-label')
+                || el.getAttribute('aria-labelledby')
+                || (el.labels && el.labels[0] && el.labels[0].textContent)
+                || '')"""
+        )
+        report("settings sliders have accessible names", all(str(name).strip() for name in slider_names) and len(slider_names) == 2, f"names={slider_names!r}")
+        in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
+        report("opening settings moves keyboard focus into the dialog", in_settings, f"in_settings={in_settings}")
+        page.keyboard.press("Tab")
+        tab_in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
+        report("tab keeps focus inside settings", tab_in_settings, f"in_settings={tab_in_settings}")
+        page.fill("#advisory-overhead", "12")
+        api("/__harness/config", {"settings_fail": True})
+        page.click("button:has-text('Save Settings')")
+        page.wait_for_selector(".settings-panel .error")
+        kept = page.input_value("#advisory-overhead")
+        err = page.locator(".settings-panel .error").inner_text()
+        report("failed save keeps draft and shows error", kept == "12" and "fail" in err.lower(), f"draft={kept!r} err={err!r}")
+        api("/__harness/config", {"settings_fail": False})
+
+        page.locator(".settings-panel").focus()
+        page.keyboard.press("Shift+Tab")
+        shift_in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
+        report("shift+tab from focused settings dialog keeps focus inside", shift_in_settings, f"in_settings={shift_in_settings}")
+        page.locator(".settings-backdrop").click(position={"x": 5, "y": 5}, force=True)
+        backdrop_open = page.locator(".settings-panel").count() == 1
+        report("settings backdrop keeps the dialog open", backdrop_open, f"open={backdrop_open}")
+        page.locator(".add-root button:has-text('Browse')").click()
+        page.wait_for_selector(".directory-browser")
+        in_browser = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.directory-browser'))")
+        report("nested scan-root browser receives focus", in_browser, f"in_browser={in_browser}")
+        page.locator(".directory-browser").focus()
+        page.keyboard.press("Shift+Tab")
+        shift_in_browser = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.directory-browser'))")
+        report("shift+tab from focused browser dialog keeps focus inside", shift_in_browser, f"in_browser={shift_in_browser}")
+        page.keyboard.press("Escape")
+        report("nested escape restores Browse focus", page.locator(".add-root button:has-text('Browse')").evaluate("el => document.activeElement === el"), "Browse focus")
+        report("escape closes only the nested browser", page.locator(".directory-browser").count() == 0 and page.locator(".settings-panel").count() == 1, f"browser={page.locator('.directory-browser').count()} settings={page.locator('.settings-panel').count()}")
+        page.keyboard.press("Escape")
+        report("escape closes settings after nested browser is dismissed", page.locator(".settings-panel").count() == 0, f"settings={page.locator('.settings-panel').count()}")
+        report("closing settings restores opener focus", page.locator("button.gear-btn").evaluate("el => document.activeElement === el"), "Settings opener")
+
+        api("/__harness/config", {"settings_delay_s": 1.2})
+        page.click("button.gear-btn")
+        page.wait_for_selector(".settings-panel")
+        disabled_during_load = page.locator("#advisory-reserve").is_disabled()
+        page.wait_for_selector("#advisory-reserve:not([disabled])", timeout=5000)
+        page.fill("#advisory-reserve", "7")
+        report("slow settings load disables inputs until the response arrives", disabled_during_load and page.input_value("#advisory-reserve") == "7", f"disabled_during_load={disabled_during_load}")
+        api("/__harness/config", {"settings_delay_s": 0})
+        page.keyboard.press("Escape")
+
+        page.set_viewport_size({"width": 390, "height": 720})
+        page.click("button.model-picker-toggle")
+        page.wait_for_selector(".model-picker-panel")
+        box = page.locator(".model-picker-panel").bounding_box()
+        fits = bool(box) and box["x"] >= 0 and box["x"] + box["width"] <= 391
+        report("narrow viewport keeps picker in view", fits, f"box={box}")
+        page.keyboard.press("Escape")
+        page.click("button.gear-btn")
+        page.wait_for_selector(".settings-panel")
+        sbox = page.locator(".settings-panel").bounding_box()
+        report("narrow viewport keeps settings usable", bool(sbox) and sbox["width"] <= 390, f"box={sbox}")
+        page.keyboard.press("Escape")
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        api("/__harness/config", {"reset_chat": True, "reset_streams": True, "stream_hold": True})
+        page.locator(".recent-item").first.click()
+        page.wait_for_selector("text=ORIGINAL-ANSWER")
+        page.click("button:has-text('Rerun')")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if api("/__harness/state")["streams_started"] >= 1:
+                break
+            time.sleep(0.05)
+        harness_mid = api("/__harness/state")
+        live = page.locator(".thinking-block.live").count()
+        thinking = page.locator("text=Thinking…").count()
+        original_visible = page.locator("text=ORIGINAL-ANSWER").count()
+        report(
+            "held rerun keeps original visible until the stream completes",
+            harness_mid["streams_started"] == 1 and harness_mid["last_stream_had_rerun"] and harness_mid["streams_finished"] == 0
+            and live == 0
+            and thinking == 0
+            and original_visible == 1,
+            f"harness={harness_mid} live={live} thinking={thinking} original_visible={original_visible}",
+        )
+        api("/__harness/config", {"release_stream": True, "stream_hold": False})
+        page.wait_for_selector("text=SAVED-REPLACEMENT", timeout=8000)
+        harness = api("/__harness/state")
+        report(
+            "rerun stream terminates and refreshes committed transcript",
+            page.locator("text=ORIGINAL-ANSWER").count() == 0
+            and harness["streams_finished"] == 1
+            and harness["last_stream_had_rerun"],
+            f"harness={harness}",
+        )
+
+        browser.close()
+
+    failed = sum(1 for ok in results if not ok)
+    print(f"\n{len(results) - failed}/{len(results)} mounted checks passed", flush=True)
+    return 1 if failed else 0
+
+
+def main():
+    ensure_playwright_browsers()
+    try:
+        import playwright  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(f"Playwright is required for mounted verification: {exc}") from exc
+
+    global API
+    with ThreadingHTTPServer((API_HOST, 0), Handler) as api_server:
+        API = f"http://{API_HOST}:{api_server.server_port}"
+        # Keep the test proxy separate from any desktop API or Vite dev server.
+        with socket.socket() as sock:
+            sock.bind((API_HOST, 0))
+            port = sock.getsockname()[1]
+        app_url = f"http://{API_HOST}:{port}"
+        script = """
+            import {createServer} from 'vite';
+            const server = await createServer({logLevel: 'error', server: {
+                host: '127.0.0.1', port: Number(process.argv[1]), strictPort: true,
+                proxy: {'/api': {target: process.argv[2], changeOrigin: true}}
+            }});
+            await server.listen();
+        """
+        with subprocess.Popen(
+            ["node", "--input-type=module", "-e", script, str(port), API], cwd=ROOT
+        ) as vite:
+            threading.Thread(target=api_server.serve_forever, daemon=True).start()
+            try:
+                wait_http(app_url, vite)
+                return run_checks(app_url)
+            finally:
+                api_server.shutdown()
+                if vite.poll() is None:
+                    vite.terminate()
+                    try:
+                        vite.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        vite.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

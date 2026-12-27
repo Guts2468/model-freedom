@@ -12,6 +12,35 @@ import platformdirs
 
 APP_NAME = "model-freedom"
 DB_FILENAME = "model-freedom.db"
+OWNED_PID_FILENAME = "owned-inference.pid"
+OWNERSHIP_TOKEN_ENV = "MODEL_FREEDOM_OWNERSHIP_TOKEN"
+
+
+def normalize_ownership_token(raw: str) -> str:
+    """Reject unsafe tokens without aliasing distinct owners."""
+    if not 1 <= len(raw) <= 64 or not raw.isascii() or any(
+        not (ch.isalnum() or ch in "-_") for ch in raw
+    ):
+        raise ValueError(f"Invalid ownership token for PID record filename: {raw!r}")
+    return raw
+
+
+def ownership_token_from_env() -> str | None:
+    raw = os.getenv(OWNERSHIP_TOKEN_ENV, "")
+    if not raw:
+        return None
+    try:
+        return normalize_ownership_token(raw)
+    except ValueError:
+        return None
+
+
+def owned_pid_filename(ownership_token: str | None = None) -> str:
+    """Per-launch PID record basename; independent backends must not share a name."""
+    token = ownership_token if ownership_token is not None else ownership_token_from_env()
+    if not token:
+        return OWNED_PID_FILENAME
+    return f"owned-inference.{normalize_ownership_token(token)}.pid"
 
 
 def is_frozen() -> bool:
@@ -51,12 +80,15 @@ def repo_data_dir() -> Path:
     return (source_root() / "data").resolve()
 
 
-def user_data_dir() -> Path:
+def user_data_dir_path() -> Path:
     override = os.getenv("MODEL_FREEDOM_DATA_DIR")
     if override:
-        path = Path(override).expanduser()
-    else:
-        path = Path(platformdirs.user_data_dir(APP_NAME))
+        return Path(override).expanduser()
+    return Path(platformdirs.user_data_dir(APP_NAME))
+
+
+def user_data_dir() -> Path:
+    path = user_data_dir_path()
     path.mkdir(parents=True, exist_ok=True)
     (path / "logs").mkdir(parents=True, exist_ok=True)
     return path
@@ -129,6 +161,47 @@ def prepare_database(db_path: str | Path | None = None) -> Path:
             migrate_legacy_db(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def effective_db_path(
+    db_path: str | Path | None = None, *, data_dir: str | Path | None = None
+) -> Path:
+    """Resolve the backend's effective DB path without creating or migrating it.
+
+    `data_dir` is the backend's working directory / user-data directory; a
+    relative MODEL_FREEDOM_DB resolves against it, exactly as the backend sees it.
+    """
+    if db_path is not None:
+        path = Path(db_path).expanduser()
+    elif os.getenv("MODEL_FREEDOM_DB"):
+        path = Path(os.environ["MODEL_FREEDOM_DB"]).expanduser()
+    elif data_dir is not None:
+        path = Path(data_dir).expanduser() / DB_FILENAME
+    else:
+        configured = os.getenv("MODEL_FREEDOM_DB")
+        if configured:
+            path = Path(configured).expanduser()
+        elif use_user_data_dir():
+            path = user_data_dir_path() / DB_FILENAME
+        else:
+            path = repo_data_dir() / DB_FILENAME
+    if not path.is_absolute() and data_dir is not None:
+        path = Path(data_dir).expanduser() / path
+    return path
+
+
+def owned_inference_pid_file(
+    db_path: str | Path | None = None,
+    *,
+    data_dir: str | Path | None = None,
+    ownership_token: str | None = None,
+) -> Path:
+    """PID record path used by InferenceManager for the effective database."""
+    return (
+        effective_db_path(db_path, data_dir=data_dir).parent
+        / "logs"
+        / owned_pid_filename(ownership_token)
+    )
 
 
 def parse_meminfo(text: str) -> dict[str, int | None]:

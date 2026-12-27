@@ -116,17 +116,10 @@ def _dialogue(
     excluded_id = None
     if prefix_max_message_id is not None:
         stored = [message for message in stored if int(message["id"]) < prefix_max_message_id]
-        # The last stored message in a rerun prefix is the user prompt being
-        # regenerated; supply it as the current message, never as history.
-        if stored and stored[-1].get("role") == "user" and stored[-1].get("content") == user_message:
-            excluded_id = int(stored[-1]["id"])
-        dialogue = [
-            dict(message)
-            for message in stored
-            if message.get("role") in {"user", "assistant"}
-            and int(message["id"]) != excluded_id
-        ]
-        return dialogue, {**chat, "messages": stored}, excluded_id
+        # The exclusive boundary is the triggering user message. The compiler
+        # appends it once after history, even for consecutive assistant replies.
+        dialogue = [dict(m) for m in stored if m.get("role") in {"user", "assistant"}]
+        return dialogue, {**chat, "messages": stored}, None
     if not stored:
         return [dict(message) for message in history], chat, None
     excluded_id = None

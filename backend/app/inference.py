@@ -12,9 +12,12 @@ Remaining gaps outside the single /api/chat/stream request scope:
 
 from __future__ import annotations
 
+import errno
+import secrets
 import json
 import os
 import platform
+import select
 import shutil
 import signal
 import subprocess
@@ -24,9 +27,14 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.resources import (
+    normalize_ownership_token,
+    owned_pid_filename,
+    ownership_token_from_env,
+)
 from app.providers.base import ServingBackend
 from app.providers.llama_cpp_inprocess import DEFAULT_PARAMETERS, LlamaCppInprocessProvider
-from app.providers.llama_server import LlamaServerProvider
+from app.providers.llama_server import LlamaServerProvider, resolve_lora_path
 from app.providers.vllm_http import VllmHttpProvider
 
 try:
@@ -38,14 +46,27 @@ except Exception:
 # Request-scoped keys that are not part of the sampler defaults but must still
 # reach the provider (e.g. a bench run that asks for 16 tokens).
 PASSTHROUGH_PARAMETERS: tuple[str, ...] = ("max_tokens",)
+
+
+def _validate_lora_adapter_path(raw: str) -> None:
+    path = Path(str(raw)).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"LoRA adapter not found: {path}")
+    if not path.is_file():
+        raise RuntimeError(f"LoRA adapter path must be a regular file: {path}")
+
+
+
 DEFAULT_SHUTDOWN_DRAIN_S = 2.0
-OWNED_PID_FILENAME = "owned-inference.pid"
+_PIDFD_UNSUPPORTED_ERRNOS = frozenset({errno.ENOSYS, errno.EINVAL, errno.EPERM})
 
 
-def owned_inference_pid_path(log_dir: Path | None) -> Path | None:
+def owned_inference_pid_path(
+    log_dir: Path | None, ownership_token: str | None = None
+) -> Path | None:
     if log_dir is None:
         return None
-    return Path(log_dir) / OWNED_PID_FILENAME
+    return Path(log_dir) / owned_pid_filename(ownership_token)
 
 
 def read_process_identity(pid: int) -> dict[str, Any] | None:
@@ -138,7 +159,82 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0) -> None:
+def _open_owned_pid_handle(pid: int, record: dict[str, Any]) -> tuple[int | None, bool]:
+    """Pin the recorded process identity before signaling.
+
+    Returns (pidfd, verified). Where pidfd is supported, holding the descriptor
+    prevents PID reuse while identity is checked and signals go through
+    signal.pidfd_send_signal(fd, ...), which is bound to that exact process.
+    Without pidfd, returns (None, True) only after an identity check and the
+    caller rechecks immediately before each os.kill.
+    """
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send = getattr(signal, "pidfd_send_signal", None)
+    if callable(pidfd_open) and callable(pidfd_send):
+        try:
+            fd = pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return None, False
+        except OSError as error:
+            if error.errno not in _PIDFD_UNSUPPORTED_ERRNOS and error.errno not in {errno.EMFILE, errno.ENFILE}:
+                raise
+        else:
+            # The descriptor pins this process instance, so /proc/<pid>/stat
+            # cannot refer to a recycled PID while it is open.
+            recorded_start = record.get("starttime")
+            current = read_process_identity(pid)
+            if (
+                recorded_start is None
+                or current is None
+                or str(recorded_start) != str(current.get("starttime"))
+                or not _pid_alive(pid)
+            ):
+                os.close(fd)
+                # Opening pidfd can consume the last descriptor and hide /proc.
+                if _identity_matches(record) and _pid_alive(pid):
+                    return None, True
+                return None, False
+            return fd, True
+    return (None, True) if _identity_matches(record) and _pid_alive(pid) else (None, False)
+
+
+def _handle_alive(pid: int, fd: int | None) -> bool:
+    if fd is not None:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        # A readable pidfd means the process exited (including zombie).
+        return not poller.poll(0)
+    return _pid_alive(pid)
+
+
+def _signal_owned_pid(pid: int, fd: int | None, record: dict[str, Any], sig: int) -> None:
+    if fd is not None:
+        signal.pidfd_send_signal(fd, sig)
+        return
+    if not _identity_matches(record):
+        raise ProcessLookupError("Cannot verify inference process identity")
+    os.kill(pid, sig)
+
+
+def _is_orphan(pid: int) -> bool:
+    """Legacy records lack a launch token. Only trust reparenting to init."""
+    try:
+        if Path("/proc/self/stat").is_file():
+            line = Path(f"/proc/{pid}/stat").read_bytes()
+            return line.rsplit(b")", 1)[1].split()[1] == b"1"
+        if os.name == "posix":
+            return subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "ppid="], timeout=1,
+                stderr=subprocess.DEVNULL,
+            ).strip() == b"1"
+    except (OSError, IndexError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def reap_owned_inference_children(
+    pid_file: Path | None, timeout_s: float = 1.0, *, legacy_orphan_only: bool = False
+) -> None:
     """Stop a previously recorded owned inference child. Never scans other PIDs."""
     if pid_file is None:
         return
@@ -147,30 +243,68 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
         return
     record = _load_pid_record(path)
     if record is None:
-        path.unlink(missing_ok=True)
+        # A transient read failure must not destroy the only ownership record.
         return
+
+    def forget_record() -> None:
+        if not legacy_orphan_only:
+            path.unlink(missing_ok=True)
+            return
+        # Legacy writers do not share a lock. Claim the entry atomically and
+        # only unlink the private name, never a subsequent publication.
+        claimed = path.with_name(f".{path.name}.{secrets.token_hex(16)}")
+        try:
+            os.replace(path, claimed)
+        except OSError:
+            return
+        if _load_pid_record(claimed) != record:
+            try:
+                # Restore a replacement without overwriting a newer writer.
+                os.link(claimed, path, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            except OSError:
+                # Keep the claimed file for recovery on link failure.
+                return
+        claimed.unlink(missing_ok=True)
+
     try:
         pid = int(record["pid"])
     except (KeyError, TypeError, ValueError):
-        path.unlink(missing_ok=True)
+        forget_record()
         return
-    if pid <= 0 or pid == os.getpid() or not _pid_alive(pid) or not _identity_matches(record):
-        path.unlink(missing_ok=True)
+    if pid <= 0 or pid == os.getpid():
+        forget_record()
+        return
+    if legacy_orphan_only and not _is_orphan(pid):
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        fd, verified = _open_owned_pid_handle(pid, record)
     except OSError:
-        path.unlink(missing_ok=True)
         return
-    deadline = time.time() + timeout_s
-    while time.time() < deadline and _pid_alive(pid):
-        time.sleep(0.05)
-    if _pid_alive(pid) and _identity_matches(record):
-        try:
-            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
-    path.unlink(missing_ok=True)
+    if not verified:
+        current = read_process_identity(pid)
+        if not _pid_alive(pid) or (
+            current is not None and str(current.get("starttime")) != str(record.get("starttime"))
+        ):
+            forget_record()
+        return
+    try:
+        if _handle_alive(pid, fd):
+            _signal_owned_pid(pid, fd, record, signal.SIGTERM)
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while time.monotonic() < deadline and _handle_alive(pid, fd):
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            if _handle_alive(pid, fd):
+                _signal_owned_pid(pid, fd, record, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except OSError:
+        # Preserve the record for retry if identity or signaling was unavailable.
+        return
+    else:
+        forget_record()
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 class InferenceBusyError(RuntimeError):
@@ -215,9 +349,15 @@ class InferenceManager:
         self,
         log_dir: Path | None = None,
         shutdown_drain_s: float = DEFAULT_SHUTDOWN_DRAIN_S,
+        ownership_token: str | None = None,
     ) -> None:
         self.log_dir = log_dir
         self.shutdown_drain_s = shutdown_drain_s
+        if ownership_token is not None:
+            self._ownership_token = normalize_ownership_token(ownership_token)
+        else:
+            env_token = ownership_token_from_env()
+            self._ownership_token = env_token or secrets.token_hex(16)
         self.provider: Any = None
         self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
@@ -337,7 +477,7 @@ class InferenceManager:
             raise RuntimeError("No model is loaded")
 
     def _owned_pid_path(self) -> Path | None:
-        return owned_inference_pid_path(self.log_dir)
+        return owned_inference_pid_path(self.log_dir, self._ownership_token)
 
     def _record_owned_pid_locked(self) -> None:
         path = self._owned_pid_path()
@@ -445,6 +585,14 @@ class InferenceManager:
             slot.setdefault("scale", adapter.get("alpha", 1.0))
             slots.append(slot)
 
+        if selected == ServingBackend.llama_server:
+            for slot in slots:
+                if slot.get("path"):
+                    # Validate before unloading the active provider so an
+                    # unsupported adapter path cannot replace a working model.
+                    _validate_lora_adapter_path(str(slot["path"]))
+                    resolve_lora_path(str(slot["path"]))
+
         resolved_model = str(path.resolve()) if path.exists() else model_path
         resolved_port = port or (18081 if selected == ServingBackend.llama_server else 18082)
         signature = json.dumps(
@@ -452,7 +600,18 @@ class InferenceManager:
                 "backend": selected.value,
                 "model": resolved_model,
                 "parameters": merged,
-                "adapters": [[slot.get("path"), slot.get("scale"), slot.get("slot"), slot.get("enabled", True)] for slot in slots],
+                "adapters": [
+                    [
+                        slot.get("id"),
+                        slot.get("adapter_id"),
+                        slot.get("name"),
+                        slot.get("path"),
+                        slot.get("scale"),
+                        slot.get("slot"),
+                        slot.get("enabled", True),
+                    ]
+                    for slot in slots
+                ],
                 "port": resolved_port,
                 "launch_flags": list(launch_flags or []),
             },
