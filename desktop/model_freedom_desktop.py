@@ -60,7 +60,7 @@ _ensure_backend_on_path()
 from app.inference import reap_owned_inference_children  # noqa: E402
 from app.resources import frontend_dist as resolve_frontend_dist  # noqa: E402
 from app.resources import icon_path as resolve_icon_path  # noqa: E402
-from app.resources import owned_inference_pid_file  # noqa: E402
+from app.resources import OWNED_PID_FILENAME, owned_inference_pid_file  # noqa: E402
 from app.resources import normalize_ownership_token  # noqa: E402
 from app.resources import ownership_token_from_env  # noqa: E402
 from app.resources import user_data_dir  # noqa: E402
@@ -463,7 +463,13 @@ class ModelFreedomLauncher(QMainWindow):
             if not self.backend_process.waitForFinished(BACKEND_GRACEFUL_WAIT_MS):
                 self.backend_process.kill()
                 self.backend_process.waitForFinished(BACKEND_KILL_WAIT_MS)
-        reap_owned_inference_children(self._owned_pid_file(), timeout_s=OWNED_CHILD_REAP_S)
+        owned = self._owned_pid_file()
+        reap_owned_inference_children(owned, timeout_s=OWNED_CHILD_REAP_S)
+        legacy = owned.with_name(OWNED_PID_FILENAME)
+        if legacy != owned:
+            reap_owned_inference_children(
+                legacy, timeout_s=OWNED_CHILD_REAP_S, legacy_orphan_only=True
+            )
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self._closing = True

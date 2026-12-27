@@ -393,24 +393,37 @@ def test_code_normalization_is_comment_aware_and_preserves_strings(compare_runs)
         compare_runs._normalize_code("s = 'it\\'s  # kept' # comment")
         == "s = 'it\\'s  # kept'"
     )
-    assert (
-        compare_runs._normalize_code('answer = f"{d["#  keep"]}"')
-        == 'answer = f"{d["#  keep"]}"'
-    )
-
-
+    portable = "answer = f'{d[\"#  keep\"]}'"
+    assert compare_runs._normalize_code(portable) == portable
+    if sys.version_info >= (3, 12):
+        same_quotes = 'answer = f"{d["#  keep"]}"'
+        assert compare_runs._normalize_code(same_quotes) == same_quotes
 
 
 def test_code_scoring_preserves_hash_inside_fstring_literals(compare_runs) -> None:
     task = {
         "id": "code_answer",
         "kind": "code",
-        "expected_contains": ['answer = f"{d["#  keep"]}"'],
+        "expected_contains": ["answer = f'{d[\"#  keep\"]}'"],
     }
-    passing = compare_runs.score_task(task, 'answer = f"{d["#  keep"]}"\n')
-    failing = compare_runs.score_task(task, 'answer = f"{d["# keep"]}"\n')
+    passing = compare_runs.score_task(task, "answer = f'{d[\"#  keep\"]}'\n")
+    failing = compare_runs.score_task(task, "answer = f'{d[\"# keep\"]}'\n")
     assert passing["passed"] is True
     assert failing["passed"] is False
+    if sys.version_info >= (3, 12):
+        same_quotes_task = {
+            "id": "code_answer",
+            "kind": "code",
+            "expected_contains": ['answer = f"{d["#  keep"]}"'],
+        }
+        same_quotes_passing = compare_runs.score_task(
+            same_quotes_task, 'answer = f"{d["#  keep"]}"\n'
+        )
+        same_quotes_failing = compare_runs.score_task(
+            same_quotes_task, 'answer = f"{d["# keep"]}"\n'
+        )
+        assert same_quotes_passing["passed"] is True
+        assert same_quotes_failing["passed"] is False
 
 
 def test_phase_items_explicit_false_warmup_is_rejected_not_omitted(compare_runs) -> None:

@@ -216,7 +216,25 @@ def _signal_owned_pid(pid: int, fd: int | None, record: dict[str, Any], sig: int
     os.kill(pid, sig)
 
 
-def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0) -> None:
+def _is_orphan(pid: int) -> bool:
+    """Legacy records lack a launch token. Only trust reparenting to init."""
+    try:
+        if Path("/proc/self/stat").is_file():
+            line = Path(f"/proc/{pid}/stat").read_bytes()
+            return line.rsplit(b")", 1)[1].split()[1] == b"1"
+        if os.name == "posix":
+            return subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "ppid="], timeout=1,
+                stderr=subprocess.DEVNULL,
+            ).strip() == b"1"
+    except (OSError, IndexError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def reap_owned_inference_children(
+    pid_file: Path | None, timeout_s: float = 1.0, *, legacy_orphan_only: bool = False
+) -> None:
     """Stop a previously recorded owned inference child. Never scans other PIDs."""
     if pid_file is None:
         return
@@ -227,13 +245,21 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
     if record is None:
         # A transient read failure must not destroy the only ownership record.
         return
+
+    def forget_record() -> None:
+        # A legacy backend can still publish a new record during the drain.
+        if not legacy_orphan_only or _load_pid_record(path) == record:
+            path.unlink(missing_ok=True)
+
     try:
         pid = int(record["pid"])
     except (KeyError, TypeError, ValueError):
-        path.unlink(missing_ok=True)
+        forget_record()
         return
     if pid <= 0 or pid == os.getpid():
-        path.unlink(missing_ok=True)
+        forget_record()
+        return
+    if legacy_orphan_only and not _is_orphan(pid):
         return
     try:
         fd, verified = _open_owned_pid_handle(pid, record)
@@ -244,7 +270,7 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
         if not _pid_alive(pid) or (
             current is not None and str(current.get("starttime")) != str(record.get("starttime"))
         ):
-            path.unlink(missing_ok=True)
+            forget_record()
         return
     try:
         if _handle_alive(pid, fd):
@@ -258,7 +284,7 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
         # Preserve the record for retry if identity or signaling was unavailable.
         return
     else:
-        path.unlink(missing_ok=True)
+        forget_record()
     finally:
         if fd is not None:
             os.close(fd)

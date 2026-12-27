@@ -1,4 +1,4 @@
-import { useState, useEffect, type CSSProperties } from 'react';
+import { useState, useEffect, useRef, type CSSProperties } from 'react';
 import { ModelList } from './components/ModelList';
 import { ModelConfigEditor } from './components/ModelConfigEditor';
 import { ChatInterface, parseScaleDraft } from './components/ChatInterface';
@@ -246,7 +246,24 @@ export default function App() {
   const [requestedSkills, setSelectedSkills] = useState<string[]>([]);
   // Chat creation and catalog loading can finish in either order.
   const selectedSkills = resolveSkillIds(requestedSkills, skills, skillsLoaded);
+  const skillsCatalogPromiseRef = useRef<Promise<SkillRecord[] | null> | null>(null);
   const chat = useChat();
+
+  const loadSkillsCatalog = () => {
+    const request = Promise.resolve()
+      .then(() => api.skills.list())
+      .then(loaded => {
+        setSkills(loaded);
+        setSkillsLoaded(true);
+        return loaded;
+      })
+      .catch(e => {
+        setError(e instanceof Error ? e.message : 'Failed to load skills');
+        return null;
+      });
+    skillsCatalogPromiseRef.current = request;
+    return request;
+  };
 
   useEffect(() => {
     fetchModels();
@@ -254,18 +271,13 @@ export default function App() {
     void refreshRuntime();
     api.adapters.list().then(setInventoryAdapters).catch(() => {});
     api.projects.list().then(setProjects).catch(() => {});
-    api.skills.list()
-      .then(loaded => {
-        setSkills(loaded);
-        setSkillsLoaded(true);
-      })
-      .catch(() => {});
+    void loadSkillsCatalog();
     void chat.fetchChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    setSelectedSkills(chat.currentChat?.skills ?? []);
+    setSelectedSkills(resolveSkillIds(chat.currentChat?.skills ?? [], skills, skillsLoaded));
     // Restore only when the conversation identity changes, not on each token.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat.currentChat?.id]);
@@ -281,6 +293,7 @@ export default function App() {
       const loaded = await api.skills.list();
       setSkills(loaded);
       setSkillsLoaded(true);
+      skillsCatalogPromiseRef.current = Promise.resolve(loaded);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load skills');
     }
@@ -422,8 +435,20 @@ export default function App() {
 
   const handleNewChatWithProfile = (profile: Profile) => {
     handleLoadProfile(profile);
-    const ids = resolveSkillIds(profile.skills ?? [], skills, skillsLoaded);
-    void startChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId, ids);
+    setActiveTab('chat');
+    const title = profile.icon ? `${profile.icon} ${profile.name}` : profile.name;
+    const requested = profile.skills ?? [];
+    const projectId = selectedProjectId;
+    const createWithCatalog = (catalog: SkillRecord[] | null) => {
+      const ids = catalog === null ? [...requested] : resolveSkillIds(requested, catalog, true);
+      return startChat(title, projectId, ids);
+    };
+    if (skillsLoaded) {
+      void createWithCatalog(skills);
+      return;
+    }
+    const pending = skillsCatalogPromiseRef.current ?? loadSkillsCatalog();
+    void pending.then(createWithCatalog);
   };
 
   const handleNewChat = () => void startChat('New chat', selectedProjectId);

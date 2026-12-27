@@ -12,6 +12,7 @@ const hookRuntime = {
   refs: [],
   index: 0,
   effects: [],
+  effectStates: [],
   useState(initial) {
     const i = this.index++;
     if (!(i in this.states)) this.states[i] = typeof initial === 'function' ? initial() : initial;
@@ -32,15 +33,26 @@ const hookRuntime = {
     this.index++;
     return fn;
   },
-  useEffect(fn) {
-    this.effects.push(fn);
-    this.index++;
+  useEffect(fn, deps) {
+    const i = this.index++;
+    const prev = this.effectStates[i];
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+      deps.some((value, j) => !Object.is(value, prev.deps[j]));
+    if (!changed) return;
+    const state = prev || (this.effectStates[i] = { deps: undefined, cleanup: null });
+    this.effects.push(() => {
+      if (typeof state.cleanup === 'function') state.cleanup();
+      const cleanup = fn();
+      state.cleanup = typeof cleanup === 'function' ? cleanup : null;
+      state.deps = deps ? [...deps] : undefined;
+    });
   },
   reset() {
     this.states = [];
     this.refs = [];
     this.index = 0;
     this.effects = [];
+    this.effectStates = [];
   },
 };
 globalThis.__hookRuntime = hookRuntime;
@@ -339,21 +351,38 @@ await check('enabled attached paths exclude disabled configured adapters', () =>
 
 await check('catalog resolves before pending chat creation without restoring stale skills', async () => {
   hookRuntime.reset();
+  Object.assign(globalThis.__chat, { currentChat: null, chats: [] });
   let resolveCatalog, finishCreate;
   const catalog = new Promise(resolve => { resolveCatalog = resolve; });
   globalThis.__api.skills = { list: () => catalog };
   const originalCreate = globalThis.__chat.createChat;
-  globalThis.__chat.createChat = () => new Promise(resolve => { finishCreate = resolve; });
+  const createArgs = [];
+  globalThis.__chat.createChat = (...args) => {
+    createArgs.push(args);
+    return new Promise(resolve => {
+      finishCreate = created => {
+        globalThis.__chat.currentChat = created;
+        resolve(created);
+      };
+    });
+  };
   rendered = render(App);
   for (const effect of hookRuntime.effects) effect();
   showTab('Profiles');
   profileProps().onNewChatWithProfile(profile);
+  rendered = render(App);
+  assert.deepEqual(chatProps().selectedSkills, ['review', 'concise']);
+  assert.equal(createArgs.length, 0);
   resolveCatalog([{ id: 'review' }]);
   await flush();
   rendered = render(App);
   for (const effect of hookRuntime.effects) effect();
+  assert.equal(createArgs.length, 1);
+  assert.deepEqual(createArgs[0][2], ['review']);
   finishCreate({ id: 100, project_id: null, skills: profile.skills });
   await flush();
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
   globalThis.__chat.createChat = originalCreate;
   rendered = render(App);
   assert.deepEqual(chatProps().selectedSkills, ['review']);
@@ -361,12 +390,15 @@ await check('catalog resolves before pending chat creation without restoring sta
 
 await check('resolved empty skills catalog clears unknown profile skills once loaded', async () => {
   hookRuntime.reset();
+  Object.assign(globalThis.__chat, { currentChat: null, chats: [] });
   let resolveEmpty;
   const emptyCatalog = new Promise(resolve => { resolveEmpty = resolve; });
   globalThis.__api.skills = { list: () => emptyCatalog };
   rendered = render(App);
   for (const effect of hookRuntime.effects) effect();
   await flush();
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
   showTab('Profiles');
   profileProps().onLoadProfile(profile);
   rendered = render(App);
@@ -374,6 +406,7 @@ await check('resolved empty skills catalog clears unknown profile skills once lo
   assert.deepEqual(chatProps().selectedSkills, ['review', 'concise']);
   resolveEmpty([]);
   await flush();
+  rendered = render(App);
   for (const effect of hookRuntime.effects) effect();
   rendered = render(App);
   assert.deepEqual(chatProps().selectedSkills, []);
@@ -461,6 +494,34 @@ await check('decimal scale edits keep intermediate input and validate on commit'
   assert.equal(commits.length, 2); // invalid input did not commit
   assert.equal(commits.at(-1).value, 0);
   assert.equal(apiCalls.filter(call => call.kind === 'loadModel').length, 0);
+});
+
+await check('catalog failure preserves profile skills and still creates the chat', async () => {
+  hookRuntime.reset();
+  Object.assign(globalThis.__chat, { currentChat: null, chats: [] });
+  globalThis.__api.skills = { list: () => Promise.reject(new Error('catalog unavailable')) };
+  const originalCreate = globalThis.__chat.createChat;
+  const createArgs = [];
+  globalThis.__chat.createChat = async (...args) => {
+    createArgs.push(args);
+    const created = { id: 101, title: args[0], project_id: args[1], skills: args[2] };
+    globalThis.__chat.currentChat = created;
+    return created;
+  };
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
+  await flush();
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
+  rendered = render(App);
+  assert.ok(rendered.nodes.some(node => node.props?.className === 'error-banner'), 'catalog error is shown');
+  showTab('Profiles');
+  profileProps().onNewChatWithProfile(profile);
+  await flush();
+  rendered = render(App);
+  assert.deepEqual(createArgs.at(-1)[2], ['review', 'concise']);
+  assert.deepEqual(chatProps().selectedSkills, ['review', 'concise']);
+  globalThis.__chat.createChat = originalCreate;
 });
 
 console.log(`${passed} checks passed (headless hook-runtime verification; mounted UI not exercised)`);

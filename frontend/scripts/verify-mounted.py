@@ -350,6 +350,27 @@ def run_checks(app_url):
         page.wait_for_selector("button.model-picker-toggle")
         page.click("button.model-picker-toggle")
         page.wait_for_selector(".model-picker-panel")
+        opener = page.get_by_role("button", name="Browse GGUF", exact=True)
+        opener.click()
+        dialog = page.locator(".directory-browser")
+        dialog.wait_for()
+        folder = dialog.locator(".browse-list button").last
+        folder.wait_for(timeout=3000)
+        close = dialog.get_by_role("button", name="Close browser")
+        close.focus()
+        page.keyboard.press("Shift+Tab")
+        report("model browser wraps reverse Tab", folder.evaluate(
+            "el => document.activeElement === el"
+        ), "focus remains inside")
+        page.keyboard.press("Tab")
+        report("model browser wraps forward Tab", close.evaluate(
+            "el => document.activeElement === el"
+        ), "close button focused")
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="detached", timeout=3000)
+        report("model browser restores opener focus", opener.count() == 1 and opener.evaluate(
+            "el => document.activeElement === el"
+        ), "picker remains open")
         page.click("button.picker-row")
         page.click("button.primary:has-text('Load')")
         page.wait_for_selector("text=Ready when you are")

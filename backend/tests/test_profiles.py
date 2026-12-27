@@ -209,7 +209,11 @@ def test_concurrent_disjoint_profile_patches_preserve_both_fields(tmp_path: Path
     for _ in range(40):
         barrier = threading.Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as executor:
-            wait([executor.submit(patch_description), executor.submit(patch_icon)])
+            futures = [executor.submit(patch_description), executor.submit(patch_icon)]
+            done, not_done = wait(futures)
+            assert not not_done
+            for future in done:
+                future.result()
         loaded = store.get_profile(profile_id)
         assert loaded is not None
         assert loaded["description"] == "concurrent-desc"

@@ -500,6 +500,7 @@ def test_force_stop_rechecks_pid_identity(tmp_path, monkeypatch):
 
 
 def test_effective_pid_path_tracks_database_configuration(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MODEL_FREEDOM_OWNERSHIP_TOKEN", raising=False)
     from app.resources import effective_db_path, owned_inference_pid_file
 
     data_dir = tmp_path / "data"
@@ -769,7 +770,10 @@ def test_pid_alive_without_procfs(tmp_path: Path, monkeypatch) -> None:
         child.kill()
         child.wait(timeout=2)
 
-def test_inference_managers_without_token_do_not_share_pid_record(tmp_path: Path) -> None:
+def test_inference_managers_without_token_do_not_share_pid_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MODEL_FREEDOM_OWNERSHIP_TOKEN", raising=False)
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     first = InferenceManager(log_dir=log_dir)
@@ -861,9 +865,22 @@ def test_transient_identity_failure_keeps_record(tmp_path, monkeypatch, fail_at)
     record = {"pid": 99999, "starttime": "123"}
     path.write_text(json.dumps(record))
     identities = iter([record] * (fail_at - 1) + [None, record])
+    events: list[str] = []
+
+    def identity(pid: int):
+        value = next(identities)
+        events.append("ok" if value is not None else "fail")
+        return value
+
+    def kill(pid: int, sig: int) -> None:
+        if sig != 0:
+            events.append("signal")
+
     monkeypatch.setattr(os, "pidfd_open", None, raising=False)
-    monkeypatch.setattr(os, "kill", lambda *_: None)
+    monkeypatch.setattr(os, "kill", kill)
     monkeypatch.setattr(inference, "_pid_alive", lambda pid: True)
-    monkeypatch.setattr(inference, "read_process_identity", lambda pid: next(identities))
+    monkeypatch.setattr(inference, "read_process_identity", identity)
     inference.reap_owned_inference_children(path, timeout_s=0)
+    assert "fail" in events
+    assert "signal" not in events[events.index("fail"):]
     assert path.exists()

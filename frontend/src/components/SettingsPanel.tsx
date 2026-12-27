@@ -93,9 +93,9 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         return;
       }
       if (event.key !== 'Tab') return;
-      const container = browserOpenRef.current
-        ? browserLayerRef.current?.querySelector<HTMLElement>('.directory-browser')
-        : panelRef.current;
+      // The nested DirectoryBrowser traps its own Tab focus lifecycle.
+      if (browserOpenRef.current) return;
+      const container = panelRef.current;
       if (!container) return;
       const items = focusableElements(container);
       if (items.length === 0) return;

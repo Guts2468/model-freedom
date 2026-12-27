@@ -26,7 +26,7 @@ def normalize_ownership_token(raw: str) -> str:
 
 
 def ownership_token_from_env() -> str | None:
-    raw = os.getenv(OWNERSHIP_TOKEN_ENV, "").strip()
+    raw = os.getenv(OWNERSHIP_TOKEN_ENV, "")
     if not raw:
         return None
     try:

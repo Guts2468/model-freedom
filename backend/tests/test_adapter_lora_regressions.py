@@ -204,6 +204,7 @@ def test_missing_adapter_load_fails_before_replacing_active_model(tmp_path: Path
     assert first.stopped is False
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFOs")
 def test_nonregular_adapter_load_fails_before_replacing_active_model(tmp_path: Path) -> None:
     import stat
 
