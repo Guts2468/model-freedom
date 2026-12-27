@@ -14,6 +14,14 @@ import {
 } from '../lib/settingsAssumptions';
 import { DirectoryBrowser } from './DirectoryBrowser';
 
+function focusableElements(root: HTMLElement): HTMLElement[] {
+  const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    element => !element.hasAttribute('disabled') && element.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
+
 interface SettingsPanelProps {
   onClose: () => void;
   layout: LayoutConfig;
@@ -50,8 +58,18 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const browserLayerRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const browserOpenRef = useRef(browserOpen);
+  const browseButtonRef = useRef<HTMLButtonElement>(null);
   onCloseRef.current = onClose;
+  useEffect(() => {
+    if (browserOpenRef.current && !browserOpen) {
+      const button = browseButtonRef.current;
+      (button && !button.disabled ? button : panelRef.current)?.focus();
+    }
+    browserOpenRef.current = browserOpen;
+  }, [browserOpen]);
 
   useEffect(() => {
     let active = true;
@@ -66,12 +84,50 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
+        if (browserOpenRef.current) {
+          setBrowserOpen(false);
+          return;
+        }
         onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const container = browserOpenRef.current
+        ? browserLayerRef.current?.querySelector<HTMLElement>('.directory-browser')
+        : panelRef.current;
+      if (!container) return;
+      const items = focusableElements(container);
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const activeEl = document.activeElement;
+      if (event.shiftKey) {
+        if (activeEl === first || activeEl === container || !container.contains(activeEl)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeEl === last || activeEl === container || !container.contains(activeEl)) {
+        event.preventDefault();
+        first.focus();
       }
     };
-    document.addEventListener('keydown', onKeyDown);
+    const blockPointer = (event: Event) => {
+      const container = browserOpenRef.current ? browserLayerRef.current : panelRef.current;
+      if (!container) return;
+      const target = event.target;
+      if (target instanceof Node && !container.contains(target)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', blockPointer, true);
+    document.addEventListener('click', blockPointer, true);
     return () => {
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', blockPointer, true);
+      document.removeEventListener('click', blockPointer, true);
       previouslyFocused?.focus();
     };
   }, []);
@@ -187,7 +243,14 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   };
 
   return (
-    <div
+    <>
+      <div
+        className="settings-backdrop"
+        aria-hidden="true"
+        style={{ position: 'fixed', inset: 0, zIndex: 999, background: 'rgba(0, 0, 0, 0.45)' }}
+        onPointerDown={event => event.preventDefault()}
+      />
+      <div
       className="settings-panel"
       ref={panelRef}
       role="dialog"
@@ -269,6 +332,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           />
           <button onClick={handleAddRoot} disabled={loading}>Add Root</button>
           <button
+            ref={browseButtonRef}
             onClick={async () => {
               const native = await pickDirectory();
               if (native) {
@@ -294,6 +358,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           </button>
         </div>
         {browserOpen && (
+          <div className="directory-browser-layer" ref={browserLayerRef} style={{ position: 'relative', zIndex: 1002 }}>
           <DirectoryBrowser
             title="Choose a scan root"
             mode="directory"
@@ -312,6 +377,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
               }
             }}
           />
+          </div>
         )}
         <button onClick={handleScan} disabled={loading} className="secondary">Scan Now</button>
       </div>
@@ -514,5 +580,6 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
       </div>
       {error && <div className="error">Error: {error}</div>}
     </div>
+    </>
   );
 }

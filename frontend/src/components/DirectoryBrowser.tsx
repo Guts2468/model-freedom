@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 
 interface DirectoryBrowserProps {
@@ -9,6 +9,7 @@ interface DirectoryBrowserProps {
 }
 
 export function DirectoryBrowser({ title, mode, onPick, onClose }: DirectoryBrowserProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
   const [path, setPath] = useState<string>('');
   const [parent, setParent] = useState<string | null>(null);
   const [entries, setEntries] = useState<Array<{ name: string; path: string; is_dir: boolean }>>([]);
@@ -30,11 +31,26 @@ export function DirectoryBrowser({ title, mode, onPick, onClose }: DirectoryBrow
     void load();
   }, []);
 
+  useEffect(() => {
+    const root = panelRef.current;
+    if (!root) return;
+    const selector = 'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const first = root.querySelector<HTMLElement>(selector);
+    (first ?? root).focus();
+  }, []);
+
   return (
-    <div className="directory-browser">
+    <div
+      className="directory-browser"
+      ref={panelRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="directory-browser-title"
+      tabIndex={-1}
+    >
       <div className="settings-header">
-        <h3>{title}</h3>
-        <button onClick={onClose}>✕</button>
+        <h3 id="directory-browser-title">{title}</h3>
+        <button type="button" onClick={onClose} aria-label="Close browser">✕</button>
       </div>
       <p className="browse-path">{path || 'Loading…'}</p>
       <div className="browse-actions">

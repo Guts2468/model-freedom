@@ -65,7 +65,7 @@ const stubDeps = `
 const bundled = await build({
   stdin: {
     contents: `
-      export { default as App, resolveSkillIds, requestAdaptersFromConfig } from './src/App.tsx';
+      export { default as App, resolveSkillIds, requestAdaptersFromConfig, applyAddAdapterToModel, enabledAdapterPaths } from './src/App.tsx';
       export { ChatInterface, parseScaleDraft } from './src/components/ChatInterface.tsx';
       export { profilePayloadFromForm } from './src/components/ProfileManager.tsx';
     `,
@@ -127,6 +127,8 @@ const {
   profilePayloadFromForm,
   requestAdaptersFromConfig,
   resolveSkillIds,
+  applyAddAdapterToModel,
+  enabledAdapterPaths,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -182,10 +184,11 @@ await check('profile create and edit preserve custom prompt template', () => {
   assert.equal(edited.prompt_template, base.prompt_template);
 });
 
-await check('skill IDs survive a delayed catalog while ordinary new chats reset skills', () => {
-  assert.deepEqual(resolveSkillIds(['review', 'concise'], []), ['review', 'concise']);
-  assert.deepEqual(resolveSkillIds(['review', 'concise'], [{ id: 'concise' }]), ['concise']);
-  assert.deepEqual(resolveSkillIds([], [{ id: 'concise' }]), []);
+await check('skill IDs distinguish pending vs loaded-empty catalogs', () => {
+  assert.deepEqual(resolveSkillIds(['review', 'concise'], [], false), ['review', 'concise']);
+  assert.deepEqual(resolveSkillIds(['review', 'concise'], [], true), []);
+  assert.deepEqual(resolveSkillIds(['review', 'concise'], [{ id: 'concise' }], true), ['concise']);
+  assert.deepEqual(resolveSkillIds([], [{ id: 'concise' }], true), []);
 });
 
 await check('scale validation allows fractional values and zero, rejects bad input', () => {
@@ -305,6 +308,52 @@ await check('profile chat keeps project attachment while ordinary new chat reset
   await flush();
   rendered = render(App);
   assert.deepEqual(chatCalls.filter(call => call.kind === 'createChat').at(-1).skillIds, []);
+  assert.deepEqual(chatProps().selectedSkills, []);
+});
+
+
+await check('add-to-model re-enables disabled adapters without reordering or rescaling', () => {
+  const disabled = {
+    path: '/loras/b.gguf', name: 'B', alpha: 0.33, scale: 0.33, enabled: false,
+  };
+  const base = {
+    ...configWithTemplates,
+    lora_adapters: [
+      { path: '/loras/a.gguf', name: 'A', alpha: 0.8, scale: 0.8, enabled: true },
+      disabled,
+    ],
+  };
+  const fromInventory = { path: '/loras/b.gguf', name: 'B', alpha: 1, scale: 1, enabled: true };
+  const next = applyAddAdapterToModel(base, fromInventory);
+  assert.equal(next.lora_adapters.length, 2);
+  assert.equal(next.lora_adapters[1].path, '/loras/b.gguf');
+  assert.equal(next.lora_adapters[1].enabled, true);
+  assert.equal(next.lora_adapters[1].scale, 0.33);
+  assert.deepEqual(enabledAdapterPaths(next.lora_adapters), ['/loras/a.gguf', '/loras/b.gguf']);
+});
+
+
+await check('enabled attached paths exclude disabled configured adapters', () => {
+  assert.deepEqual(enabledAdapterPaths(configWithTemplates.lora_adapters), ['/loras/a.gguf']);
+});
+
+await check('resolved empty skills catalog clears unknown profile skills once loaded', async () => {
+  hookRuntime.reset();
+  let resolveEmpty;
+  const emptyCatalog = new Promise(resolve => { resolveEmpty = resolve; });
+  globalThis.__api.skills = { list: () => emptyCatalog };
+  rendered = render(App);
+  for (const effect of hookRuntime.effects) effect();
+  await flush();
+  showTab('Profiles');
+  profileProps().onLoadProfile(profile);
+  rendered = render(App);
+  showTab('Chat');
+  assert.deepEqual(chatProps().selectedSkills, ['review', 'concise']);
+  resolveEmpty([]);
+  await flush();
+  for (const effect of hookRuntime.effects) effect();
+  rendered = render(App);
   assert.deepEqual(chatProps().selectedSkills, []);
 });
 

@@ -153,10 +153,44 @@ function enabledAdapters(config: EditorState) {
 }
 
 /** Do not discard saved skill IDs while the skills catalog is still loading. */
-export function resolveSkillIds(ids: string[], catalog: { id: string }[]): string[] {
-  if (catalog.length === 0) return [...ids];
+export function resolveSkillIds(
+  ids: string[],
+  catalog: { id: string }[],
+  skillsLoaded: boolean,
+): string[] {
+  if (!skillsLoaded) return [...ids];
+  if (catalog.length === 0) return [];
   const known = new Set(catalog.map(skill => skill.id));
   return ids.filter(id => known.has(id));
+}
+
+/** Paths currently attached to the model config (enabled adapters only). */
+export function enabledAdapterPaths(adapters: LoRAAdapter[]): string[] {
+  return adapters.filter(adapter => adapter.enabled).map(adapter => adapter.path);
+}
+
+/** Add or re-enable a configured adapter without duplicating or reordering retained rows. */
+export function applyAddAdapterToModel(prev: EditorState, adapter: LoRAAdapter): EditorState {
+  const existing = prev.lora_adapters.find(item => item.path === adapter.path);
+  if (existing) {
+    if (existing.enabled) {
+      return prev;
+    }
+    return {
+      ...prev,
+      lora_adapters: prev.lora_adapters.map(item =>
+        item.path === adapter.path ? { ...item, enabled: true } : item,
+      ),
+    };
+  }
+  const scale = adapter.scale ?? adapter.alpha ?? 1;
+  return {
+    ...prev,
+    lora_adapters: [
+      ...prev.lora_adapters,
+      { ...adapter, enabled: true, alpha: scale, scale },
+    ],
+  };
 }
 
 /** Effective LoRA payload sent to /api/inference/load, in enabled declaration order. */
@@ -208,6 +242,7 @@ export default function App() {
   const [newProjectPath, setNewProjectPath] = useState('');
   const [libraryStartPath, setLibraryStartPath] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [skillsLoaded, setSkillsLoaded] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const chat = useChat();
 
@@ -217,7 +252,12 @@ export default function App() {
     void refreshRuntime();
     api.adapters.list().then(setInventoryAdapters).catch(() => {});
     api.projects.list().then(setProjects).catch(() => {});
-    api.skills.list().then(setSkills).catch(() => {});
+    api.skills.list()
+      .then(loaded => {
+        setSkills(loaded);
+        setSkillsLoaded(true);
+      })
+      .catch(() => {});
     void chat.fetchChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -228,11 +268,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat.currentChat?.id]);
 
+  useEffect(() => {
+    if (!skillsLoaded) return;
+    setSelectedSkills(prev => resolveSkillIds(prev, skills, skillsLoaded));
+  }, [skills, skillsLoaded]);
+
   const fetchSkills = async () => {
     try {
       const loaded = await api.skills.list();
       setSkills(loaded);
-      setSelectedSkills(prev => prev.filter(id => loaded.some(skill => skill.id === id)));
+      setSkillsLoaded(true);
+      setSelectedSkills(prev => resolveSkillIds(prev, loaded, true));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load skills');
     }
@@ -277,19 +323,7 @@ export default function App() {
   };
 
   const addAdapterToModel = (adapter: LoRAAdapter) => {
-    setConfig(prev => {
-      if (prev.lora_adapters.some(item => item.path === adapter.path)) {
-        return prev;
-      }
-      const scale = adapter.scale ?? adapter.alpha ?? 1;
-      return {
-        ...prev,
-        lora_adapters: [
-          ...prev.lora_adapters,
-          { ...adapter, enabled: true, alpha: scale, scale },
-        ],
-      };
-    });
+    setConfig(prev => applyAddAdapterToModel(prev, adapter));
     setNotice(`Added "${adapter.name}" to the model config. Open Models and press Load Model to serve it with this adapter.`);
   };
 
@@ -367,7 +401,7 @@ export default function App() {
     setSelectedModel(models.find(m => m.path === profile.model_path) || null);
     setConfig(paramsToEditor(profile.parameters, profile.prompt_template || '', profile.system_prompt || '', profile.loras || [], profile.model_path || ''));
     if (Array.isArray(profile.skills)) {
-      setSelectedSkills(resolveSkillIds(profile.skills, skills));
+      setSelectedSkills(resolveSkillIds(profile.skills, skills, skillsLoaded));
     }
   };
 
@@ -375,7 +409,7 @@ export default function App() {
     setActiveTab('chat');
     const created = await chat.createChat(title, projectId, skillIds);
     if (!created) return;
-    setSelectedSkills(resolveSkillIds(skillIds, skills));
+    setSelectedSkills(resolveSkillIds(skillIds, skills, skillsLoaded));
     const project = projects.find(item => item.id === created.project_id);
     if (project) {
       setExpandedProjects(prev => prev.includes(project.id) ? prev : [...prev, project.id]);
@@ -386,7 +420,7 @@ export default function App() {
 
   const handleNewChatWithProfile = (profile: Profile) => {
     handleLoadProfile(profile);
-    const ids = resolveSkillIds(profile.skills ?? [], skills);
+    const ids = resolveSkillIds(profile.skills ?? [], skills, skillsLoaded);
     void startChat(profile.icon ? `${profile.icon} ${profile.name}` : profile.name, selectedProjectId, ids);
   };
 
@@ -807,7 +841,7 @@ export default function App() {
                 baseModel={selectedModel?.path || config.model_path}
                 onInventoryChanged={setInventoryAdapters}
                 onAddToModel={addAdapterToModel}
-                attachedPaths={config.lora_adapters.map(item => item.path)}
+                attachedPaths={enabledAdapterPaths(config.lora_adapters)}
               />
             </div>
           )}

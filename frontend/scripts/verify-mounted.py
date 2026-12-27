@@ -17,18 +17,23 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 API_HOST = "127.0.0.1"
 API: str
 
 LOCK = threading.Lock()
+STREAM_GATE = threading.Event()
+STREAM_GATE.set()
 STATE = {
     "settings_delay_s": 0.0,
     "settings_fail": False,
     "stream_hold": False,
     "load_calls": [],
+    "streams_started": 0,
+    "streams_finished": 0,
+    "last_stream_had_rerun": False,
 }
 SETTINGS = {
     "hf_opt_in": False,
@@ -121,6 +126,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(SETTINGS))
         if path == "/api/scan-roots":
             return self._send(200, {"roots": ["/synthetic"]})
+        if path == "/api/fs/browse" or path.startswith("/api/fs/browse?"):
+            query = parse_qs(urlparse(self.path).query)
+            current = (query.get("path") or ["/synthetic"])[0]
+            parent = "/synthetic" if current != "/synthetic" else None
+            if current == "/synthetic":
+                entries = [{"name": "models", "path": "/synthetic/models", "is_dir": True, "size_bytes": 0}]
+            else:
+                entries = [{"name": "tiny.gguf", "path": f"{current}/tiny.gguf", "is_dir": False, "size_bytes": 1024}]
+            return self._send(200, {"path": current, "parent": parent, "entries": entries})
         if path == "/api/models":
             return self._send(200, [MODEL])
         if path == "/api/inference/status":
@@ -138,7 +152,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"total_tokens": 12, "budget_tokens": 4096, "sections": []})
         if path == "/__harness/state":
             with LOCK:
-                return self._send(200, {"load_calls": list(STATE["load_calls"]), "inference": dict(INFERENCE)})
+                return self._send(200, {
+                    "load_calls": list(STATE["load_calls"]),
+                    "inference": dict(INFERENCE),
+                    "streams_started": STATE["streams_started"],
+                    "streams_finished": STATE["streams_finished"],
+                    "last_stream_had_rerun": STATE["last_stream_had_rerun"],
+                })
         return self._send(404, {"detail": f"missing {path}"})
 
     def do_POST(self):
@@ -152,13 +172,26 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["settings_fail"] = bool(body["settings_fail"])
                 if "stream_hold" in body:
                     STATE["stream_hold"] = bool(body["stream_hold"])
+                    if STATE["stream_hold"]:
+                        STREAM_GATE.clear()
+                    else:
+                        STREAM_GATE.set()
+                if body.get("release_stream"):
+                    STREAM_GATE.set()
                 if body.get("reset_loads"):
                     STATE["load_calls"] = []
+                if body.get("reset_streams"):
+                    STATE["streams_started"] = 0
+                    STATE["streams_finished"] = 0
+                    STATE["last_stream_had_rerun"] = False
                 if body.get("reset_chat"):
                     reset_chat()
                 if body.get("unload"):
                     INFERENCE.update({"loaded": False, "model_path": None, "adapters": []})
             return self._send(200, {"ok": True})
+        if path == "/api/scan-roots":
+            root = body.get("path") or body.get("root")
+            return self._send(200, {"roots": ["/synthetic"]})
         if path == "/api/settings":
             with LOCK:
                 fail = STATE["settings_fail"]
@@ -195,28 +228,43 @@ class Handler(BaseHTTPRequestHandler):
                 "disclaimer": "Advisory estimate only",
             })
         if path == "/api/chat/stream":
+            is_rerun = bool(body.get("rerun_from_message_id"))
             with LOCK:
                 hold = STATE["stream_hold"]
+                STATE["streams_started"] += 1
+                STATE["last_stream_had_rerun"] = is_rerun
+            self.close_connection = True
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             self.end_headers()
-            if hold:
-                time.sleep(2.0)
-            for event in (
+            if hold and not STREAM_GATE.wait(timeout=30):
+                self.wfile.write(b"data: {\"error\":\"stream hold timed out\"}\n\n\n")
+                self.wfile.flush()
+                with LOCK:
+                    STATE["streams_finished"] += 1
+                return
+            # Commit before notifying the client. Only the refreshed chat carries this text.
+            with LOCK:
+                if is_rerun:
+                    CHAT["messages"] = [
+                        {"id": 1, "role": "user", "content": "hello"},
+                        {"id": 3, "role": "assistant", "content": "SAVED-REPLACEMENT", "reasoning": "NEW-REASONING"},
+                    ]
+                    CHAT["transcript_version"] = 2
+                STATE["streams_finished"] += 1
+            events = [
                 {"reasoning": "NEW-REASONING"},
                 {"token": "REPLACEMENT"},
                 {"rerun_committed": True, "message_id": 3, "transcript_version": 2},
                 {"run_status": "completed"},
-            ):
-                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                {"done": True},
+            ]
+            for event in events:
+                payload = json.dumps(event, separators=(",", ":"))
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                 self.wfile.flush()
-            if body.get("rerun_from_message_id"):
-                CHAT["messages"] = [
-                    {"id": 1, "role": "user", "content": "hello"},
-                    {"id": 3, "role": "assistant", "content": "REPLACEMENT", "reasoning": "NEW-REASONING"},
-                ]
-                CHAT["transcript_version"] = 2
             return
         return self._send(404, {"detail": f"missing {path}"})
 
@@ -280,8 +328,6 @@ def ensure_playwright_browsers():
 
 
 def run_checks(app_url):
-    from playwright.sync_api import sync_playwright
-
     results = []
 
     def report(name, ok, detail):
@@ -294,6 +340,8 @@ def run_checks(app_url):
         "reset_loads": True, "reset_chat": True, "unload": True,
         "settings_delay_s": 0, "settings_fail": False, "stream_hold": False,
     })
+
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -403,8 +451,28 @@ def run_checks(app_url):
         err = page.locator(".settings-panel .error").inner_text()
         report("failed save keeps draft and shows error", kept == "12" and "fail" in err.lower(), f"draft={kept!r} err={err!r}")
         api("/__harness/config", {"settings_fail": False})
+
+        page.locator(".settings-panel").focus()
+        page.keyboard.press("Shift+Tab")
+        shift_in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
+        report("shift+tab from focused settings dialog keeps focus inside", shift_in_settings, f"in_settings={shift_in_settings}")
+        page.locator(".settings-backdrop").click(position={"x": 5, "y": 5}, force=True)
+        backdrop_open = page.locator(".settings-panel").count() == 1
+        report("settings backdrop keeps the dialog open", backdrop_open, f"open={backdrop_open}")
+        page.locator(".add-root button:has-text('Browse')").click()
+        page.wait_for_selector(".directory-browser")
+        in_browser = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.directory-browser'))")
+        report("nested scan-root browser receives focus", in_browser, f"in_browser={in_browser}")
+        page.locator(".directory-browser").focus()
+        page.keyboard.press("Shift+Tab")
+        shift_in_browser = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.directory-browser'))")
+        report("shift+tab from focused browser dialog keeps focus inside", shift_in_browser, f"in_browser={shift_in_browser}")
         page.keyboard.press("Escape")
-        report("escape closes settings", page.locator(".settings-panel").count() == 0, f"panels={page.locator('.settings-panel').count()}")
+        report("nested escape restores Browse focus", page.locator(".add-root button:has-text('Browse')").evaluate("el => document.activeElement === el"), "Browse focus")
+        report("escape closes only the nested browser", page.locator(".directory-browser").count() == 0 and page.locator(".settings-panel").count() == 1, f"browser={page.locator('.directory-browser').count()} settings={page.locator('.settings-panel').count()}")
+        page.keyboard.press("Escape")
+        report("escape closes settings after nested browser is dismissed", page.locator(".settings-panel").count() == 0, f"settings={page.locator('.settings-panel').count()}")
+        report("closing settings restores opener focus", page.locator("button.gear-btn").evaluate("el => document.activeElement === el"), "Settings opener")
 
         api("/__harness/config", {"settings_delay_s": 1.2})
         page.click("button.gear-btn")
@@ -430,21 +498,38 @@ def run_checks(app_url):
         page.keyboard.press("Escape")
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        api("/__harness/config", {"reset_chat": True, "stream_hold": True})
+        api("/__harness/config", {"reset_chat": True, "reset_streams": True, "stream_hold": True})
         page.locator(".recent-item").first.click()
         page.wait_for_selector("text=ORIGINAL-ANSWER")
         page.click("button:has-text('Rerun')")
-        page.wait_for_timeout(400)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if api("/__harness/state")["streams_started"] >= 1:
+                break
+            time.sleep(0.05)
+        harness_mid = api("/__harness/state")
         live = page.locator(".thinking-block.live").count()
         thinking = page.locator("text=Thinking…").count()
         original_visible = page.locator("text=ORIGINAL-ANSWER").count()
         report(
-            "rerun does not label original reasoning as live",
-            live == 0 and thinking == 0 and original_visible == 1,
-            f"live={live} thinking={thinking} original_visible={original_visible}",
+            "held rerun keeps original visible until the stream completes",
+            harness_mid["streams_started"] == 1 and harness_mid["last_stream_had_rerun"] and harness_mid["streams_finished"] == 0
+            and live == 0
+            and thinking == 0
+            and original_visible == 1,
+            f"harness={harness_mid} live={live} thinking={thinking} original_visible={original_visible}",
         )
-        page.wait_for_timeout(2200)
-        api("/__harness/config", {"stream_hold": False, "reset_chat": True})
+        api("/__harness/config", {"release_stream": True, "stream_hold": False})
+        page.wait_for_selector("text=SAVED-REPLACEMENT", timeout=8000)
+        harness = api("/__harness/state")
+        report(
+            "rerun stream terminates and refreshes committed transcript",
+            page.locator("text=ORIGINAL-ANSWER").count() == 0
+            and harness["streams_finished"] == 1
+            and harness["last_stream_had_rerun"],
+            f"harness={harness}",
+        )
+
         browser.close()
 
     failed = sum(1 for ok in results if not ok)

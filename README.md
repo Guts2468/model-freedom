@@ -88,6 +88,28 @@ bash scripts/install_desktop_entry.sh
 ```
 **Note**: The desktop smoke test requires libEGL.so.1 and X11/Wayland display libraries. In a headless Docker environment without these, the import fails — this is an environmental limitation, not an app defect. On a real desktop Linux/macOS/Windows machine with a display server, the launcher works correctly.
 
+
+### Frontend verification (synthetic fixtures)
+Headless checks exercise profile skills, LoRA scale editing, memory advisory math, chat reruns, and a mounted Playwright loop against a local mock API plus embedded Vite dev server (no backend process, model files, or network).
+
+```sh
+cd frontend
+npm run verify:profiles
+npm run verify:rerun
+npm run verify:advisory
+```
+
+**Mounted UI (Playwright Chromium):** install the Python Playwright package and Chromium once, then run the loopback harness:
+
+```sh
+python3 -m pip install playwright
+python3 -m playwright install chromium
+cd frontend
+npm run verify:mounted
+```
+
+`scripts/verify-mounted.py` starts `ThreadingHTTPServer` mock routes (including SSE rerun streams with HTTP/1.1 framing) and proxies `/api` through Vite on `127.0.0.1`. CI installs Chromium the same way before `npm run verify:mounted`.
+
 ## Tests
 ```sh
 cd backend
