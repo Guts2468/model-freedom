@@ -211,8 +211,9 @@ def _signal_owned_pid(pid: int, fd: int | None, record: dict[str, Any], sig: int
     if fd is not None:
         signal.pidfd_send_signal(fd, sig)
         return
-    if _identity_matches(record):
-        os.kill(pid, sig)
+    if not _identity_matches(record):
+        raise ProcessLookupError("Cannot verify inference process identity")
+    os.kill(pid, sig)
 
 
 def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0) -> None:
@@ -239,26 +240,26 @@ def reap_owned_inference_children(pid_file: Path | None, timeout_s: float = 1.0)
     except OSError:
         return
     if not verified:
-        if not _pid_alive(pid) or read_process_identity(pid) is not None:
+        current = read_process_identity(pid)
+        if not _pid_alive(pid) or (
+            current is not None and str(current.get("starttime")) != str(record.get("starttime"))
+        ):
             path.unlink(missing_ok=True)
         return
     try:
-        if not _handle_alive(pid, fd):
-            return
-        try:
-            _signal_owned_pid(pid, fd, record, signal.SIGTERM)
-        except OSError:
-            return
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        while time.monotonic() < deadline and _handle_alive(pid, fd):
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         if _handle_alive(pid, fd):
-            try:
+            _signal_owned_pid(pid, fd, record, signal.SIGTERM)
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while time.monotonic() < deadline and _handle_alive(pid, fd):
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            if _handle_alive(pid, fd):
                 _signal_owned_pid(pid, fd, record, getattr(signal, "SIGKILL", signal.SIGTERM))
-            except OSError:
-                pass
-    finally:
+    except OSError:
+        # Preserve the record for retry if identity or signaling was unavailable.
+        return
+    else:
         path.unlink(missing_ok=True)
+    finally:
         if fd is not None:
             os.close(fd)
 

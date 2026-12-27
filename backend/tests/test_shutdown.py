@@ -851,3 +851,19 @@ def test_unreadable_ownership_is_preserved_for_retry(tmp_path, monkeypatch, bloc
         monkeypatch.setattr(inference, "read_process_identity", lambda pid: None)
     inference.reap_owned_inference_children(path)
     assert path.exists()
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_transient_identity_failure_keeps_record(tmp_path, monkeypatch, fail_at):
+    from app import inference
+
+    path = tmp_path / "owned.pid"
+    record = {"pid": 99999, "starttime": "123"}
+    path.write_text(json.dumps(record))
+    identities = iter([record] * (fail_at - 1) + [None, record])
+    monkeypatch.setattr(os, "pidfd_open", None, raising=False)
+    monkeypatch.setattr(os, "kill", lambda *_: None)
+    monkeypatch.setattr(inference, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(inference, "read_process_identity", lambda pid: next(identities))
+    inference.reap_owned_inference_children(path, timeout_s=0)
+    assert path.exists()
