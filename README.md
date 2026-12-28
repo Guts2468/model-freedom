@@ -205,13 +205,18 @@ Result: 339 passed.
 
 **Load after download** is on by default. Turn it off before starting a
 transfer to keep the current model active and add the new file to **Models**.
-Changing the checkbox later does not load a completed download.
+The choice applies when you click Download. If inspection fails, the Hub
+reports that the file was saved and suggests a scan. A replacement at the
+same path does not switch the running model. Load it explicitly to switch.
+Evaluation reports keep the running model’s identity and size.
 
 **Refresh space** checks the managed folder. The variants API reports
 filesystem free space in `managed_free_bytes`. `managed_available_bytes`
 subtracts bytes this app has reserved but has yet to write on the same
 filesystem. A missing estimate does not block a download. The server checks
-space again when writing.
+space again when writing. The Hub refreshes local space via `GET /api/hub/space`
+after a transfer ends and after verified startup. Availability can briefly
+show as unknown while another transfer is writing on the same device.
 
 A verified 4 GiB download needs 4 GiB for the file and up to another 4 GiB
 for its startup copy. With 6 GiB available, the Hub still lets you download

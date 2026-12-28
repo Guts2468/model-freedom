@@ -135,6 +135,8 @@ def create_evals_router() -> APIRouter:
                 "model_backend": status.get("backend"),
                 "verified_sha256": status.get("verified_sha256"),
                 "verified_size_bytes": status.get("verified_size_bytes"),
+                "model_hash": status.get("model_hash"),
+                "model_size_bytes": status.get("model_size_bytes"),
                 "max_tokens": payload.max_tokens,
                 "temperature": payload.temperature,
                 "chunks_per_second": total_chunks / max(total_elapsed, 1e-6),
@@ -168,14 +170,21 @@ def create_evals_router() -> APIRouter:
     def export_results(request: Request, payload: ExportRequest | None = None) -> dict[str, Any]:
         bench_result = getattr(request.app.state, "last_bench", None) or {}
         digest = bench_result.get("verified_sha256")
-        facts = ({"model_size_bytes": bench_result.get("verified_size_bytes")} if digest
-                 else _model_file_facts(bench_result.get("model_path")))
+        pinned_hash = bench_result.get("model_hash")
+        model_size = (
+            bench_result.get("verified_size_bytes")
+            if digest
+            else bench_result.get("model_size_bytes")
+        )
+        if model_size is None and not digest:
+            model_size = _model_file_facts(bench_result.get("model_path"))["model_size_bytes"]
         lines = [
             "## Bench export",
             "",
             f"- model_path: `{bench_result.get('model_path') or ''}`",
             f"- backend: `{bench_result.get('model_backend') or ''}`",
-            f"- model_size_bytes: {facts['model_size_bytes'] if facts['model_size_bytes'] is not None else 'n/a'}",
+            f"- model_size_bytes: {model_size if model_size is not None else 'n/a'}",
+            *([f"- model_hash: `{pinned_hash}`"] if pinned_hash else []),
             *([f"- verified_sha256: `{digest}`"] if digest else []),
             f"- max_tokens: {bench_result.get('max_tokens', 'n/a')}",
             f"- temperature: {bench_result.get('temperature', 'n/a')}",

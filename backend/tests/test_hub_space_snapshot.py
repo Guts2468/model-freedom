@@ -192,3 +192,180 @@ def test_variants_endpoint_keeps_raw_and_reports_available(tmp_path: Path, monke
     finally:
         release.set()
     assert exited.wait(5)
+
+
+class GatedWriter:
+    def __init__(self, handle, entered, release):
+        self._handle = handle
+        self._entered = entered
+        self._release = release
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self._handle.close()
+
+    def write(self, chunk):
+        written = self._handle.write(chunk)
+        self._entered.set()
+        self._release.wait(timeout=5)
+        return written
+
+    def flush(self):
+        self._handle.flush()
+
+
+def gate_part_writes(monkeypatch, entered, release):
+    original_open = Path.open
+
+    def gated_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path.name.endswith(".part"):
+            return GatedWriter(handle, entered, release)
+        return handle
+
+    monkeypatch.setattr(Path, "open", gated_open)
+
+
+def test_slow_probe_does_not_block_status_or_cancellation(tmp_path: Path):
+    started, release = threading.Event(), threading.Event()
+    manager = DownloadManager()
+    job = manager.start(
+        repo_id="org/model",
+        filename="model.gguf",
+        target=tmp_path / "model.gguf",
+        stream_factory=lambda *a, **kw: PausedStream(
+            [b"1234", b"567890"], {"content-length": "10"}, started, release
+        ),
+    )
+    probe_entered, probe_release = threading.Event(), threading.Event()
+    results = []
+
+    def slow_probe(directory):
+        probe_entered.set()
+        probe_release.wait(timeout=5)
+        return 10
+
+    worker = threading.Thread(
+        target=lambda: results.append(manager.space_snapshot(tmp_path, slow_probe))
+    )
+    status, cancelled = [], []
+    try:
+        assert started.wait(timeout=2)
+        worker.start()
+        assert probe_entered.wait(timeout=2)
+        status_worker = threading.Thread(
+            target=lambda: status.append(manager.snapshot(job["job_id"]))
+        )
+        status_worker.start()
+        status_worker.join(timeout=1)
+        assert not status_worker.is_alive()
+        assert status[0]["status"] == "running"
+        cancel_worker = threading.Thread(
+            target=lambda: cancelled.append(manager.cancel(job["job_id"]))
+        )
+        cancel_worker.start()
+        cancel_worker.join(timeout=1)
+        assert not cancel_worker.is_alive()
+        assert cancelled[0]["status"] == "cancelled"
+        probe_release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert results == [(10, None)]
+    finally:
+        probe_release.set()
+        release.set()
+        worker.join(timeout=2)
+    assert wait_job(manager, job["job_id"])["status"] == "cancelled"
+
+
+def test_space_snapshot_is_unknown_mid_write(tmp_path: Path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    gate_part_writes(monkeypatch, entered, release)
+    manager = DownloadManager()
+    job = manager.start(
+        repo_id="org/model",
+        filename="model.gguf",
+        target=tmp_path / "model.gguf",
+        stream_factory=lambda *a, **kw: PausedStream(
+            [b"12345678"], {"content-length": "8"}, threading.Event(), threading.Event()
+        ),
+    )
+    try:
+        assert entered.wait(timeout=2)
+        assert manager.space_snapshot(tmp_path, lambda directory: 4) == (4, None)
+    finally:
+        release.set()
+    assert wait_job(manager, job["job_id"])["status"] == "complete"
+    assert manager.space_snapshot(tmp_path, lambda directory: 4) == (4, 4)
+
+
+def test_space_snapshot_is_unknown_when_write_overlaps_probe(tmp_path: Path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    gate_part_writes(monkeypatch, entered, release)
+    manager = DownloadManager()
+    job = manager.start(
+        repo_id="org/model",
+        filename="model.gguf",
+        target=tmp_path / "model.gguf",
+        stream_factory=lambda *a, **kw: PausedStream(
+            [b"12345678"], {"content-length": "8"}, threading.Event(), threading.Event()
+        ),
+    )
+    probe_entered, probe_release = threading.Event(), threading.Event()
+    results = []
+
+    def slow_probe(directory):
+        probe_entered.set()
+        probe_release.wait(timeout=5)
+        return 10
+
+    worker = threading.Thread(
+        target=lambda: results.append(manager.space_snapshot(tmp_path, slow_probe))
+    )
+    try:
+        assert entered.wait(timeout=2)
+        worker.start()
+        assert probe_entered.wait(timeout=2)
+        release.set()
+        assert wait_job(manager, job["job_id"])["status"] == "complete"
+        probe_release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert results == [(10, None)]
+    finally:
+        release.set()
+        probe_release.set()
+        worker.join(timeout=2)
+    assert manager.space_snapshot(tmp_path, lambda directory: 10) == (10, 10)
+
+
+def test_space_snapshot_ignores_other_device_write_and_revision(tmp_path: Path):
+    manager = DownloadManager()
+    other_dev = tmp_path.stat().st_dev + 1
+    manager._reservations["other"] = (other_dev, 7)
+    manager._writing.add("other")
+    probe_entered, probe_release = threading.Event(), threading.Event()
+    results = []
+
+    def slow_probe(directory):
+        probe_entered.set()
+        probe_release.wait(timeout=5)
+        return 10
+
+    worker = threading.Thread(
+        target=lambda: results.append(manager.space_snapshot(tmp_path, slow_probe))
+    )
+    try:
+        worker.start()
+        assert probe_entered.wait(timeout=2)
+        with manager._lock:
+            manager._bump_revision_locked(other_dev)
+        probe_release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert results == [(10, 10)]
+    finally:
+        probe_release.set()
+        worker.join(timeout=2)

@@ -12,6 +12,7 @@ from pydantic import BaseModel, field_validator
 from app import file_tools
 from app.discovery import (
     detect_format,
+    index_model_file,
     model_load_roots,
     parse_gguf_metadata,
     parse_safetensors_metadata,
@@ -627,13 +628,17 @@ def create_core_router(store: Store) -> APIRouter:
             result = fetch_repo_variants(repo_id)
         except RuntimeError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
+        return {**result, **hub_space(request)}
+
+    @router.get("/hub/space")
+    def hub_space(request: Request) -> dict[str, int | None]:
+        require_hf_opt_in()
         try:
             directory = managed_models_dir(request.app.state.database_path)
             free, available = downloads(request).space_snapshot(directory, disk_free_bytes)
         except OSError:
             free, available = None, None
         return {
-            **result,
             "managed_free_bytes": free,
             "managed_available_bytes": available,
         }
@@ -659,8 +664,8 @@ def create_core_router(store: Store) -> APIRouter:
             raise HTTPException(status_code=400, detail="Invalid filename")
         target = resolve_download_target(request, payload.filename, payload.destination)
 
-        def index_downloaded(path: Path) -> None:
-            scan_roots([str(path.parent)], store)
+        def index_downloaded(path: Path) -> bool:
+            return index_model_file(path, store)
 
         try:
             job = downloads(request).start(

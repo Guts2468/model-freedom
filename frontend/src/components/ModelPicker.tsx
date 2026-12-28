@@ -22,6 +22,7 @@ interface ModelPickerProps {
   selectedPath?: string;
   settings: Settings | null;
   loadedPath?: string;
+  loadedFileChanged?: boolean;
   /** Increments on settings changes and model load/unload, even with identical path/config. */
   refreshKey?: number | string;
   loading: boolean;
@@ -169,6 +170,7 @@ export function ModelPicker({
   selectedPath,
   settings,
   loadedPath,
+  loadedFileChanged,
   refreshKey = 0,
   loading,
   nCtx,
@@ -407,7 +409,7 @@ export function ModelPicker({
       <section className="advisory-section" aria-label="Memory advisory">
         <h4>
           Memory advisory · {selected ? selected.path : 'selected local GGUF'}
-          {' '}({loadedPath ? `resident model: ${loadedPath}` : 'no resident model'})
+          {' '}({loadedPath ? `resident model: ${loadedPath}${loadedFileChanged ? ' (file changed on disk)' : ''}` : 'no resident model'})
         </h4>
         {selected && !advisory.skipReason && (
           <div className="estimate-refresh">
@@ -580,7 +582,7 @@ export function ModelPicker({
       <button className="secondary model-picker-toggle" onClick={toggleOpen} title={advisoryTitle}>
         {selected ? selected.name : 'Select model'}
       </button>
-      {selected && selected.path !== loadedPath && (
+      {selected && (loadedFileChanged || selected.path !== loadedPath) && (
         <button className="primary" onClick={onLoad} disabled={loading}>
           {loading ? 'Loading...' : 'Load'}
         </button>

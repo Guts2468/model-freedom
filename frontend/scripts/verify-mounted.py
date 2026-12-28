@@ -793,6 +793,8 @@ def run_checks(app_url):
             loads.append(route.request.post_data_json)
             route.fulfill(status=503, json={"detail": "Synthetic load intercepted"})
 
+        page.route("**/api/hub/space", lambda route: route.fulfill(
+            json={"managed_free_bytes": 3 * 2**30, "managed_available_bytes": 3 * 2**30}))
         page.route("**/api/hub/download", mock_download)
         page.route("**/api/hub/download/verified", mock_download)
         page.route("**/api/hub/download/verified", lambda route: route.fulfill(
@@ -804,6 +806,7 @@ def run_checks(app_url):
         field = hub.locator(".variant-row").filter(has_text="test-1.gguf").locator("input")
         auto_load = hub.get_by_role("checkbox", name="Load after download")
         report("Hub defaults to loading after download", auto_load.is_checked(), "default")
+        report("load checkbox stays compact", auto_load.bounding_box()["width"] <= 20, "desktop")
         field.fill("bad")
         report("invalid SHA-256 blocks only its own variant",
                download_button(1).is_disabled() and download_button(2).is_enabled(), "invalid digest")
@@ -873,13 +876,47 @@ def run_checks(app_url):
                and load_paths == before_loads and hub.is_visible(), str(load_paths))
 
         auto_load.uncheck()
+        held_start = []
+        page.route("**/api/hub/download/verified", held_start.append, times=1)
+        with page.expect_request("**/api/hub/download/verified"):
+            download_button(1).click()
+        auto_load.check()
         with page.expect_response("**/api/models", timeout=5000):
-            with page.expect_response("**/api/hub/download/verified"):
-                download_button(1).click()
-            auto_load.check()
+            mock_download(held_start[0])
         job_panel.locator(".checksum-verified").wait_for(timeout=3000)
-        report("in-flight download retains its original load choice",
+        report("pending start retains download-only choice",
                len(requests) == 6 and load_paths == before_loads and hub.is_visible(), str(load_paths))
+        page.route("**/api/hub/download/verified", lambda route: route.fulfill(json={
+            "status": "complete", "sha256": trusted, "checksum_verified": True,
+            "job_id": "unindexed", "filename": "test-1.gguf", "indexed": False,
+        }), times=1)
+        with page.expect_response("**/api/models"):
+            download_button(1).click()
+        job_panel.get_by_text("File saved but missing", exact=False).wait_for(timeout=3000)
+        report("unindexed download offers recovery and skips load", load_paths == before_loads, "saved")
+        page.route("**/api/hub/download/verified", lambda route: route.fulfill(json={
+            "status": "running", "job_id": "cancel-me", "filename": "test-1.gguf",
+        }), times=1)
+        page.route("**/api/hub/downloads/cancel-me", lambda route: route.fulfill(json={
+            "status": "running", "job_id": "cancel-me", "filename": "test-1.gguf",
+        }))
+        page.route("**/api/hub/downloads/cancel-me/cancel", lambda route: route.fulfill(json={
+            "status": "cancelled", "job_id": "cancel-me", "filename": "test-1.gguf",
+        }))
+        download_button(1).click()
+        cancel = job_panel.get_by_role("button", name="Cancel")
+        cancel.wait_for(timeout=3000)
+        held_refresh = []
+        page.route("**/api/hub/repo/org/test/variants", held_refresh.append, times=1)
+        with page.expect_request("**/api/hub/repo/org/test/variants"):
+            refresh_space.click()
+        with page.expect_response("**/api/hub/space"):
+            cancel.click()
+        held_refresh[0].fulfill(json={"repo_id": "org/test", "managed_free_bytes": 0,
+            "managed_available_bytes": 0, "variants": [{"filename":"test-1.gguf", "size_bytes": 2**30}]})
+        hub.locator(".hub-space-available").filter(has_text="3.00 GiB").wait_for(timeout=3000)
+        report("late refresh cannot restore cancelled reservation",
+               download_button(1).is_enabled() and load_paths == before_loads, "cancelled")
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})

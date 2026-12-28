@@ -1895,7 +1895,7 @@ button.secondary:hover:not(:disabled) {
   width: 16px;
   height: 16px;
   margin: 0;
-  flex-shrink: 0;
+  flex: 0 0 16px;
   accent-color: var(--accent);
 }
 

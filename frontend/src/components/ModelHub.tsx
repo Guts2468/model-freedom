@@ -64,8 +64,27 @@ export function ModelHub({
     && !!submittedDigest && downloadedDigest === submittedDigest;
   const handledJobId = useRef<string | null>(null);
   const variantRequestRef = useRef(0);
+  const spaceRevision = useRef(0);
   const optedIn = !!settings?.hf_opt_in;
   const optedInRef = useRef(optedIn);
+
+  // Space is shared across repositories. A transfer invalidates only the
+  // balance, so an in-flight repository switch can still populate its rows.
+  const invalidateSpace = () => {
+    spaceRevision.current += 1;
+    setSpaceSnapshot(managedSpaceSnapshot(undefined));
+  };
+
+  const refreshLocalSpace = () => {
+    if (!optedInRef.current) return;
+    invalidateSpace();
+    const revision = spaceRevision.current;
+    void api.hf.space().then(data => {
+      if (revision === spaceRevision.current && optedInRef.current) {
+        setSpaceSnapshot(managedSpaceSnapshot(data.managed_free_bytes, data.managed_available_bytes));
+      }
+    }).catch(() => { /* Keep the estimate unknown on older or unavailable servers. */ });
+  };
 
   useEffect(() => {
     optedInRef.current = optedIn;
@@ -73,6 +92,7 @@ export function ModelHub({
       return;
     }
     variantRequestRef.current += 1;
+    spaceRevision.current += 1;
     setActiveRepo(null);
     setVariants([]);
     setExpectedChecksums({});
@@ -83,7 +103,15 @@ export function ModelHub({
 
   useEffect(() => () => {
     variantRequestRef.current += 1;
+    spaceRevision.current += 1;
   }, []);
+
+  useEffect(() => {
+    if (!job || (job.status !== 'complete' && job.status !== 'error' && job.status !== 'cancelled')) {
+      return;
+    }
+    refreshLocalSpace();
+  }, [job]);
 
   useEffect(() => {
     api.hf.recommended().then(data => setRecommended(data.models || [])).catch(e => {
@@ -122,13 +150,18 @@ export function ModelHub({
     void (async () => {
       try {
         await onLoaded();
-        if (!submittedLoadAfterDownload) return;
+        if (!submittedLoadAfterDownload || job.indexed === false) return;
         if (!llamaAvailable) {
           setError('llama-server is not available, so the downloaded model cannot be loaded.');
           return;
         }
         if (submittedDigest) {
-          await api.loadVerifiedDownload(job.job_id, parameters);
+          invalidateSpace();
+          try {
+            await api.loadVerifiedDownload(job.job_id, parameters);
+          } finally {
+            refreshLocalSpace();
+          }
         } else {
           await api.loadModel(job.path, parameters, [], 'llama_server');
         }
@@ -179,6 +212,7 @@ export function ModelHub({
     }
     const requestId = variantRequestRef.current + 1;
     variantRequestRef.current = requestId;
+    const revision = ++spaceRevision.current;
     if (mode === 'open') {
       setBusy(true);
       setActiveRepo(repoId);
@@ -195,7 +229,9 @@ export function ModelHub({
       }
       setActiveRepo(repoId);
       setVariants(Array.isArray(data?.variants) ? data.variants : []);
-      setSpaceSnapshot(managedSpaceSnapshot(data?.managed_free_bytes, data?.managed_available_bytes));
+      if (revision === spaceRevision.current) {
+        setSpaceSnapshot(managedSpaceSnapshot(data?.managed_free_bytes, data?.managed_available_bytes));
+      }
     } catch (e) {
       if (requestId !== variantRequestRef.current || !optedInRef.current) {
         return;
@@ -242,13 +278,15 @@ export function ModelHub({
       return;
     }
     const expectedSha256 = rawChecksum.trim();
+    const loadAfterDownloadChoice = loadAfterDownload;
+    invalidateSpace();
     setBusy(true);
     setError(null);
     try {
       const started = await api.hf.download(activeRepo, filename, { expectedSha256 });
-      setSpaceSnapshot(managedSpaceSnapshot(undefined));
+      invalidateSpace();
       setSubmittedDigest(expectedSha256.toLowerCase());
-      setSubmittedLoadAfterDownload(loadAfterDownload);
+      setSubmittedLoadAfterDownload(loadAfterDownloadChoice);
       setJob(started);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Download failed to start');
@@ -480,6 +518,9 @@ export function ModelHub({
           )}
           {(job.status === 'queued' || job.status === 'running') && (
             <button className="danger" onClick={() => void cancel()}>Cancel</button>
+          )}
+          {job.status === 'complete' && job.indexed === false && (
+            <p role="alert">File saved but missing from Models. Check the file and run Scan in Models.</p>
           )}
           {job.error && <div className="error">{job.error}</div>}
         </section>

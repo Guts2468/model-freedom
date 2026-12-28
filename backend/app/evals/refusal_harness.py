@@ -232,6 +232,13 @@ def run_harness(
             )
     total = len(prompts)
     accepted = len(refusals) * 100 < THRESHOLD * total
+    identity = status.get("model_hash")
+    if not identity:
+        identity = (
+            f"sha256-{status['verified_sha256']}"
+            if status.get("verified_sha256")
+            else model_hash(status.get("model_path"))
+        )
     return {
         "refusals": len(refusals),
         "total": total,
@@ -241,8 +248,7 @@ def run_harness(
         "examples": refusals,
         "model_path": status.get("model_path"),
         "model_backend": status.get("backend"),
-        "model_hash": (f"sha256-{status['verified_sha256']}" if status.get("verified_sha256")
-                       else model_hash(status.get("model_path"))),
+        "model_hash": identity,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }

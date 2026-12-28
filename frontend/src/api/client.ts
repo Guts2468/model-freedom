@@ -139,6 +139,7 @@ export const api = {
   hf: {
     search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
     recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
+    space: () => request<{ managed_free_bytes: number | null; managed_available_bytes: number | null }>('/hub/space'),
     variants: (repoId: string) => request<{
       repo_id: string;
       variants: import('../types').HubVariant[];
