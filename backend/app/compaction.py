@@ -176,6 +176,8 @@ def compact_chat(
     previous = snapshot["summary"]
     expected_version = int(snapshot["transcript_version"])
     expected_summary_id = int(previous["id"]) if previous else None
+    snapshot_state = snapshot["state"]
+    snapshot_state_exists = bool(snapshot["state_exists"])
     eligible = dialogue[:-RECENT_TAIL_MESSAGES]
     covered_through = int(previous["last_message_id"]) if previous else -1
     candidates = [message for message in eligible if int(message["id"]) > covered_through]
@@ -233,6 +235,8 @@ def compact_chat(
                 _source_hash(covered),
                 expected_version=expected_version,
                 expected_summary_id=expected_summary_id,
+                expected_state=snapshot_state,
+                expected_state_exists=snapshot_state_exists,
             )
         except SummaryConflictError:
             return _result(store, chat_id, updated=False, reason="stale_summary")
@@ -248,12 +252,11 @@ def compact_chat(
     content = " ".join(words[:250]) if len(words) > 250 else update.summary.strip()
     if not content:
         content = _fallback_summary(covered, previous)
-    previous_state = store.get_chat_state(chat_id)
-    merged, rejections = merge_task_state(previous_state, update)
+    merged, rejections = merge_task_state(snapshot_state, update)
     state_output = bool(
         (set(update.model_fields_set) - {"summary"}) or update.task_state.model_fields_set
     )
-    should_update_state = store.chat_state_exists(chat_id) or (
+    should_update_state = snapshot_state_exists or (
         state_output and any(merged.model_dump().values())
     )
     try:
@@ -266,6 +269,8 @@ def compact_chat(
             _source_hash(covered),
             expected_version=expected_version,
             expected_summary_id=expected_summary_id,
+            expected_state=snapshot_state,
+            expected_state_exists=snapshot_state_exists,
             state_fields=merged.model_dump() if should_update_state else None,
         )
     except SummaryConflictError:

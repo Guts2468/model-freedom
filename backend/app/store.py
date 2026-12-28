@@ -788,11 +788,8 @@ class Store:
             ],
         }
 
-    def get_chat_state(self, chat_id: int) -> dict[str, Any]:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
-            ).fetchone()
+    @staticmethod
+    def _chat_state_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
         if row is None:
             return empty_chat_state()
         state = empty_chat_state()
@@ -801,6 +798,13 @@ class Store:
             value = row[column]
             state[field] = json.loads(value or "[]") if field in CHAT_STATE_LIST_FIELDS else (value or "")
         return state
+
+    def get_chat_state(self, chat_id: int) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        return self._chat_state_from_row(row)
 
     @staticmethod
     def _upsert_chat_state(
@@ -858,6 +862,9 @@ class Store:
                 "SELECT * FROM chat_summaries WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
                 (chat_id,),
             ).fetchone()
+            state_row = connection.execute(
+                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
             connection.commit()
         return {
             "transcript_version": int(chat["transcript_version"]),
@@ -866,6 +873,8 @@ class Store:
                 for row in rows
             ],
             "summary": dict(summary) if summary else None,
+            "state": self._chat_state_from_row(state_row),
+            "state_exists": state_row is not None,
         }
 
     def get_active_summary(self, chat_id: int) -> dict[str, Any] | None:
@@ -887,6 +896,8 @@ class Store:
         *,
         expected_version: int | object = _UNSET,
         expected_summary_id: int | None | object = _UNSET,
+        expected_state: dict[str, Any] | object = _UNSET,
+        expected_state_exists: bool | object = _UNSET,
         state_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         connection = self._connect()
@@ -911,6 +922,24 @@ class Store:
                 if active_id != expected_summary_id:
                     raise SummaryConflictError(
                         "Active summary changed while compaction was running"
+                    )
+            if expected_state_exists is not _UNSET or expected_state is not _UNSET:
+                state_row = connection.execute(
+                    "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+                ).fetchone()
+                if (
+                    expected_state_exists is not _UNSET
+                    and (state_row is not None) != bool(expected_state_exists)
+                ):
+                    raise SummaryConflictError(
+                        "Chat state changed while compaction was running"
+                    )
+                if (
+                    expected_state is not _UNSET
+                    and self._chat_state_from_row(state_row) != expected_state
+                ):
+                    raise SummaryConflictError(
+                        "Chat state changed while compaction was running"
                     )
             connection.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
             cursor = connection.execute(

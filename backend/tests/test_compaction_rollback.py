@@ -1,6 +1,7 @@
 """A failed summary write must not publish the model's task-state changes."""
 import sqlite3
 
+import pytest
 
 from app.compaction import compact_chat
 from app.store import Store
@@ -23,11 +24,7 @@ def test_summary_insert_failure_rolls_back_task_state(tmp_path):
         def complete(self, *args, **kwargs):
             return {"message": {"content": '{"summary":"new","task_state":{"next_action":"changed"}}'}}
 
-    try:
-        result = compact_chat(store, {"inference": Model()}, chat_id, 4096, force=True)
-    except sqlite3.IntegrityError as error:
-        assert "summary blocked" in str(error)
-    else:
-        assert not result["summary_updated"]
+    with pytest.raises(sqlite3.IntegrityError, match="summary blocked"):
+        compact_chat(store, {"inference": Model()}, chat_id, 4096, force=True)
     assert store.get_active_summary(chat_id) is None
     assert store.get_chat_state(chat_id) == before

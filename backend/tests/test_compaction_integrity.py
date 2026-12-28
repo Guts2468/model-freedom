@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,10 +30,14 @@ class SyntheticProvider:
         barrier: threading.Barrier | None = None,
         fail: bool = False,
         required_calls: int = 1,
+        block_tokenize: bool = False,
     ) -> None:
         self.name = name
         self.port = port
         self.response = response
+        self.block_tokenize = block_tokenize
+        self.tokenize_entered = threading.Event()
+        self.tokenize_release = threading.Event()
         self.barrier = barrier
         self.fail = fail
         self.required_calls = required_calls
@@ -54,6 +59,9 @@ class SyntheticProvider:
     def post(self, url: str, json: dict[str, Any], timeout: float) -> Any:
         self.tokenize_calls.append({"url": url, "json": json, "timeout": timeout})
         content = str(json.get("content") or "")
+        if self.block_tokenize and "/tokenize" in url:
+            self.tokenize_entered.set()
+            assert self.tokenize_release.wait(timeout=TIMEOUT), "tokenization was never released"
 
         class Response:
             def raise_for_status(self) -> None:
@@ -135,6 +143,10 @@ def _compact_async(client: TestClient, chat_id: int):
 
 def test_manual_compact_uses_atomic_pin_provider_for_generation_and_tokens(tmp_path: Path):
     token_count._TOKEN_CACHE.clear()
+    old = SyntheticProvider("previous", port=18192)
+    old.http = Mock()
+    old.http.post.return_value.json.return_value = {"tokens": [0] * 90}
+    assert token_count.count_tokens("summary-1 from captured", old) == 90
     provider = SyntheticProvider("captured", port=18192)
     provider.release.set()
     app = create_app(db_path=tmp_path / "mf.db", serve_frontend=False)
@@ -213,6 +225,7 @@ def test_manual_compact_uses_atomic_pin_provider_for_generation_and_tokens(tmp_p
     assert state == {"leased": 1, "released": 1, "status_calls": 0}
     assert not lease.active
     assert manager.completed == [lease]
+    assert response.json()["summary"]["tokens"] == len("summary-1 from captured") // 4
     assert provider.calls and provider.tokenize_calls
     assert all(call["url"].endswith(":18192/tokenize") for call in provider.tokenize_calls)
 
@@ -351,7 +364,10 @@ def test_manual_compact_rejects_append_race_and_preserves_summary_state_fts_budg
         assert store.get_chat(chat_id)["messages"][-1]["content"] == "concurrent append"
         preview = client.get(f"/api/chats/{chat_id}/context", params={"message": "next"})
         assert preview.status_code == 200
-        assert preview.json()["total_tokens"] <= preview.json()["budget_tokens"]
+        preview_data = preview.json()
+        assert preview_data["total_tokens"] > 0
+        assert any(section["name"] == "rolling_summary" for section in preview_data["sections"])
+        assert preview_data["total_tokens"] <= preview_data["budget_tokens"]
 
 
 def test_manual_compact_rejects_truncation_race(tmp_path: Path):
@@ -508,3 +524,79 @@ def test_manual_compaction_rejected_during_shutdown(tmp_path):
         response = client.post(f"/api/chats/{chat_id}/compact")
     assert response.status_code == 409
     assert app.state.store.get_active_summary(chat_id) is None
+
+
+@pytest.mark.parametrize("phase", ["generation", "tokenization"])
+def test_manual_compact_rejects_state_patch(tmp_path: Path, phase: str):
+    provider = SyntheticProvider("state-race", block_tokenize=phase == "tokenization")
+    entered, release = provider.entered, provider.release
+    if phase == "tokenization":
+        provider.release.set()
+        entered, release = provider.tokenize_entered, provider.tokenize_release
+    client, app, _manager = _make_app(tmp_path, provider)
+    store = app.state.store
+    with client:
+        chat_id = _new_chat(client)
+        messages = _seed(client, chat_id, 12)
+        old = store.save_summary(
+            chat_id,
+            messages[0]["id"],
+            messages[1]["id"],
+            "valid old summary",
+            5,
+            "old-hash",
+        )
+        store.upsert_chat_state(chat_id, {"next_action": "before"})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_compact_async, client, chat_id)
+            assert entered.wait(timeout=TIMEOUT)
+            patched = client.patch(
+                f"/api/chats/{chat_id}/state",
+                json={"next_action": "patched during compaction"},
+            )
+            assert patched.status_code == 200
+            release.set()
+            response = future.result(timeout=TIMEOUT)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["summary_updated"] is False
+        assert result["reason"] == "stale_summary"
+        assert result["summary"]["id"] == old["id"]
+        assert result["summary"]["content"] == "valid old summary"
+        assert result["state"]["next_action"] == "patched during compaction"
+        active = store.get_active_summary(chat_id)
+        assert active is not None
+        assert active["id"] == old["id"]
+        assert active["content"] == "valid old summary"
+        assert store.get_chat_state(chat_id)["next_action"] == "patched during compaction"
+        assert [row["id"] for row in store.list_summary_ranges(chat_id)] == [old["id"]]
+
+
+def test_manual_compact_rejects_patch_creating_absent_state_during_tokenization(tmp_path: Path):
+    provider = SyntheticProvider("absent-state-race", block_tokenize=True)
+    provider.release.set()
+    client, app, _manager = _make_app(tmp_path, provider)
+    store = app.state.store
+    with client:
+        chat_id = _new_chat(client)
+        _seed(client, chat_id, 10)
+        assert store.chat_state_exists(chat_id) is False
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_compact_async, client, chat_id)
+            assert provider.tokenize_entered.wait(timeout=TIMEOUT)
+            patched = client.patch(
+                f"/api/chats/{chat_id}/state",
+                json={"next_action": "created during compaction"},
+            )
+            assert patched.status_code == 200
+            provider.tokenize_release.set()
+            response = future.result(timeout=TIMEOUT)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["summary_updated"] is False
+        assert result["reason"] == "stale_summary"
+        assert result["summary"] is None
+        assert result["state"]["next_action"] == "created during compaction"
+        assert store.get_chat_state(chat_id)["next_action"] == "created during compaction"
+        assert store.get_active_summary(chat_id) is None
+        assert store.list_summary_ranges(chat_id) == []

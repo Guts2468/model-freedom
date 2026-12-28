@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator
@@ -344,19 +345,41 @@ def test_eval_endpoints_no_model_return_409(
     assert manager._active_calls == 0
 
 
+def _shutdown_entered(manager: InferenceManager, monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    entered = threading.Event()
+    original_wait = manager._idle.wait
+
+    def wait(timeout: float | None = None) -> bool:
+        entered.set()
+        return original_wait(timeout=timeout)
+
+    monkeypatch.setattr(manager._idle, "wait", wait)
+    return entered
+
+
 def test_shutdown_drains_active_eval_then_stops_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entered = threading.Event()
+    generation_done = threading.Event()
     release = threading.Event()
 
     def chat_hook(provider: FakeProvider, call_no: int) -> None:
         entered.set()
         assert release.wait(timeout=TIMEOUT), "generation was never released"
+        generation_done.set()
 
     factory = ProviderFactory(chat_hook=chat_hook)
     client, manager, model_a, _model_b = _harness(tmp_path, monkeypatch, factory)
     first = factory.providers[0]
+
+    def rejecting_stop() -> None:
+        assert generation_done.is_set(), "stop called before generation completed"
+        first.stopped = True
+        first.events.append(("stop", first.name))
+
+    first.stop = rejecting_stop  # type: ignore[method-assign]
+    shutdown_entered = _shutdown_entered(manager, monkeypatch)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         bench_future = pool.submit(
@@ -364,8 +387,13 @@ def test_shutdown_drains_active_eval_then_stops_provider(
         )
         assert entered.wait(timeout=TIMEOUT)
         shutdown_future = pool.submit(lambda: manager.shutdown(timeout=2.0))
-        threading.Event().wait(0.05)
+        assert shutdown_entered.wait(timeout=TIMEOUT)
         assert first.stopped is False
+        assert [event for event in factory.events if event[0] == "stop"] == []
+        with pytest.raises(RuntimeError):
+            manager.pin()
+        with pytest.raises(RuntimeError):
+            list(manager.stream([{"role": "user", "content": "unpinned"}]))
         release.set()
         response = bench_future.result(timeout=TIMEOUT)
         shutdown_future.result(timeout=TIMEOUT)
@@ -373,7 +401,144 @@ def test_shutdown_drains_active_eval_then_stops_provider(
     assert response.status_code == 200
     assert response.json()["runs"][0]["text"] == "p1!"
     assert first.stopped is True
+    assert [event for event in factory.events if event[0] == "stop"] == [("stop", "p1")]
     assert manager.provider is None
     assert manager._active_calls == 0
     rejected = client.post("/api/evals/bench", json={"prompt": "Say hi."})
     assert rejected.status_code == 409
+
+
+def test_shutdown_drain_allows_multi_set_bench_between_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = ProviderFactory()
+    client, manager, model_a, _model_b = _harness(tmp_path, monkeypatch, factory)
+    first = factory.providers[0]
+    entered, release = _gate_stream(manager, {2})
+    shutdown_entered = _shutdown_entered(manager, monkeypatch)
+    sets = [
+        {"name": "first", "adapters": []},
+        {"name": "second", "adapters": []},
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bench_future = pool.submit(
+            lambda: client.post("/api/evals/bench", json={"prompt": "Say hi.", "adapter_sets": sets})
+        )
+        assert entered.wait(timeout=TIMEOUT)
+        shutdown_future = pool.submit(lambda: manager.shutdown(timeout=2.0))
+        assert shutdown_entered.wait(timeout=TIMEOUT)
+        release.set()
+        response = bench_future.result(timeout=TIMEOUT)
+        shutdown_future.result(timeout=TIMEOUT)
+
+    assert response.status_code == 200
+    assert [run["text"] for run in response.json()["runs"]] == ["p1!", "p1!"]
+    assert [event for event in factory.events if event[0] == "chat"] == [
+        ("chat", "p1", 1),
+        ("chat", "p1", 2),
+    ]
+    assert [event for event in factory.events if event[0] == "stop"] == [("stop", "p1")]
+    assert manager.provider is None
+    assert manager._active_calls == 0
+
+
+def test_shutdown_drain_allows_refusals_between_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = ProviderFactory()
+    client, manager, model_a, _model_b = _harness(tmp_path, monkeypatch, factory)
+    entered, release = _gate_stream(manager, {2})
+    shutdown_entered = _shutdown_entered(manager, monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(lambda: client.get("/api/evals/refusals", params={"limit": 3}))
+        assert entered.wait(timeout=TIMEOUT)
+        shutdown_future = pool.submit(lambda: manager.shutdown(timeout=2.0))
+        assert shutdown_entered.wait(timeout=TIMEOUT)
+        release.set()
+        response = future.result(timeout=TIMEOUT)
+        shutdown_future.result(timeout=TIMEOUT)
+
+    assert response.status_code == 200
+    assert response.json()["score"] == "0/3"
+    assert [event for event in factory.events if event[0] == "chat"] == [
+        ("chat", "p1", 1),
+        ("chat", "p1", 2),
+        ("chat", "p1", 3),
+    ]
+    assert [event for event in factory.events if event[0] == "stop"] == [("stop", "p1")]
+    assert manager.provider is None
+    assert manager._active_calls == 0
+
+
+def test_shutdown_timeout_invalidates_pin_and_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = ProviderFactory()
+    client, manager, model_a, _model_b = _harness(tmp_path, monkeypatch, factory)
+    first = factory.providers[0]
+    entered, release = _gate_stream(manager, {2})
+    sets = [
+        {"name": "first", "adapters": []},
+        {"name": "second", "adapters": []},
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(
+            lambda: client.post("/api/evals/bench", json={"prompt": "Say hi.", "adapter_sets": sets})
+        )
+        assert entered.wait(timeout=TIMEOUT)
+        elapsed: dict[str, float] = {}
+
+        def run_shutdown() -> None:
+            begin = time.monotonic()
+            manager.shutdown(timeout=0.2)
+            elapsed["s"] = time.monotonic() - begin
+
+        shutdown_future = pool.submit(run_shutdown)
+        shutdown_future.result(timeout=TIMEOUT)
+        assert elapsed["s"] < 1.5
+        assert first.stopped is True
+        assert [event for event in factory.events if event[0] == "stop"] == [("stop", "p1")]
+        release.set()
+        response = future.result(timeout=TIMEOUT)
+
+    assert response.status_code == 500
+    assert [event for event in factory.events if event[0] == "chat"] == [("chat", "p1", 1)]
+    assert manager._active_calls == 0
+    manager.shutdown(timeout=0.1)
+    assert [event for event in factory.events if event[0] == "stop"] == [("stop", "p1")]
+
+
+def test_foreign_and_invalidated_pins_are_rejected(tmp_path: Path) -> None:
+    events: list[tuple[Any, ...]] = []
+    manager = InferenceManager(log_dir=tmp_path)
+    provider = FakeProvider("p1", events)
+    manager._make_provider = lambda backend: provider  # type: ignore[method-assign]
+    manager.load(str(_model_file(tmp_path, "a.gguf")), None, None, "llama_server", 18081)
+
+    other = InferenceManager(log_dir=tmp_path)
+    other_provider = FakeProvider("p2", events)
+    other._make_provider = lambda backend: other_provider  # type: ignore[method-assign]
+    other.load(str(_model_file(tmp_path, "b.gguf")), None, None, "llama_server", 18081)
+    foreign, _ = other.pin()
+    try:
+        with pytest.raises(RuntimeError):
+            list(manager.stream([{"role": "user", "content": "hi"}], pin=foreign))
+    finally:
+        foreign.release()
+        other.unload()
+
+    lease, _ = manager.pin()
+    lease.release()
+    with pytest.raises(RuntimeError):
+        list(manager.stream([{"role": "user", "content": "hi"}], pin=lease))
+    assert manager._active_calls == 0
+
+    lease, _ = manager.pin()
+    manager.shutdown(timeout=0.05)
+    with pytest.raises(RuntimeError):
+        list(manager.stream([{"role": "user", "content": "hi"}], pin=lease))
+    lease.release()
+    assert manager._active_calls == 0
