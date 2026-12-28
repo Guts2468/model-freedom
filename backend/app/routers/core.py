@@ -628,10 +628,15 @@ def create_core_router(store: Store) -> APIRouter:
         except RuntimeError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         try:
-            free = disk_free_bytes(managed_models_dir(request.app.state.database_path))
+            directory = managed_models_dir(request.app.state.database_path)
+            free, available = downloads(request).space_snapshot(directory, disk_free_bytes)
         except OSError:
-            free = None
-        return {**result, "managed_free_bytes": free}
+            free, available = None, None
+        return {
+            **result,
+            "managed_free_bytes": free,
+            "managed_available_bytes": available,
+        }
 
     @router.post("/hub/download/verified")
     def verified_download(payload: VerifiedHubDownloadRequest, request: Request) -> dict[str, Any]:

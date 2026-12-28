@@ -36,6 +36,8 @@ jobs:
         run: npm --prefix frontend ci
       - name: Verify model library
         run: npm --prefix frontend run verify:library
+      - name: Verify Hub download space
+        run: npm --prefix frontend run verify:download-space
       - name: Verify context comparisons
         run: npm --prefix frontend run verify:context
       - name: Verify device monitor

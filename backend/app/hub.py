@@ -144,13 +144,35 @@ class DownloadManager:
         # Destination paths reserved by active verified_load contexts.
         self._verified_loads: set[str] = set()
 
+    def _reserved_bytes_locked(self, dev: int) -> int:
+        return sum(n for device, n in self._reservations.values() if device == dev)
+
+    def space_snapshot(
+        self, directory: Path, probe: Callable[[Path], int | None] | None = None
+    ) -> tuple[int | None, int | None]:
+        """Return raw free and unreserved bytes from one filesystem sample."""
+        sample = probe or disk_free_bytes
+        with self._lock:
+            try:
+                raw = sample(directory)
+            except OSError:
+                raw = None
+            if type(raw) is not int or raw < 0:
+                return None, None
+            try:
+                dev = directory.stat().st_dev
+            except OSError:
+                return raw, None
+            reserved = self._reserved_bytes_locked(dev)
+            return raw, max(0, raw - reserved)
+
     def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
         dev = directory.stat().st_dev
         with self._lock:
             if self._jobs[job_id]["cancel_requested"]:
                 raise InterruptedError("cancelled")
             free = disk_free_bytes(directory)
-            reserved = sum(n for device, n in self._reservations.values() if device == dev)
+            reserved = self._reserved_bytes_locked(dev)
             if free is not None and free - reserved < needed:
                 raise RuntimeError(
                     f"Insufficient disk space: need {needed} bytes, {max(0, free - reserved)} available"

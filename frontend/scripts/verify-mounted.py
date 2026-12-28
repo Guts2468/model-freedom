@@ -117,10 +117,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/hub/repo/org/test/variants":
             with LOCK:
                 free = STATE.get("disk_free", 2**30)
+                space = STATE.get("hub_space", {})
             if free == "error":
                 return self._send(503, {"detail": "Synthetic space refresh failed"})
             return self._send(200, {
-                "repo_id": "org/test", "managed_free_bytes": free,
+                "repo_id": "org/test", "managed_free_bytes": free, **space,
                 "variants": [{"filename": f"test-{size}.gguf", "size_bytes": size * 2**30,
                               "fit": "unknown", "quantization": f"Q{size}"} for size in (1, 2, 0)],
             })
@@ -192,6 +193,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 if "disk_free" in body:
                     STATE["disk_free"] = body["disk_free"]
+                    STATE["hub_space"] = body.get("hub_space", {})
                 if "estimate_mode" in body:
                     STATE["estimate_mode"] = body["estimate_mode"]
                 if "device" in body:
@@ -722,13 +724,13 @@ def run_checks(app_url):
         report("Hub disk guidance fits narrow rows", hub.locator(".variant-row").evaluate_all(
             "rows => rows.every(row => row.scrollWidth <= row.clientWidth + 1)"), "390px viewport")
         page.set_viewport_size({"width": 1280, "height": 800})
-        for free, blocked, label in [(0, True, "0 B free"), (None, False, "unknown"),
-                                     (3 * 2**30, False, "3.00 GiB free")]:
+        for free, blocked, label in [(0, True, "0 B"), (None, False, "unknown"),
+                                     (3 * 2**30, False, "3.00 GiB")]:
             api("/__harness/config", {"disk_free": free})
             with page.expect_response("**/api/hub/repo/org/test/variants") as response:
                 refresh_space.click()
             response.value.finished()
-            hub.locator(".hub-space-value").filter(has_text=label).wait_for(timeout=3000)
+            hub.locator(".hub-space-available").filter(has_text=label).wait_for(timeout=3000)
             page.wait_for_function("""blocked => {
                 const buttons = [...document.querySelectorAll('.variant-row button')];
                 return buttons.length === 3 && buttons.slice(0, 2).every(b => b.disabled === blocked)
@@ -736,11 +738,25 @@ def run_checks(app_url):
             }""", arg=blocked, timeout=3000)
             report(f"Hub refresh with {free} free bytes", download_button(2).is_disabled() == blocked,
                    hub.inner_text()[:450])
+        for available, expected in [(2**30, "shortage"), (None, "unknown")]:
+            api("/__harness/config", {"disk_free": 3 * 2**30,
+                                     "hub_space": {"managed_available_bytes": available}})
+            refresh_space.click()
+            row = hub.locator(".variant-row").filter(has_text="test-2.gguf")
+            hub.locator(f'.variant-row[data-space="{expected}"]').filter(
+                has_text="test-2.gguf").wait_for(timeout=3000)
+            hub.locator(".hub-space-available").filter(
+                has_text="unknown" if available is None else "1.00 GiB").wait_for(timeout=3000)
+            report(f"reservation-aware download eligibility with {available} available",
+                   download_button(1).is_enabled() and download_button(2).is_disabled() == (available is not None),
+                   row.inner_text()[:120])
+
         api("/__harness/config", {"disk_free": "error"})
         refresh_space.click()
         hub.get_by_text("Synthetic space refresh failed", exact=False).first.wait_for(timeout=3000)
         report("failed refresh removes previous disk projection",
-               hub.locator(".hub-space-value").inner_text() == "unknown"
+               "unknown" in hub.locator(".hub-space-available").inner_text()
+               and "unknown" in hub.locator(".hub-space-raw").inner_text()
                and not hub.locator(".variant-space.available").count(), "no stale balance")
         report("Hub preview does not download or load",
                all("/download" not in url for url in hub_requests)
@@ -748,7 +764,7 @@ def run_checks(app_url):
 
         api("/__harness/config", {"disk_free": 3 * 2**30})
         refresh_space.click()
-        hub.locator(".hub-space-value").filter(has_text="3.00 GiB free").wait_for(timeout=3000)
+        hub.locator(".hub-space-available").filter(has_text="3.00 GiB").wait_for(timeout=3000)
         requests = []
         loads = []
         trusted = "ab" * 32
@@ -786,6 +802,8 @@ def run_checks(app_url):
         page.route("**/api/inference/load", intercept_load)
         page.route("**/api/inference/load/verified", intercept_load)
         field = hub.locator(".variant-row").filter(has_text="test-1.gguf").locator("input")
+        auto_load = hub.get_by_role("checkbox", name="Load after download")
+        report("Hub defaults to loading after download", auto_load.is_checked(), "default")
         field.fill("bad")
         report("invalid SHA-256 blocks only its own variant",
                download_button(1).is_disabled() and download_button(2).is_enabled(), "invalid digest")
@@ -827,6 +845,41 @@ def run_checks(app_url):
         page.set_viewport_size({"width": 390, "height": 720})
         report("Hub checksum fits narrow layout", job_panel.evaluate(
             "el => el.scrollWidth <= el.clientWidth + 1"), "390px viewport")
+
+        api("/__harness/config", {"disk_free": 3 * 2**30,
+                                 "hub_space": {"managed_available_bytes": 2**30}})
+        refresh_space.click()
+        hub.locator('.variant-row[data-space="shortage"]').filter(
+            has_text="test-2.gguf").wait_for(timeout=3000)
+        first_row = hub.locator(".variant-row").filter(has_text="test-1.gguf")
+        report("startup shortage still permits a verified download",
+               download_button(1).is_enabled()
+               and "1.00 GiB short" in first_row.locator(".variant-startup-value").inner_text()
+               and "2.00 GiB" in first_row.locator(".variant-startup-detail").inner_text(),
+               first_row.inner_text()[:300])
+        report("narrow startup projection fits", first_row.evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1"), "390px viewport")
+        auto_load.uncheck()
+        before_loads = list(load_paths)
+        with page.expect_response("**/api/models", timeout=5000):
+            download_button(1).click()
+        job_panel.locator(".checksum-verified").wait_for(timeout=3000)
+        auto_load.check()
+        refresh_space.click()
+        hub.locator('.variant-row[data-space="shortage"]').filter(
+            has_text="test-2.gguf").wait_for(timeout=3000)
+        report("download only refreshes inventory and never loads retroactively",
+               len(requests) == 5 and requests[-1]["expected_sha256"].lower() == trusted
+               and load_paths == before_loads and hub.is_visible(), str(load_paths))
+
+        auto_load.uncheck()
+        with page.expect_response("**/api/models", timeout=5000):
+            with page.expect_response("**/api/hub/download/verified"):
+                download_button(1).click()
+            auto_load.check()
+        job_panel.locator(".checksum-verified").wait_for(timeout=3000)
+        report("in-flight download retains its original load choice",
+               len(requests) == 6 and load_paths == before_loads and hub.is_visible(), str(load_paths))
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})
