@@ -1,13 +1,7 @@
-"""Provider lifecycle and chat-scoped provider pins.
+"""Provider lifecycle and request-scoped provider leases.
 
-Remaining gaps outside the single /api/chat/stream request scope:
-- /api/evals/bench and /api/evals/refusals stream multiple prompts without a
-  pin; each individual stream call is reserved, but a load between iterations
-  can switch providers mid-eval.
-- /api/context/{chat_id}/compact snapshots status then calls compact_chat
-  without a pin (compaction invoked inside /api/chat/stream is pinned).
-- Pin lifetime is one HTTP stream; multi-request client flows are not pinned
-  across request boundaries.
+Chat streams, evaluations and manual compaction reserve their provider for
+one request. A separate HTTP request may use a different provider.
 """
 
 from __future__ import annotations
@@ -312,10 +306,10 @@ class InferenceBusyError(RuntimeError):
 
 
 class ProviderLease:
-    """Pinned provider identity for the lifetime of one chat request.
+    """Pinned provider identity for the lifetime of one request.
 
-    A lease holds a reservation (and therefore blocks replacement/unload) from
-    chat validation until the response stream is closed. Calls made with this
+    A lease holds a reservation (and therefore blocks replacement/unload) until
+    the caller releases it. Calls made with this
     lease always target the captured provider, never a later replacement.
     """
 
@@ -323,16 +317,21 @@ class ProviderLease:
         self._manager = manager
         self.provider = provider
         self.active = True
+        self._reserved = True
 
     @property
     def manager(self) -> InferenceManager:
         return self._manager
 
+    def _invalidate(self) -> None:
+        self.active = False
+
     def release(self) -> None:
         manager = self._manager
         with manager._lock:
-            if not self.active:
+            if not self._reserved:
                 return
+            self._reserved = False
             self.active = False
             manager._pins.discard(self)
             manager._release()
@@ -429,14 +428,23 @@ class InferenceManager:
             raise InferenceBusyError("Inference is shutting down")
 
     def _acquire(self, pin: ProviderLease | None = None) -> Any:
-        """Atomically capture the provider and reserve it against stop/replace."""
+        """Atomically capture the provider and reserve it against stop/replace.
+
+        A pin that was already active before shutdown may keep using its
+        captured provider until the drain deadline; new pins and unpinned calls
+        are rejected as soon as shutdown starts.
+        """
         with self._lock:
-            self._ensure_accepting_locked()
             if pin is not None:
-                if pin.manager is not self or not pin.active:
+                if (
+                    pin.manager is not self
+                    or not pin.active
+                    or pin not in self._pins
+                ):
                     raise RuntimeError("Provider pin is no longer active")
                 provider = pin.provider
             else:
+                self._ensure_accepting_locked()
                 provider = self.provider
                 if provider is None:
                     raise RuntimeError("No model is loaded")
@@ -515,6 +523,10 @@ class InferenceManager:
             self._unload_locked()
         return self.status()
 
+    def _invalidate_pins_locked(self) -> None:
+        for lease in list(self._pins):
+            lease._invalidate()
+
     def shutdown(self, timeout: float | None = None) -> dict[str, Any]:
         """Drain active calls for a bounded time, then stop the owned provider.
 
@@ -526,11 +538,15 @@ class InferenceManager:
             with self._lock:
                 if self.provider is None and self._active_calls == 0:
                     self._shutting_down = True
+                    self._invalidate_pins_locked()
                     self._clear_owned_pid_locked()
                     return self.status()
                 self._shutting_down = True
             self._idle.wait(timeout=max(0.0, drain_s))
             with self._lock:
+                # The drain deadline expired: pins held past it can no longer
+                # start further calls, even within the same eval request.
+                self._invalidate_pins_locked()
                 # Native inference shares our address space. Its last reservation
                 # owns teardown if it outlives the shutdown deadline.
                 if self._active_calls and self.backend == ServingBackend.llama_cpp_inprocess:

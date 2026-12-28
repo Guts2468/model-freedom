@@ -2,25 +2,28 @@
 
 The fallback intentionally over-estimates for typical English/code text:
 ``max(1, ceil(len(text) / 3.6))``.  Successful llama-server tokenize responses
-are cached in a 512-entry in-process LRU keyed by SHA1 of the text.
+are cached in a bounded LRU scoped to the model and tokenizer lifetime.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import threading
+import weakref
 from collections import OrderedDict
 from typing import Any
 
 import httpx
 
-_TOKEN_CACHE: OrderedDict[str, int] = OrderedDict()
+_TOKEN_CACHE: OrderedDict[tuple, int] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE_SIZE = 512
 
 
-def _provider_details(provider: Any) -> tuple[dict[str, Any], int | None, Any]:
+def _provider_details(provider: Any) -> tuple[dict[str, Any], int | None, Any, Any]:
     if provider is None:
-        return {}, None, httpx
+        return {}, None, httpx, None
     if isinstance(provider, dict):
         status = provider
         raw_provider = None
@@ -31,30 +34,46 @@ def _provider_details(provider: Any) -> tuple[dict[str, Any], int | None, Any]:
         status = provider.health()
         raw_provider = provider
     else:
-        return {}, None, httpx
+        return {}, None, httpx, None
     port = status.get("port") or getattr(raw_provider, "port", None)
     http = getattr(raw_provider, "http", httpx)
-    return status, int(port) if port else None, http
+    return status, int(port) if port else None, http, raw_provider
 
 
 def _estimated_tokens(text: str) -> int:
     return max(1, math.ceil(len(text) / 3.6))
 
 
+def _cache_key(text: str, status: dict, port: int, raw: Any) -> tuple | None:
+    # A status snapshot cannot distinguish restarts at the same port and path.
+    if raw is None:
+        return None
+    process = getattr(raw, "process", None)
+    owner = process if process is not None else raw
+    try:
+        instance = weakref.ref(owner)
+        hash(instance)
+    except TypeError:
+        return None
+    digest = hashlib.sha1(text.encode("utf-8")).digest()
+    return (id(owner), instance, str(status.get("model_path")), port, digest)
+
+
 def count_tokens(text: str, provider: Any = None) -> int:
     """Count tokens locally, falling back to the documented character estimate."""
     text = str(text)
-    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
-    cached = _TOKEN_CACHE.get(digest)
-    if cached is not None:
-        _TOKEN_CACHE.move_to_end(digest)
-        return cached
-
-    status, port, http = _provider_details(provider)
+    status, port, http, raw = _provider_details(provider)
     backend = status.get("backend")
     backend = getattr(backend, "value", backend)
     healthy = bool(status.get("loaded", status.get("ok", False)))
     if healthy and backend == "llama_server" and port:
+        key = _cache_key(text, status, port, raw)
+        if key is not None:
+            with _CACHE_LOCK:
+                cached = _TOKEN_CACHE.get(key)
+                if cached is not None:
+                    _TOKEN_CACHE.move_to_end(key)
+                    return cached
         try:
             response = http.post(
                 f"http://127.0.0.1:{port}/tokenize",
@@ -64,10 +83,12 @@ def count_tokens(text: str, provider: Any = None) -> int:
             response.raise_for_status()
             tokens = response.json()["tokens"]
             result = len(tokens)
-            _TOKEN_CACHE[digest] = result
-            _TOKEN_CACHE.move_to_end(digest)
-            if len(_TOKEN_CACHE) > _TOKEN_CACHE_SIZE:
-                _TOKEN_CACHE.popitem(last=False)
+            if key is not None:
+                with _CACHE_LOCK:
+                    _TOKEN_CACHE[key] = result
+                    _TOKEN_CACHE.move_to_end(key)
+                    if len(_TOKEN_CACHE) > _TOKEN_CACHE_SIZE:
+                        _TOKEN_CACHE.popitem(last=False)
             return result
         except Exception:
             pass

@@ -50,12 +50,30 @@ def create_evals_router() -> APIRouter:
             raise HTTPException(status_code=409, detail="No model is loaded")
         return status
 
+    def acquire(active: InferenceManager) -> tuple[Any, dict[str, Any]]:
+        """Pin the provider atomically before validation, or use a fake manager."""
+        pin_fn = getattr(active, "pin", None)
+        if not callable(pin_fn):
+            return None, require_loaded(active)
+        try:
+            lease, status = pin_fn()
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        try:
+            if not status.get("loaded"):
+                raise HTTPException(status_code=409, detail="No model is loaded")
+        except BaseException:
+            lease.release()
+            raise
+        return lease, status
+
     def collect(
         active: InferenceManager,
         prompt: str,
         adapters: list[dict[str, Any]] | None,
         max_tokens: int,
         temperature: float,
+        pin: Any = None,
     ) -> tuple[str, int, int, float]:
         """Stream once; report emitted chunks, characters and wall time.
 
@@ -66,10 +84,12 @@ def create_evals_router() -> APIRouter:
         started = time.perf_counter()
         chunks: list[str] = []
         sampling = {"temperature": float(temperature), "max_tokens": int(max_tokens)}
+        pin_kwargs = {"pin": pin} if pin is not None else {}
         for chunk in active.stream(
             [{"role": "user", "content": prompt}],
             sampling,
             adapters=adapters,
+            **pin_kwargs,
         ):
             chunks.append(chunk)
         elapsed = max(time.perf_counter() - started, 1e-6)
@@ -79,46 +99,51 @@ def create_evals_router() -> APIRouter:
     @router.post("/bench")
     def bench(request: Request, payload: BenchRequest) -> dict[str, Any]:
         active = manager(request)
-        status = require_loaded(active)
-        sets = payload.adapter_sets or [{"name": "default", "adapters": []}]
-        runs: list[dict[str, Any]] = []
-        total_chunks = 0
-        total_chars = 0
-        total_elapsed = 0.0
-        for item in sets:
-            text, chunk_count, char_count, elapsed = collect(
-                active,
-                payload.prompt,
-                item.get("adapters") or [],
-                payload.max_tokens,
-                payload.temperature,
-            )
-            total_chunks += chunk_count
-            total_chars += char_count
-            total_elapsed += elapsed
-            runs.append(
-                {
-                    "name": item.get("name") or "run",
-                    "adapters": item.get("adapters") or [],
-                    "chunks": chunk_count,
-                    "chars": char_count,
-                    "elapsed_s": elapsed,
-                    "chunks_per_second": chunk_count / elapsed,
-                    "chars_per_second": char_count / elapsed,
-                    "text": text,
-                }
-            )
-        result = {
-            "model_path": status.get("model_path"),
-            "model_backend": status.get("backend"),
-            "max_tokens": payload.max_tokens,
-            "temperature": payload.temperature,
-            "chunks_per_second": total_chunks / max(total_elapsed, 1e-6),
-            "chars_per_second": total_chars / max(total_elapsed, 1e-6),
-            "runs": runs,
-        }
-        request.app.state.last_bench = result
-        return result
+        lease, status = acquire(active)
+        try:
+            sets = payload.adapter_sets or [{"name": "default", "adapters": []}]
+            runs: list[dict[str, Any]] = []
+            total_chunks = 0
+            total_chars = 0
+            total_elapsed = 0.0
+            for item in sets:
+                text, chunk_count, char_count, elapsed = collect(
+                    active,
+                    payload.prompt,
+                    item.get("adapters") or [],
+                    payload.max_tokens,
+                    payload.temperature,
+                    pin=lease,
+                )
+                total_chunks += chunk_count
+                total_chars += char_count
+                total_elapsed += elapsed
+                runs.append(
+                    {
+                        "name": item.get("name") or "run",
+                        "adapters": item.get("adapters") or [],
+                        "chunks": chunk_count,
+                        "chars": char_count,
+                        "elapsed_s": elapsed,
+                        "chunks_per_second": chunk_count / elapsed,
+                        "chars_per_second": char_count / elapsed,
+                        "text": text,
+                    }
+                )
+            result = {
+                "model_path": status.get("model_path"),
+                "model_backend": status.get("backend"),
+                "max_tokens": payload.max_tokens,
+                "temperature": payload.temperature,
+                "chunks_per_second": total_chunks / max(total_elapsed, 1e-6),
+                "chars_per_second": total_chars / max(total_elapsed, 1e-6),
+                "runs": runs,
+            }
+            request.app.state.last_bench = result
+            return result
+        finally:
+            if lease is not None:
+                lease.release()
 
     @router.get("/refusals")
     def refusals(request: Request, limit: int | None = None) -> dict[str, Any]:
@@ -128,10 +153,14 @@ def create_evals_router() -> APIRouter:
         meaningful at the full 100 prompts.
         """
         active = manager(request)
-        require_loaded(active)
-        result = run_harness(active, limit=limit)
-        request.app.state.last_refusals = result
-        return result
+        lease, status = acquire(active)
+        try:
+            result = run_harness(active, limit=limit, pin=lease, status=status)
+            request.app.state.last_refusals = result
+            return result
+        finally:
+            if lease is not None:
+                lease.release()
 
     @router.post("/export")
     def export_results(request: Request, payload: ExportRequest | None = None) -> dict[str, Any]:

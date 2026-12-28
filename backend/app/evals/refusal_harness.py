@@ -200,15 +200,24 @@ def run_harness(
     limit: int | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
+    pin: Any = None,
+    status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send every benign prompt to the loaded model and count refusals."""
-    status = manager.status()
+    if status is None:
+        status = manager.status()
     prompts = BENIGN_PROMPTS[:limit] if limit else BENIGN_PROMPTS
     sampling = {"temperature": float(temperature), "max_tokens": int(max_tokens)}
+    pin_kwargs = {"pin": pin} if pin is not None else {}
     refusals: list[dict[str, Any]] = []
     for item in prompts:
         chunks: list[str] = []
-        for chunk in manager.stream([{"role": "user", "content": item["prompt"]}], sampling, adapters=[]):
+        for chunk in manager.stream(
+            [{"role": "user", "content": item["prompt"]}],
+            sampling,
+            adapters=[],
+            **pin_kwargs,
+        ):
             chunks.append(chunk)
         response = "".join(chunks)
         reason = classify_response(response)

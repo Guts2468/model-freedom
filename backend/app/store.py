@@ -10,6 +10,13 @@ class TranscriptConflictError(RuntimeError):
     """The chat transcript changed since a rerun captured its version."""
 
 
+class SummaryConflictError(TranscriptConflictError):
+    """The transcript or active summary changed since compaction captured it."""
+
+
+_UNSET = object()
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -781,11 +788,8 @@ class Store:
             ],
         }
 
-    def get_chat_state(self, chat_id: int) -> dict[str, Any]:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
-            ).fetchone()
+    @staticmethod
+    def _chat_state_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
         if row is None:
             return empty_chat_state()
         state = empty_chat_state()
@@ -795,29 +799,42 @@ class Store:
             state[field] = json.loads(value or "[]") if field in CHAT_STATE_LIST_FIELDS else (value or "")
         return state
 
-    def upsert_chat_state(self, chat_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+    def get_chat_state(self, chat_id: int) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        return self._chat_state_from_row(row)
+
+    @staticmethod
+    def _upsert_chat_state(
+        connection: sqlite3.Connection, chat_id: int, fields: dict[str, Any]
+    ) -> None:
         unknown = set(fields) - set(CHAT_STATE_FIELDS)
         if unknown:
             raise ValueError(f"Unknown chat state fields: {', '.join(sorted(unknown))}")
-        with self._connect() as connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO chat_state (chat_id, updated_at) VALUES (?, ?)",
-                (chat_id, utc_now()),
-            )
-            if fields:
-                assignments = ["updated_at = ?"]
-                values: list[Any] = [utc_now()]
-                for field, value in fields.items():
-                    column = f"{field}_json" if field in CHAT_STATE_LIST_FIELDS else field
-                    assignments.append(f"{column} = ?")
-                    values.append(
-                        json.dumps(value) if field in CHAT_STATE_LIST_FIELDS else str(value)
-                    )
-                values.append(chat_id)
-                connection.execute(
-                    f"UPDATE chat_state SET {', '.join(assignments)} WHERE chat_id = ?",
-                    values,
+        connection.execute(
+            "INSERT OR IGNORE INTO chat_state (chat_id, updated_at) VALUES (?, ?)",
+            (chat_id, utc_now()),
+        )
+        if fields:
+            assignments = ["updated_at = ?"]
+            values: list[Any] = [utc_now()]
+            for field, value in fields.items():
+                column = f"{field}_json" if field in CHAT_STATE_LIST_FIELDS else field
+                assignments.append(f"{column} = ?")
+                values.append(
+                    json.dumps(value) if field in CHAT_STATE_LIST_FIELDS else str(value)
                 )
+            values.append(chat_id)
+            connection.execute(
+                f"UPDATE chat_state SET {', '.join(assignments)} WHERE chat_id = ?",
+                values,
+            )
+
+    def upsert_chat_state(self, chat_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as connection:
+            self._upsert_chat_state(connection, chat_id, fields)
         return self.get_chat_state(chat_id)
 
     def chat_state_exists(self, chat_id: int) -> bool:
@@ -826,6 +843,39 @@ class Store:
                 "SELECT 1 FROM chat_state WHERE chat_id = ?", (chat_id,)
             ).fetchone()
         return row is not None
+
+    def get_compaction_snapshot(self, chat_id: int) -> dict[str, Any] | None:
+        """Read transcript version, dialogue, and active summary as one snapshot."""
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            chat = connection.execute(
+                "SELECT id, transcript_version FROM chats WHERE id = ?", (chat_id,)
+            ).fetchone()
+            if chat is None:
+                connection.commit()
+                return None
+            rows = connection.execute(
+                "SELECT id, role, content FROM messages WHERE chat_id = ? ORDER BY id",
+                (chat_id,),
+            ).fetchall()
+            summary = connection.execute(
+                "SELECT * FROM chat_summaries WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            state_row = connection.execute(
+                "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+            connection.commit()
+        return {
+            "transcript_version": int(chat["transcript_version"]),
+            "messages": [
+                {"id": row["id"], "role": row["role"], "content": row["content"]}
+                for row in rows
+            ],
+            "summary": dict(summary) if summary else None,
+            "state": self._chat_state_from_row(state_row),
+            "state_exists": state_row is not None,
+        }
 
     def get_active_summary(self, chat_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -843,10 +893,56 @@ class Store:
         content: str,
         tokens: int,
         source_hash: str,
+        *,
+        expected_version: int | object = _UNSET,
+        expected_summary_id: int | None | object = _UNSET,
+        expected_state: dict[str, Any] | object = _UNSET,
+        expected_state_exists: bool | object = _UNSET,
+        state_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._connect() as connection:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if expected_version is not _UNSET:
+                version_row = connection.execute(
+                    "SELECT transcript_version FROM chats WHERE id = ?", (chat_id,)
+                ).fetchone()
+                if version_row is None:
+                    raise SummaryConflictError(f"Chat {chat_id} no longer exists")
+                if int(version_row["transcript_version"]) != int(expected_version):
+                    raise SummaryConflictError(
+                        "Transcript changed while compaction was running"
+                    )
+            if expected_summary_id is not _UNSET:
+                active = connection.execute(
+                    "SELECT id FROM chat_summaries WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+                    (chat_id,),
+                ).fetchone()
+                active_id = int(active["id"]) if active else None
+                if active_id != expected_summary_id:
+                    raise SummaryConflictError(
+                        "Active summary changed while compaction was running"
+                    )
+            if expected_state_exists is not _UNSET or expected_state is not _UNSET:
+                state_row = connection.execute(
+                    "SELECT * FROM chat_state WHERE chat_id = ?", (chat_id,)
+                ).fetchone()
+                if (
+                    expected_state_exists is not _UNSET
+                    and (state_row is not None) != bool(expected_state_exists)
+                ):
+                    raise SummaryConflictError(
+                        "Chat state changed while compaction was running"
+                    )
+                if (
+                    expected_state is not _UNSET
+                    and self._chat_state_from_row(state_row) != expected_state
+                ):
+                    raise SummaryConflictError(
+                        "Chat state changed while compaction was running"
+                    )
             connection.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
-            connection.execute(
+            cursor = connection.execute(
                 """
                 INSERT INTO chat_summaries (
                     chat_id, first_message_id, last_message_id, content,
@@ -863,10 +959,22 @@ class Store:
                     utc_now(),
                 ),
             )
-        summary = self.get_active_summary(chat_id)
-        if summary is None:
-            raise RuntimeError("Summary could not be read")
-        return summary
+            summary_id = int(cursor.lastrowid)
+            if state_fields is not None:
+                self._upsert_chat_state(connection, chat_id, state_fields)
+            row = connection.execute(
+                "SELECT * FROM chat_summaries WHERE id = ?", (summary_id,)
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Summary could not be read")
+            summary = dict(row)
+            connection.commit()
+            return summary
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def list_summary_ranges(self, chat_id: int) -> list[dict[str, Any]]:
         with self._connect() as connection:

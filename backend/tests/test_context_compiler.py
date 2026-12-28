@@ -152,7 +152,12 @@ def test_token_count_uses_llama_tokenize_and_caches(monkeypatch):
 
     monkeypatch.setattr(token_count.httpx, "post", post)
     token_count._TOKEN_CACHE.clear()
-    provider = {"loaded": True, "backend": "llama_server", "port": 18181}
+
+    class LiveProvider:
+        def health(self):
+            return {"ok": True, "backend": "llama_server", "port": 18181}
+
+    provider = LiveProvider()
 
     assert token_count.count_tokens("abcdef", provider) == 3
     assert token_count.count_tokens("abcdef", provider) == 3
