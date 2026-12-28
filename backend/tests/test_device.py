@@ -1,3 +1,5 @@
+import pytest
+
 from app.hub import classify_fit, parse_variants
 from app.resources import parse_meminfo, parse_nvidia_smi_memory
 
@@ -51,3 +53,37 @@ def test_parse_variants_keeps_gguf_and_quantization() -> None:
     assert variants[0]["quantization"] == "Q4_K_M"
     assert variants[1]["quantization"] == "UD-Q4_K_XL"
     assert variants[0]["fit"] == "fits"
+
+
+@pytest.mark.parametrize("free", ["", "[N/A]", "-1", "nan", "inf", "-inf", "2048"])
+def test_parse_variants_unknown_when_gpu_free_vram_is_unavailable(free: str) -> None:
+    vram = parse_nvidia_smi_memory(f"GPU A, 1024, {free}\n")
+    device = {
+        "vram": vram,
+        "ram": {"available_bytes": 16 * 1024 * 1024 * 1024, "total_bytes": 16 * 1024 * 1024 * 1024},
+    }
+    payload = {"siblings": [{"rfilename": "model-Q4_K_M.gguf", "size": 1024}]}
+    assert parse_variants(payload, device)[0]["fit"] == "unknown"
+
+
+def test_parse_variants_treats_zero_free_vram_as_valid() -> None:
+    vram = parse_nvidia_smi_memory("GPU A, 1024, 0\n")
+    device = {
+        "vram": vram,
+        "ram": {"available_bytes": 16 * 1024 * 1024 * 1024, "total_bytes": 16 * 1024 * 1024 * 1024},
+    }
+    payload = {"siblings": [{"rfilename": "model-Q4_K_M.gguf", "size": 1}]}
+    assert vram["free_bytes"] == 0
+    assert parse_variants(payload, device)[0]["fit"] == "too-large"
+
+
+@pytest.mark.parametrize("free,expected", [(None, "unknown"), (0, "too-large"), (100, "fits")])
+def test_cpu_fit_uses_available_ram_only(free, expected) -> None:
+    device = {"vram": {"available": False}, "ram": {"available_bytes": free, "total_bytes": 100}}
+    assert classify_fit(1, device) == expected
+
+
+@pytest.mark.parametrize("free", [-1, 101, False, float("inf"), float("nan")])
+def test_invalid_device_budget_is_unknown(free) -> None:
+    device = {"vram": {"available": True, "free_bytes": free, "total_bytes": 100}}
+    assert classify_fit(1, device) == "unknown"

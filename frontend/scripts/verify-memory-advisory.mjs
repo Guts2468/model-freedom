@@ -73,6 +73,21 @@ async function check(name, fn) {
 }
 
 // Binary unit labeling
+await check('context guidance uses allocated tokens and verified KV totals only', () => {
+  const sample = { status: 'insufficient_memory', allocated_kv_tokens: 8192,
+    traced: { n_ctx: 4096 }, components: { kv_cache_bytes: 512 * MiB },
+    advisory_headroom_bytes: -128 * MiB };
+  assert.match(lib.contextGuidance(sample), /8,192 allocated tokens.*64.00 MiB per 1,024/);
+  assert.match(lib.contextGuidance(sample), /Reduce context/);
+  assert.match(lib.contextGuidance({ ...sample, advisory_headroom_bytes: -512 * MiB }), /smaller model/);
+  assert.doesNotMatch(lib.contextGuidance({ ...sample, status: 'advisory_within_reported_budget' }), /Reduce/);
+  for (const allocated_kv_tokens of [0, null, undefined, -1, 3, Infinity, 1.5]) {
+    assert.equal(lib.contextGuidance({ ...sample, allocated_kv_tokens }), null);
+  }
+  assert.equal(lib.contextGuidance({ ...sample, status: 'unknown' }), null);
+  assert.equal(lib.contextGuidance({ ...sample, components: { kv_cache_bytes: null } }), null);
+});
+
 await check('binary units are 1024-based and labeled', () => {
   assert.equal(formatBinaryBytes(2 * GiB), '2.00 GiB');
   assert.equal(formatBinaryBytes(1536 * MiB), '1.50 GiB');
@@ -411,12 +426,16 @@ const REACT_STUB = `
     }
   }
   export function __state() { return states; }
+  export function __unmount() {
+    for (const effect of effects) effect && effect.cleanup && effect.cleanup();
+    idx = 0; states = []; refs = []; effects = []; pending = [];
+  }
 `;
 const hookBundle = await build({
   stdin: {
     contents: `
       export { useMemoryEstimate } from './src/hooks/useMemoryEstimate';
-      export { __reset, __run, __state } from 'react-stub';
+      export { __reset, __run, __state, __unmount } from 'react-stub';
     `,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -626,6 +645,304 @@ await check('UI wiring matches load path, explains assumptions and resident mode
   const picker = readFileSync('src/components/ModelPicker.tsx', 'utf8');
   assert.ok(/ADVISORY_ASSUMPTIONS_NOTE/.test(picker));
   assert.ok(/RESIDENT_MODEL_NOTE/.test(picker));
+});
+
+// Deterministic timers for manual refresh, expiry and cleanup behavior.
+function installFakeTimers() {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  globalThis.setTimeout = (fn, delay = 0, ...args) => {
+    const id = nextId++;
+    timers.set(id, { due: now + Number(delay), fn, args });
+    return id;
+  };
+  globalThis.clearTimeout = id => { timers.delete(id); };
+  return {
+    advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        let next = null;
+        for (const [id, timer] of timers) {
+          if (timer.due <= target && (!next || timer.due < next.timer.due
+            || (timer.due === next.timer.due && id < next.id))) {
+            next = { id, timer };
+          }
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.timer.due;
+        next.timer.fn(...next.timer.args);
+      }
+      now = target;
+    },
+    pending() { return timers.size; },
+    restore() {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    },
+  };
+}
+
+const flushAsync = () => new Promise(resolve => setImmediate(resolve));
+const advisoryEstimate = headroom => ({
+  status: 'advisory_within_reported_budget',
+  reasons: [],
+  components: { estimated_total_bytes: 10 * GiB, kv_cache_bytes: 2 * GiB, weight_proxy_bytes: 5 * GiB },
+  free_vram_bytes: 16 * GiB,
+  advisory_headroom_bytes: headroom,
+  disclaimer: 'Advisory estimate only.',
+});
+const hookProps = (overrides = {}) => ({
+  model,
+  nCtx: 4096,
+  nGpuLayers: -1,
+  attachedAdapters: [],
+  refreshKey: 0,
+  enabled: true,
+  ...overrides,
+});
+function renderHook(props) {
+  hookLib.__reset();
+  hookLib.useMemoryEstimate(props);
+  hookLib.__run();
+  hookLib.__reset();
+  return hookLib.useMemoryEstimate(props);
+}
+
+await check('manual refresh retries errors and 60s expiry clears without refetch or polling', async () => {
+  hookLib.__unmount();
+  const timers = installFakeTimers();
+  const calls = [];
+  let fail = true;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return fail ? response(500, { detail: 'boom' }) : response(200, advisoryEstimate(6 * GiB));
+  };
+  try {
+    const props = hookProps();
+    let view = renderHook(props);
+    assert.equal(typeof view.refresh, 'function');
+    assert.equal(view.expired, false);
+    assert.equal(view.loading, true);
+    assert.equal(timers.pending(), 1, 'initial debounce scheduled');
+    timers.advance(ADVISORY_DEBOUNCE_MS - 1);
+    await flushAsync();
+    assert.equal(calls.length, 0, 'request waits for debounce');
+    timers.advance(1);
+    await flushAsync();
+    assert.equal(calls.length, 1);
+    view = renderHook(props);
+    assert.match(view.error || '', /server error/i);
+    assert.equal(view.estimate, null);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 0, 'errors do not arm expiry');
+
+    fail = false;
+    view.refresh();
+    view = renderHook(props);
+    assert.equal(view.loading, true);
+    assert.equal(view.error, null);
+    assert.equal(view.estimate, null);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 1, 'refresh uses existing debounce');
+    timers.advance(ADVISORY_DEBOUNCE_MS - 1);
+    await flushAsync();
+    assert.equal(calls.length, 1, 'refresh remains debounced');
+    timers.advance(1);
+    await flushAsync();
+    assert.equal(calls.length, 2);
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 6 * GiB);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 1, 'only expiry timer remains after response');
+
+    timers.advance(60_000 - 1);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 6 * GiB);
+    assert.equal(view.expired, false);
+    assert.equal(calls.length, 2);
+
+    timers.advance(1);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate, null, 'expiry clears the estimate');
+    assert.equal(view.expired, true);
+    assert.equal(view.loading, false);
+    assert.equal(view.error, null);
+    assert.equal(timers.pending(), 0, 'expiry does not schedule polling');
+    assert.equal(calls.length, 2, 'expiry does not refetch');
+
+    view.refresh();
+    view = renderHook(props);
+    assert.equal(view.expired, false, 'refresh clears expired');
+    assert.equal(view.estimate, null);
+    assert.equal(view.loading, true);
+    assert.equal(timers.pending(), 1);
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 3);
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 6 * GiB);
+    assert.equal(view.expired, false);
+    timers.advance(60_000);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate, null);
+    assert.equal(view.expired, true);
+  } finally {
+    hookLib.__unmount();
+    timers.restore();
+  }
+});
+
+await check('manual refresh cancels stale requests and resets expiry and debounce timers', async () => {
+  hookLib.__unmount();
+  const timers = installFakeTimers();
+  const calls = [];
+  const signals = [];
+  let resolveSecond;
+  const second = new Promise(resolve => { resolveSecond = resolve; });
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    signals.push(options?.signal);
+    if (calls.length === 2) return second;
+    return response(200, advisoryEstimate(calls.length === 1 ? 2 * GiB : 7 * GiB));
+  };
+  try {
+    const props = hookProps();
+    let view = renderHook(props);
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 1);
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 2 * GiB);
+    assert.equal(timers.pending(), 1, 'first response arms expiry');
+
+    view.refresh();
+    assert.equal(timers.pending(), 1, 'refresh replaces expiry with debounce');
+    timers.advance(100);
+    view.refresh();
+    assert.equal(timers.pending(), 1, 'refresh restarts pending debounce');
+    timers.advance(ADVISORY_DEBOUNCE_MS - 1);
+    await flushAsync();
+    assert.equal(calls.length, 1, 'debounced restart does not fetch early');
+    timers.advance(1);
+    await flushAsync();
+    assert.equal(calls.length, 2);
+    assert.equal(timers.pending(), 0, 'in-flight request has no expiry timer');
+    view = renderHook(props);
+    assert.equal(view.loading, true);
+    assert.equal(view.estimate, null);
+
+    view.refresh();
+    assert.equal(signals[1].aborted, true, 'in-flight request is aborted');
+    assert.equal(timers.pending(), 1);
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 3);
+    resolveSecond(response(200, advisoryEstimate(99 * GiB)));
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 7 * GiB, 'stale response ignored');
+    assert.equal(timers.pending(), 1);
+
+    timers.advance(60_000 - 1);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 7 * GiB, 'old expiry timer was cleared');
+    assert.equal(view.expired, false);
+    assert.equal(calls.length, 3);
+    timers.advance(1);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate, null);
+    assert.equal(view.expired, true);
+    assert.equal(timers.pending(), 0);
+    assert.equal(calls.length, 3);
+  } finally {
+    hookLib.__unmount();
+    timers.restore();
+  }
+});
+
+await check('changes, close and unmount clear debounce and expiry timers', async () => {
+  hookLib.__unmount();
+  const timers = installFakeTimers();
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return response(200, advisoryEstimate(4 * GiB));
+  };
+  try {
+    let props = hookProps({ refreshKey: 0 });
+    let view = renderHook(props);
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 1);
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 4 * GiB);
+    assert.equal(timers.pending(), 1);
+
+    props = hookProps({ refreshKey: 1 });
+    view = renderHook(props);
+    assert.equal(view.estimate, null);
+    assert.equal(view.loading, true);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 1, 'change replaces expiry with debounce');
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 2);
+    timers.advance(60_000 - 1);
+    await flushAsync();
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 4 * GiB, 'old expiry cleared on change');
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 1);
+    assert.equal(calls.length, 2);
+
+    const closed = hookProps({ refreshKey: 1, enabled: false });
+    view = renderHook(closed);
+    assert.equal(view.estimate, null);
+    assert.equal(view.loading, false);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 0, 'close clears expiry timer');
+    timers.advance(60_000);
+    await flushAsync();
+    view = renderHook(closed);
+    assert.equal(view.estimate, null);
+    assert.equal(view.expired, false);
+    assert.equal(timers.pending(), 0);
+    assert.equal(calls.length, 2);
+
+    props = hookProps({ refreshKey: 1, enabled: true });
+    view = renderHook(props);
+    assert.equal(timers.pending(), 1, 'reopen schedules debounce');
+    view = renderHook(closed);
+    assert.equal(timers.pending(), 0, 'close clears pending debounce');
+    timers.advance(60_000);
+    await flushAsync();
+    assert.equal(calls.length, 2);
+
+    view = renderHook(props);
+    timers.advance(ADVISORY_DEBOUNCE_MS);
+    await flushAsync();
+    assert.equal(calls.length, 3);
+    view = renderHook(props);
+    assert.equal(view.estimate.advisory_headroom_bytes, 4 * GiB);
+    assert.equal(timers.pending(), 1);
+    hookLib.__unmount();
+    assert.equal(timers.pending(), 0, 'unmount clears expiry timer');
+    timers.advance(60_000);
+    await flushAsync();
+    assert.equal(calls.length, 3, 'no requests after close or unmount');
+  } finally {
+    hookLib.__unmount();
+    timers.restore();
+  }
 });
 
 console.log(`\n${passed} mocked-state checks passed`);

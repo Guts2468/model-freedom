@@ -25,7 +25,13 @@ from app.hub import (
     validate_repo_id,
 )
 from app.memory_estimate_api import MemoryEstimateRequestError, estimate_discovered_model
-from app.resources import device_status, gpu_status, llama_server_status, managed_models_dir, ram_status, vram_status
+from app.resources import (
+    DeviceStatusCache,
+    device_status,
+    llama_server_status,
+    managed_models_dir,
+    vram_status,
+)
 from app.store import Store
 
 
@@ -247,6 +253,7 @@ class HubDownloadRequest(BaseModel):
 
 def create_core_router(store: Store) -> APIRouter:
     router = APIRouter(prefix="/api")
+    device_cache = DeviceStatusCache()
 
     def model_file_roots() -> list[str]:
         return model_load_roots(
@@ -261,9 +268,10 @@ def create_core_router(store: Store) -> APIRouter:
         models = store.list_models()
         database_path = Path(request.app.state.database_path)
         llama = llama_server_status()
-        gpu = gpu_status()
-        ram = ram_status()
-        vram = vram_status()
+        device = device_status()
+        gpu = device["gpu"]
+        ram = device["ram"]
+        vram = device["vram"]
         auto_dirs = list(store.get_setting("auto_model_dirs", []) or [])
         managed = str(managed_models_dir(database_path))
         return {
@@ -293,7 +301,7 @@ def create_core_router(store: Store) -> APIRouter:
 
     @router.get("/device")
     def device() -> dict[str, Any]:
-        return device_status()
+        return device_cache.get(device_status)
 
     @router.get("/settings")
     def get_settings() -> dict[str, Any]:

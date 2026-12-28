@@ -43,23 +43,20 @@ def load_recommended_catalog() -> list[dict[str, Any]]:
 
 
 def classify_fit(size_bytes: int, device: dict[str, Any] | None = None) -> str:
-    info = device or device_status()
+    info = device if device is not None else device_status()
     vram = info.get("vram") or {}
-    ram = info.get("ram") or {}
-    budget = None
-    if vram.get("available") and vram.get("free_bytes"):
-        budget = int(vram["free_bytes"])
-    elif vram.get("available") and vram.get("total_bytes"):
-        budget = int(vram["total_bytes"])
-    elif ram.get("available_bytes"):
-        budget = int(ram["available_bytes"])
-    elif ram.get("total_bytes"):
-        budget = int(ram["total_bytes"])
-    if not budget or size_bytes <= 0:
-        return "tight"
-    if size_bytes <= int(budget * 0.70):
+    use_vram = vram.get("available")
+    memory = vram if use_vram else (info.get("ram") or {})
+    budget = memory.get("free_bytes" if use_vram else "available_bytes")
+    total = memory.get("total_bytes")
+    # Capacity alone cannot tell us how much memory is currently available.
+    if type(budget) is not int or budget < 0 or size_bytes <= 0:
+        return "unknown"
+    if total is not None and (type(total) is not int or total <= 0 or budget > total):
+        return "unknown"
+    if size_bytes * 10 <= budget * 7:
         return "fits"
-    if size_bytes <= int(budget * 0.90):
+    if size_bytes * 10 <= budget * 9:
         return "tight"
     return "too-large"
 

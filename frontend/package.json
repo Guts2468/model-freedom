@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "verify:advisory": "node scripts/verify-memory-advisory.mjs",
+    "verify:context": "node scripts/verify-context-comparison.mjs",
+    "verify:device": "node scripts/verify-device-monitor.mjs",
     "verify:profiles": "node scripts/verify-profile-adapters.mjs",
     "verify:rerun": "node scripts/verify-rerun.mjs",
     "verify:mounted": "python3 scripts/verify-mounted.py",

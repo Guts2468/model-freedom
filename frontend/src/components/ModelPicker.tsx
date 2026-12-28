@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
+import { contextComparison } from '../lib/contextComparison';
 import { useMemoryEstimate } from '../hooks/useMemoryEstimate';
 import {
   ADVISORY_ASSUMPTIONS_NOTE,
   RESIDENT_MODEL_NOTE,
   advisoryDisplay,
+  contextGuidance,
   formatBinaryBytes,
   isResidentModelBlocked,
   modelKind,
@@ -48,6 +50,8 @@ interface PanelPosition {
 
 function AdvisoryBreakdown({ estimate, health }: { estimate: MemoryEstimate; health?: HealthStatus | null }) {
   const display = advisoryDisplay(estimate, health);
+  const guidance = contextGuidance(estimate);
+  const comparisons = contextComparison(estimate);
   const components = estimate.components || { estimated_total_bytes: null, kv_cache_bytes: null };
   const headroomText = display.headroomBytes === null
     ? 'unknown'
@@ -90,6 +94,29 @@ function AdvisoryBreakdown({ estimate, health }: { estimate: MemoryEstimate; hea
             </div>
           ))}
       </dl>
+      {guidance && <p className="muted advisory-note">{guidance}</p>}
+      {comparisons.length > 0 && (
+        <div>
+          <table className="context-comparison">
+            <caption>Smaller context estimates</caption>
+            <thead>
+              <tr><th scope="col">Tokens</th><th scope="col">KV cache</th><th scope="col">VRAM balance</th></tr>
+            </thead>
+            <tbody>
+              {comparisons.map(({ tokens, kvBytes, headroomBytes }) => (
+                <tr key={tokens}>
+                  <th scope="row">{tokens.toLocaleString('en-US')}</th>
+                  <td>{formatBinaryBytes(kvBytes)}</td>
+                  <td className={headroomBytes < 0 ? 'shortage' : undefined}>
+                    {formatBinaryBytes(Math.abs(headroomBytes))} {headroomBytes < 0 ? 'short' : 'left'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="muted advisory-note">Only KV cache size changes in this comparison. Your settings stay the same.</p>
+        </div>
+      )}
       {display.reasons.length > 0 && (
         <ul className="advisory-reasons">
           {display.reasons.map(reason => <li key={reason}>{reason}</li>)}
@@ -382,6 +409,16 @@ export function ModelPicker({
           Memory advisory · {selected ? selected.path : 'selected local GGUF'}
           {' '}({loadedPath ? `resident model: ${loadedPath}` : 'no resident model'})
         </h4>
+        {selected && !advisory.skipReason && (
+          <div className="estimate-refresh">
+            <span className="muted" role="status">
+              {advisory.expired ? 'Estimate expired.' : advisory.estimate ? 'Snapshot expires after 60 seconds.' : ''}
+            </span>
+            <button type="button" className="secondary" disabled={advisory.loading} onClick={advisory.refresh}>
+              Refresh estimate
+            </button>
+          </div>
+        )}
         {!selected ? (
           <p className="muted">Select a local GGUF model to see an advisory memory breakdown.</p>
         ) : advisory.skipReason ? (
