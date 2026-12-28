@@ -19,7 +19,7 @@ jobs:
             libegl1 libgl1 libgbm1 libnss3 libasound2t64 libxkbcommon0 libxkbfile1 \
             libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxtst6 libxcb-dri3-0
       - name: Install backend test dependencies
-        run: python -m pip install fastapi uvicorn pydantic httpx pytest platformdirs PySide6
+        run: python -m pip install fastapi uvicorn pydantic httpx httpx2 pytest platformdirs PySide6
       - name: Run backend tests
         run: cd backend && python -m pytest tests -q
 

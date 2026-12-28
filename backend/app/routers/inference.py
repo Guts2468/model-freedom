@@ -17,6 +17,7 @@ from app.discovery import model_load_roots
 from app.hooks import combined_output, run_event
 from app.inference import InferenceBusyError, InferenceManager
 from app.providers.base import ServingBackend
+from app.routers.core import is_split_gguf_name
 from app.routers.profiles import InferenceParameters, LoraAdapter
 from app.store import Store
 
@@ -28,6 +29,11 @@ class LoadModelRequest(BaseModel):
     backend: str | None = None
     port: int | None = Field(default=None, ge=1, le=65535)
     launch_flags: list[str] = Field(default_factory=list)
+
+
+class VerifiedLoadRequest(BaseModel):
+    job_id: str = Field(min_length=1)
+    parameters: InferenceParameters = Field(default_factory=InferenceParameters)
 
 
 class ChatAdapterSelection(BaseModel):
@@ -223,6 +229,25 @@ def create_inference_router() -> APIRouter:
 
     @router.post("/inference/load")
     def load(request: Request, payload: LoadModelRequest) -> dict[str, Any]:
+        return load_model(request, payload)
+
+    @router.post("/inference/load/verified")
+    def load_verified(request: Request, payload: VerifiedLoadRequest) -> dict[str, Any]:
+        downloads = request.app.state.downloads
+        job = downloads.snapshot(payload.job_id)
+        if job is None:
+            raise HTTPException(status_code=409, detail="Verified download is no longer available")
+        if is_split_gguf_name(Path(job["path"]).name):
+            raise HTTPException(status_code=409, detail="Verified loading requires a single GGUF file")
+        model = LoadModelRequest(
+            model_path=job["path"], parameters=payload.parameters,
+            backend=ServingBackend.llama_server.value,
+        )
+        return load_model(request, model, verified_job=job)
+
+    def load_model(
+        request: Request, payload: LoadModelRequest, *, verified_job: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         store = request.app.state.store
         backend = payload.backend or ServingBackend.llama_cpp_inprocess.value
         try:
@@ -262,6 +287,13 @@ def create_inference_router() -> APIRouter:
                 if item.get("scale") is None:
                     item["scale"] = item.get("alpha", 1.0)
                 dumped.append(item)
+            if verified_job is not None:
+                with request.app.state.downloads.verified_load(verified_job["job_id"], payload.model_path) as snapshot:
+                    return manager(request).load(
+                        payload.model_path, payload.parameters.model_dump(), [],
+                        backend=selected.value, force_reload=True, verified_snapshot=snapshot,
+                        verified_sha256=verified_job["sha256"],
+                    )
             return manager(request).load(
                 payload.model_path,
                 payload.parameters.model_dump(),

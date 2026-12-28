@@ -360,6 +360,8 @@ class InferenceManager:
         self.provider: Any = None
         self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
+        self.verified_sha256: str | None = None
+        self.verified_size_bytes: int | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
         # Serializes load/unload and active-call reservations so two clicks (or
@@ -407,6 +409,8 @@ class InferenceManager:
             "reason": health.get("reason") or self._backend_reason(),
             "loaded": loaded,
             "model_path": self.model_path,
+            "verified_sha256": self.verified_sha256,
+            "verified_size_bytes": self.verified_size_bytes,
             "parameters": self.parameters,
             "adapters": self.adapters,
             "backend": self.backend.value,
@@ -508,6 +512,8 @@ class InferenceManager:
         provider = self.provider
         self.provider = None
         self.model_path = None
+        self.verified_sha256 = None
+        self.verified_size_bytes = None
         self.parameters = {}
         self.adapters = []
         self.backend = ServingBackend.llama_server
@@ -583,12 +589,19 @@ class InferenceManager:
         backend: str | ServingBackend | None = None,
         port: int | None = None,
         launch_flags: list[str] | None = None,
+        *,
+        force_reload: bool = False,
+        verified_snapshot: str | None = None,
+        verified_sha256: str | None = None,
     ) -> dict[str, Any]:
         selected = ServingBackend(backend) if backend else ServingBackend.llama_cpp_inprocess
         path = Path(model_path).expanduser()
         if selected != ServingBackend.vllm_http and not path.is_file():
             raise FileNotFoundError(f"Model file not found: {path}")
 
+        if bool(verified_snapshot) != bool(verified_sha256):
+            raise ValueError("Verified loads require both snapshot and digest")
+        verified_size = Path(verified_snapshot).stat().st_size if verified_snapshot else None
         merged = self._merge_parameters(parameters)
         adapter_configs = [dict(adapter) for adapter in (loras or [])]
         # `id` is the caller's adapter identity (DB row id / name). llama-server
@@ -615,6 +628,7 @@ class InferenceManager:
             {
                 "backend": selected.value,
                 "model": resolved_model,
+                "verified_sha256": verified_sha256,
                 "parameters": merged,
                 "adapters": [
                     [
@@ -637,7 +651,8 @@ class InferenceManager:
         with self._lock:
             self._ensure_accepting_locked()
             if (
-                self.provider is not None
+                not force_reload and verified_snapshot is None
+                and self.provider is not None
                 and self._load_signature == signature
                 and bool(self.provider.health().get("ok"))
             ):
@@ -648,7 +663,7 @@ class InferenceManager:
             self._unload_locked()
             provider = self._make_provider(selected)
             profile = {
-                "base_model": resolved_model,
+                "base_model": verified_snapshot or resolved_model,
                 "parameters": merged,
                 "adapter_slots": slots,
                 "launch_flags": launch_flags or [],
@@ -665,7 +680,9 @@ class InferenceManager:
                 raise
             self.provider = provider
             self.backend = selected
-            self.model_path = profile["base_model"]
+            self.model_path = resolved_model
+            self.verified_sha256 = verified_sha256
+            self.verified_size_bytes = verified_size
             self.parameters = merged
             self.adapters = slots
             self._load_signature = signature

@@ -118,6 +118,10 @@ npm run verify:mounted
 On Linux, `--with-deps` installs the Chromium OS libraries needed at launch (if Chromium is already installed, run `python3 -m playwright install-deps chromium`). `scripts/verify-mounted.py` starts `ThreadingHTTPServer` mock routes (including SSE rerun streams with HTTP/1.1 framing) and proxies `/api` through Vite on `127.0.0.1`. CI installs Chromium the same way before `npm run verify:mounted`.
 
 ## Tests
+
+Install the development dependencies before running tests. Starlette's
+TestClient uses `httpx2`. The app continues to use `httpx` for outbound requests.
+
 ```sh
 cd backend
 .venv/bin/python -m pytest tests -q
@@ -197,6 +201,36 @@ Result: 339 passed.
 - Training notes: see `UNSLOTH.md`.
 
 ## Download safeguards
+
+In Model hub, paste a trusted SHA-256 for the exact file into its optional
+field before downloading. The server hashes the incoming bytes as it writes
+them. A mismatch fails the job before replacement, indexing or automatic
+loading. Leaving the field blank preserves the usual download and load flow.
+An unverified download has no trusted checksum comparison.
+
+`POST /api/hub/download` accepts `expected_sha256` as 64 hexadecimal characters
+(case insensitive), null or omitted. A completed job reports the lowercase
+`sha256` and sets `checksum_verified` only for a supplied match. The digest
+describes the transfer. Use **Calculate SHA-256** on the **Models** tab to recheck a file on disk later.
+
+For a trusted checksum, use `POST /api/hub/download/verified`. This endpoint
+requires `expected_sha256`. The Hub uses it whenever a checksum is supplied.
+Older servers may ignore extra fields on the original endpoint, so the Hub
+never retries a verified request as an unchecked download.
+
+For automatic loading, the Hub sends the completed job ID to
+`POST /api/inference/load/verified`. The server checks the published file’s
+identity, reserves that destination against other Hub downloads during startup,
+and starts a fresh llama-server even if the same path was already loaded.
+A stale job or a busy provider blocks the load. Job records expire on restart.
+Verified startup supports single-file GGUF models only. The server copies
+the file into a private temporary directory beside the
+download and rechecks SHA-256 while copying. Startup uses this snapshot so
+edits to the original cannot change what the provider opens. Allow space for
+a second copy. Insufficient space blocks automatic loading and leaves the
+download intact. The snapshot is removed after startup, but a memory-mapped
+model can retain the disk space until unload. This protects against changes
+to the original file, not malicious access to the private directory.
 
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual

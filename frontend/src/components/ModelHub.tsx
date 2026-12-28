@@ -2,6 +2,23 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { formatVariantSize, managedSpaceSnapshot, variantSpaceProjection } from '../lib/downloadSpace';
 import type { DownloadJob, HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
+import { isValidSha256Hex } from '../lib/modelLibrary';
+
+const EXPECTED_SHA256_ERROR = 'Expected SHA-256 must be exactly 64 hexadecimal characters (0-9, a-f).';
+
+/** Checksum drafts are scoped to one repository + filename pair. */
+function checksumFieldKey(repoId: string, filename: string): string {
+  return `${repoId}\u0000${filename}`;
+}
+
+/** Blank means no expected checksum; any other non-blank value must be 64 ASCII hex characters. */
+function expectedSha256Error(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return isValidSha256Hex(trimmed) ? null : EXPECTED_SHA256_ERROR;
+}
 
 interface ModelHubProps {
   settings: Settings | null;
@@ -30,8 +47,13 @@ export function ModelHub({
   const [managedFreeBytes, setManagedFreeBytes] = useState<number | null | undefined>(undefined);
   const [spaceLoading, setSpaceLoading] = useState(false);
   const [job, setJob] = useState<DownloadJob | null>(null);
+  const [expectedChecksums, setExpectedChecksums] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [submittedDigest, setSubmittedDigest] = useState('');
+  const downloadedDigest = job?.sha256 && isValidSha256Hex(job.sha256) ? job.sha256.trim().toLowerCase() : null;
+  const checksumVerified = job?.status === 'complete' && job.checksum_verified === true
+    && !!submittedDigest && downloadedDigest === submittedDigest;
   const loadedJobId = useRef<string | null>(null);
   const variantRequestRef = useRef(0);
   const optedIn = !!settings?.hf_opt_in;
@@ -45,6 +67,7 @@ export function ModelHub({
     variantRequestRef.current += 1;
     setActiveRepo(null);
     setVariants([]);
+    setExpectedChecksums({});
     setManagedFreeBytes(undefined);
     setSpaceLoading(false);
     setBusy(false);
@@ -64,16 +87,27 @@ export function ModelHub({
     if (!job || job.status === 'complete' || job.status === 'error' || job.status === 'cancelled') {
       return;
     }
+    let active = true;
     const timer = window.setInterval(() => {
-      void api.hf.downloadStatus(job.job_id).then(setJob).catch(e => {
+      void api.hf.downloadStatus(job.job_id).then(next => {
+        if (active) setJob(next);
+      }).catch(e => {
+        if (!active) return;
         setError(e instanceof Error ? e.message : 'Failed to poll download');
       });
     }, 500);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [job]);
 
   useEffect(() => {
-    if (job?.status !== 'complete' || loadedJobId.current === job.job_id) {
+    if (job?.status !== 'complete' || job.error || loadedJobId.current === job.job_id) {
+      return;
+    }
+    if (submittedDigest && !checksumVerified) {
+      setError('The server did not confirm the expected SHA-256. Automatic loading was blocked.');
       return;
     }
     loadedJobId.current = job.job_id;
@@ -84,7 +118,11 @@ export function ModelHub({
           setError('llama-server is not available, so the downloaded model cannot be loaded.');
           return;
         }
-        await api.loadModel(job.path, parameters, [], 'llama_server');
+        if (submittedDigest) {
+          await api.loadVerifiedDownload(job.job_id, parameters);
+        } else {
+          await api.loadModel(job.path, parameters, [], 'llama_server');
+        }
         onSelectPath(job.path);
         await onLoaded();
         onOpenChat();
@@ -92,7 +130,7 @@ export function ModelHub({
         setError(e instanceof Error ? e.message : 'Load after download failed');
       }
     })();
-  }, [job, llamaAvailable, onLoaded, onOpenChat, parameters]);
+  }, [job, submittedDigest, checksumVerified, llamaAvailable, onLoaded, onOpenChat, parameters]);
 
   const enableHub = async () => {
     setBusy(true);
@@ -190,11 +228,17 @@ export function ModelHub({
     if (spaceLoading || !variant || !variantSpaceProjection(managedFreeBytes, variant.size_bytes).canDownload) {
       return;
     }
+    const rawChecksum = expectedChecksums[checksumFieldKey(activeRepo, filename)] ?? '';
+    if (expectedSha256Error(rawChecksum)) {
+      return;
+    }
+    const expectedSha256 = rawChecksum.trim();
     setBusy(true);
     setError(null);
     try {
-      const started = await api.hf.download(activeRepo, filename);
+      const started = await api.hf.download(activeRepo, filename, { expectedSha256 });
       setManagedFreeBytes(undefined);
+      setSubmittedDigest(expectedSha256.toLowerCase());
       setJob(started);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Download failed to start');
@@ -209,7 +253,7 @@ export function ModelHub({
     }
     try {
       const cancelled = await api.hf.cancelDownload(job.job_id);
-      setJob(cancelled);
+      setJob(current => current?.job_id === cancelled.job_id ? cancelled : current);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Cancel failed');
     }
@@ -289,6 +333,11 @@ export function ModelHub({
             const shortageTitle = projection.status === 'shortage' && projection.reason
               ? `${projection.label}: ${projection.reason}`
               : undefined;
+            const checksumKey = checksumFieldKey(activeRepo, variant.filename);
+            const expectedChecksum = expectedChecksums[checksumKey] ?? '';
+            const checksumError = expectedSha256Error(expectedChecksum);
+            const checksumInputId = `hub-variant-sha-${index}`;
+            const checksumErrorId = `${checksumInputId}-error`;
             return (
               <div key={variant.filename} className="variant-row" data-space={projection.status}>
                 <div className="variant-info">
@@ -305,6 +354,29 @@ export function ModelHub({
                       <span className="variant-space-reason"> — {projection.reason}</span>
                     )}
                   </div>
+                  <div className="variant-checksum">
+                    <label htmlFor={checksumInputId}>Expected SHA-256 (optional)</label>
+                    <input
+                      id={checksumInputId}
+                      type="text"
+                      value={expectedChecksum}
+                      onChange={event => {
+                        const value = event.target.value;
+                        setExpectedChecksums(previous => ({ ...previous, [checksumKey]: value }));
+                      }}
+                      placeholder="Paste 64 hex characters from a trusted source"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      aria-invalid={checksumError ? true : undefined}
+                      aria-describedby={checksumError ? `${spaceHintId} ${checksumErrorId}` : spaceHintId}
+                    />
+                    {checksumError && (
+                      <div id={checksumErrorId} className="variant-checksum-error" role="alert">
+                        {checksumError}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 <div className="variant-actions">
                   <span className={`fit-badge ${variant.fit}`} title="Memory fit (separate from managed disk space)">{variant.fit}</span>
@@ -312,7 +384,7 @@ export function ModelHub({
                     type="button"
                     className="primary"
                     onClick={() => void download(variant.filename)}
-                    disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload}
+                    disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload || !!checksumError}
                     aria-describedby={spaceHintId}
                     title={shortageTitle}
                   >
@@ -331,6 +403,20 @@ export function ModelHub({
           <p>Status: {job.status}</p>
           <div className="progress-bar"><div style={{ width: `${progress}%` }} /></div>
           <p className="muted">{job.bytes_downloaded} / {job.total_bytes ?? '?'} bytes</p>
+          {job.status === 'complete' && (
+            <div className="download-checksum" role="group" aria-label="Downloaded file checksum">
+              <p className="download-checksum-line">
+                SHA-256:{' '}
+                {downloadedDigest ? <code className="download-checksum-digest">{downloadedDigest}</code> : 'not reported'}
+              </p>
+              <p className="download-checksum-line">
+                Checksum:{' '}
+                <strong className={checksumVerified ? 'checksum-verified' : 'checksum-unverified'}>
+                  {checksumVerified ? 'Transfer verified' : 'Unverified'}
+                </strong>
+              </p>
+            </div>
+          )}
           {(job.status === 'queued' || job.status === 'running') && (
             <button className="danger" onClick={() => void cancel()}>Cancel</button>
           )}

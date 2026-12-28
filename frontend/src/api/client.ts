@@ -87,6 +87,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model_path: modelPath, parameters, loras, backend, port }),
     }),
+  loadVerifiedDownload: (jobId: string, parameters: InferenceParameters) =>
+    request<import('../types').InferenceStatus>('/inference/load/verified', {
+      method: 'POST',
+      body: JSON.stringify({ job_id: jobId, parameters }),
+    }),
   unloadModel: () => request<{ unloaded: boolean }>('/inference/unload', { method: 'POST' }),
   inferenceStatus: () => request<import('../types').InferenceStatus>('/inference/status'),
   chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean; rerun_from_message_id?: number; expected_transcript_version?: number }, signal?: AbortSignal) => {
@@ -135,11 +140,18 @@ export const api = {
     search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
     recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
     variants: (repoId: string) => request<{ repo_id: string; variants: import('../types').HubVariant[]; managed_free_bytes?: number | null }>(`/hub/repo/${repoId}/variants`),
-    download: (repoId: string, filename: string, destination?: string) =>
-      request<import('../types').DownloadJob>('/hub/download', {
+    download: (repoId: string, filename: string, { destination, expectedSha256 }: { destination?: string; expectedSha256?: string } = {}) => {
+      const checksum = typeof expectedSha256 === 'string' ? expectedSha256.trim() : '';
+      return request<import('../types').DownloadJob>(checksum ? '/hub/download/verified' : '/hub/download', {
         method: 'POST',
-        body: JSON.stringify({ repo_id: repoId, filename, destination }),
-      }),
+        body: JSON.stringify({
+          repo_id: repoId,
+          filename,
+          destination,
+          ...(checksum ? { expected_sha256: checksum } : {}),
+        }),
+      });
+    },
     downloadStatus: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`),
     cancelDownload: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}/cancel`, { method: 'POST' }),
   },

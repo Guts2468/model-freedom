@@ -1,8 +1,13 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -10,10 +15,12 @@ from typing import Any, Callable
 
 import httpx
 
-from app.discovery import parse_quantization_from_name
+from app.discovery import parse_gguf_metadata, parse_quantization_from_name
+from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
+SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
 CATALOG_PATH = Path(__file__).resolve().parent / "data" / "recommended_models.json"
 
@@ -22,6 +29,14 @@ def validate_repo_id(repo_id: str) -> str:
     if not REPO_ID_RE.fullmatch(repo_id):
         raise ValueError("Invalid repository id")
     return repo_id
+
+
+def validate_expected_sha256(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not SHA256_HEX_RE.fullmatch(value):
+        raise ValueError("expected_sha256 must be exactly 64 hexadecimal characters")
+    return value.lower()
 
 
 def load_recommended_catalog() -> list[dict[str, Any]]:
@@ -124,6 +139,10 @@ class DownloadManager:
         # job -> (filesystem, bytes promised but not yet written)
         self._reservations: dict[str, tuple[int, int]] = {}
         self._writing: set[str] = set()
+        # Private publication identity per job: (dev, ino, size, mtime_ns, ctime_ns).
+        self._published_identities: dict[str, str] = {}
+        # Destination paths reserved by active verified_load contexts.
+        self._verified_loads: set[str] = set()
 
     def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
         dev = directory.stat().st_dev
@@ -145,7 +164,8 @@ class DownloadManager:
             self._writing.add(job_id)
         # Keep credit until the bytes leave the Python buffer. Never hold the
         # manager lock during file writes. The error path releases on failure.
-        handle.write(chunk)
+        if handle.write(chunk) != len(chunk):
+            raise OSError("Incomplete model write")
         handle.flush()
         with self._lock:
             self._writing.remove(job_id)
@@ -153,6 +173,65 @@ class DownloadManager:
             if self._jobs[job_id]["cancel_requested"]:
                 raise InterruptedError("cancelled")
             self._reservations[job_id] = (dev, remaining - len(chunk))
+
+    @contextmanager
+    def verified_load(self, job_id: str, model_path: str):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise RuntimeError("Unknown download job")
+            if job.get("status") != "complete" or not job.get("checksum_verified"):
+                raise RuntimeError("Download job is not complete and checksum verified")
+            if job.get("path") != model_path:
+                raise RuntimeError("Model path does not match the verified download target")
+            for pending in self._jobs.values():
+                if (
+                    pending.get("path") == model_path
+                    and pending.get("status") in {"queued", "running"}
+                ):
+                    raise RuntimeError("A same-target download is still pending")
+            expected_identity = self._published_identities.get(job_id)
+            if expected_identity is None:
+                raise RuntimeError("Published model identity is unavailable")
+            try:
+                current = os.lstat(model_path)
+            except OSError as error:
+                raise RuntimeError("Verified model file is missing or inaccessible") from error
+            if not stat.S_ISREG(current.st_mode):
+                raise RuntimeError("Verified model path is not a regular file")
+            if file_signature(current) != expected_identity:
+                raise RuntimeError("Verified model file changed after publication")
+            if model_path in self._verified_loads:
+                raise RuntimeError("A verified load is already in progress")
+            self._verified_loads.add(model_path)
+        source = Path(model_path)
+        try:
+            with ExitStack() as stack:
+                try:
+                    self._reserve(job_id, source.parent, current.st_size)
+                    directory = stack.enter_context(
+                        tempfile.TemporaryDirectory(dir=source.parent, prefix=".verified-")
+                    )
+                    snapshot = Path(directory) / "model.gguf.part"
+                    with snapshot.open("xb") as output:
+                        digest, identity = hash_model_file(
+                            source, expected_signature=expected_identity,
+                            on_chunk=lambda chunk: self._write_chunk(job_id, output, chunk),
+                        )
+                    if parse_gguf_metadata(snapshot).get("split.count", 1) != 1:
+                        raise RuntimeError("Verified loading requires a single GGUF file")
+                except (OSError, ValueError) as error:
+                    raise RuntimeError(f"Verified model snapshot failed: {error}") from error
+                if identity != expected_identity or digest != job["sha256"]:
+                    raise RuntimeError("Model changed while preparing verified load")
+                with self._lock:
+                    self._reservations.pop(job_id, None)
+                yield str(snapshot)
+        finally:
+            with self._lock:
+                self._reservations.pop(job_id, None)
+                self._writing.discard(job_id)
+                self._verified_loads.discard(model_path)
 
     def snapshot(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -167,9 +246,13 @@ class DownloadManager:
         target: Path,
         stream_factory: Callable[..., Any] | None = None,
         on_complete: Callable[[Path], None] | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
+        expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
+            if resolved_target in self._verified_loads:
+                raise RuntimeError("Model file is reserved by an active verified load")
             for existing in self._jobs.values():
                 if existing.get("path") == resolved_target and existing.get("status") in {"queued", "running"}:
                     raise RuntimeError("A download for this file is already running")
@@ -184,11 +267,13 @@ class DownloadManager:
                 "total_bytes": None,
                 "error": None,
                 "cancel_requested": False,
+                "sha256": None,
+                "checksum_verified": False,
             }
             self._jobs[job_id] = job
         thread = threading.Thread(
             target=self._run,
-            args=(job_id, repo_id, filename, target, stream_factory, on_complete),
+            args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
             daemon=True,
         )
         initial = dict(job)
@@ -232,6 +317,7 @@ class DownloadManager:
         target: Path,
         stream_factory: Callable[..., Any] | None,
         on_complete: Callable[[Path], None] | None,
+        expected_sha256: str | None = None,
     ) -> None:
         part = target.with_name(f"{target.name}.{job_id}.part")
         with self._lock:
@@ -245,6 +331,7 @@ class DownloadManager:
         url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
         written = 0
         total_bytes = None
+        hasher = hashlib.sha256()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             with opener(
@@ -288,6 +375,7 @@ class DownloadManager:
                         if total_bytes is None:
                             self._reserve(job_id, target.parent, chunk_len)
                         self._write_chunk(job_id, handle, chunk)
+                        hasher.update(chunk)
                         written += chunk_len
                         self._progress(job_id, bytes_downloaded=written)
             if self._is_cancelled(job_id):
@@ -296,6 +384,12 @@ class DownloadManager:
                 raise RuntimeError("Downloaded file was empty")
             if total_bytes is not None and written != total_bytes:
                 raise RuntimeError("Download size does not match Content-Length")
+            actual_sha256 = hasher.hexdigest()
+            if expected_sha256 is not None and actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f"SHA-256 checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+                )
+            checksum_verified = expected_sha256 is not None
             # Cancellation and replacement have one decision point. Keep the
             # destination reserved while indexing, without locking out other jobs.
             with self._lock:
@@ -303,6 +397,14 @@ class DownloadManager:
                 if job["cancel_requested"]:
                     raise InterruptedError("cancelled")
                 part.replace(target)
+                if checksum_verified:
+                    try:
+                        published = os.lstat(target)
+                    except OSError as error:
+                        raise RuntimeError("Cannot identify the published model") from error
+                    if not stat.S_ISREG(published.st_mode):
+                        raise RuntimeError("Published model is not a regular file")
+                    self._published_identities[job_id] = file_signature(published)
                 self._indexing.add(job_id)
             if on_complete is not None:
                 on_complete(target)
@@ -310,7 +412,13 @@ class DownloadManager:
                 self._indexing.discard(job_id)
                 self._writing.discard(job_id)
                 self._reservations.pop(job_id, None)
-                job.update(status="complete", bytes_downloaded=written, total_bytes=written)
+                job.update(
+                    status="complete",
+                    bytes_downloaded=written,
+                    total_bytes=written,
+                    sha256=actual_sha256,
+                    checksum_verified=checksum_verified,
+                )
         except Exception as error:
             try:
                 part.unlink(missing_ok=True)

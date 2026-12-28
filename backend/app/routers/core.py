@@ -23,6 +23,7 @@ from app.hub import (
     classify_fit,
     fetch_repo_variants,
     load_recommended_catalog,
+    validate_expected_sha256,
     validate_repo_id,
 )
 from app.memory_estimate_api import MemoryEstimateRequestError, estimate_discovered_model
@@ -252,6 +253,16 @@ class HubDownloadRequest(BaseModel):
     repo_id: str
     filename: str
     destination: str | None = None
+    expected_sha256: str | None = None
+
+    @field_validator("expected_sha256", mode="before")
+    @classmethod
+    def _validate_expected_sha256(cls, value: Any) -> str | None:
+        return validate_expected_sha256(value)
+
+
+class VerifiedHubDownloadRequest(HubDownloadRequest):
+    expected_sha256: str
 
 
 def create_core_router(store: Store) -> APIRouter:
@@ -622,6 +633,10 @@ def create_core_router(store: Store) -> APIRouter:
             free = None
         return {**result, "managed_free_bytes": free}
 
+    @router.post("/hub/download/verified")
+    def verified_download(payload: VerifiedHubDownloadRequest, request: Request) -> dict[str, Any]:
+        return hub_download(payload, request)
+
     @router.post("/hub/download")
     def hub_download(payload: HubDownloadRequest, request: Request) -> dict[str, Any]:
         require_hf_opt_in()
@@ -648,6 +663,7 @@ def create_core_router(store: Store) -> APIRouter:
                 filename=payload.filename,
                 target=target,
                 on_complete=index_downloaded,
+                expected_sha256=payload.expected_sha256,
             )
         except RuntimeError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
