@@ -558,6 +558,7 @@ export default function App() {
       settings={settings}
       loadedPath={inferenceStatus.model_path}
       loadedFileChanged={inferenceStatus.model_file_changed}
+      onInferenceStatus={setInferenceStatus}
       refreshKey={advisoryRefreshKey}
       loading={loading}
       nCtx={effectiveNCtx}

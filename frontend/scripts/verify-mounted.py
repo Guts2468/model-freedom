@@ -594,6 +594,20 @@ def run_checks(app_url):
         page.mouse.click(10, 10)
         report("picker outside click dismisses", page.locator(".model-picker-panel").count() == 0, f"panels={page.locator('.model-picker-panel').count()}")
 
+        resident = dict(INFERENCE, loaded=True, model_path=MODEL["path"], model_file_changed=False)
+        page.route("**/api/inference/status", lambda route: route.fulfill(json=resident))
+        with page.expect_response("**/api/inference/status"):
+            page.click("button.model-picker-toggle")
+        load_button = page.locator("button.model-picker-toggle + button.primary")
+        load_button.wait_for(state="hidden", timeout=3000)
+        resident["model_file_changed"] = True
+        load_button.wait_for(state="visible", timeout=6000)
+        report("picker offers reload after same-path replacement", load_button.is_enabled(), "external edit")
+        page.unroute("**/api/inference/status")
+        with page.expect_response("**/api/inference/status", timeout=6000):
+            pass
+        page.mouse.click(10, 10)
+
         loads_after = api("/__harness/state")["load_calls"]
         report("adapter edits never auto-load", len(loads_after) == len(loads_before), f"before={len(loads_before)} after={len(loads_after)}")
 
@@ -815,6 +829,8 @@ def run_checks(app_url):
         field.fill(trusted.upper())
         download_button(1).click()
         hub.get_by_text("Verified endpoint unavailable", exact=False).wait_for(timeout=3000)
+        hub.locator(".hub-space-available").filter(has_text="3.00 GiB").wait_for(timeout=3000)
+        report("rejected start restores disk guidance", download_button(1).is_enabled(), "404")
         report("older server never receives unchecked fallback", not requests and not loads
                and not any(url.endswith("/hub/download") for url in hub_requests), "404")
         download_button(1).click()

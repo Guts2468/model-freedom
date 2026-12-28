@@ -289,6 +289,7 @@ export function ModelHub({
       setSubmittedLoadAfterDownload(loadAfterDownloadChoice);
       setJob(started);
     } catch (e) {
+      refreshLocalSpace();
       setError(e instanceof Error ? e.message : 'Download failed to start');
     } finally {
       setBusy(false);

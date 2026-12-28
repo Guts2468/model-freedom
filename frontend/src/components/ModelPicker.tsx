@@ -13,7 +13,7 @@ import {
   isResidentModelBlocked,
   modelKind,
 } from '../lib/advisory';
-import type { HealthStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
+import type { HealthStatus, InferenceStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { parseScaleDraft } from './ChatInterface';
 
@@ -23,6 +23,7 @@ interface ModelPickerProps {
   settings: Settings | null;
   loadedPath?: string;
   loadedFileChanged?: boolean;
+  onInferenceStatus?: (status: InferenceStatus) => void;
   /** Increments on settings changes and model load/unload, even with identical path/config. */
   refreshKey?: number | string;
   loading: boolean;
@@ -171,6 +172,7 @@ export function ModelPicker({
   settings,
   loadedPath,
   loadedFileChanged,
+  onInferenceStatus,
   refreshKey = 0,
   loading,
   nCtx,
@@ -199,6 +201,27 @@ export function ModelPicker({
   const containerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [panelPos, setPanelPos] = useState<PanelPosition | null>(null);
+
+  useEffect(() => {
+    if (!open || loading || !onInferenceStatus) return;
+    let active = true;
+    let timer: number | undefined;
+    async function refresh() {
+      try {
+        const status = await api.inferenceStatus();
+        if (active) onInferenceStatus?.(status);
+      } catch {
+        // Retain the previous status while the local server is unavailable.
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 3000);
+      }
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, loading, onInferenceStatus]);
 
   const updatePosition = () => {
     const anchor = containerRef.current;

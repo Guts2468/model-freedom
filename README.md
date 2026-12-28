@@ -206,9 +206,11 @@ Result: 339 passed.
 **Load after download** is on by default. Turn it off before starting a
 transfer to keep the current model active and add the new file to **Models**.
 The choice applies when you click Download. If inspection fails, the Hub
-reports that the file was saved and suggests a scan. A replacement at the
-same path does not switch the running model. Load it explicitly to switch.
-Evaluation reports keep the running model’s identity and size.
+reports that the file was saved and suggests a scan. In download-only mode, replacing a file at the
+same path leaves the earlier model running. Use **Load** to switch. With
+automatic loading enabled, the Hub attempts to load the indexed replacement.
+Local benchmark exports include the running model’s identity and size.
+Refusal reports include its identity.
 
 **Refresh space** checks the managed folder. The variants API reports
 filesystem free space in `managed_free_bytes`. `managed_available_bytes`
