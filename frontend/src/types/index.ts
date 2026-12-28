@@ -411,6 +411,10 @@ export interface DownloadJob {
   bytes_downloaded: number;
   total_bytes: number | null;
   error: string | null;
+  /** Actual lowercase SHA-256 of the downloaded file when reported on success. */
+  sha256?: string | null;
+  /** True only when a supplied expected SHA-256 matched the downloaded file. */
+  checksum_verified?: boolean | null;
 }
 
 export type NavTab = 'chat' | 'hub' | 'models' | 'library' | 'adapters' | 'bench' | 'profiles' | 'skills';

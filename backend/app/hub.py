@@ -1,6 +1,7 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -14,6 +15,7 @@ from app.discovery import parse_quantization_from_name
 from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
+SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
 CATALOG_PATH = Path(__file__).resolve().parent / "data" / "recommended_models.json"
 
@@ -22,6 +24,14 @@ def validate_repo_id(repo_id: str) -> str:
     if not REPO_ID_RE.fullmatch(repo_id):
         raise ValueError("Invalid repository id")
     return repo_id
+
+
+def validate_expected_sha256(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not SHA256_HEX_RE.fullmatch(value):
+        raise ValueError("expected_sha256 must be exactly 64 hexadecimal characters")
+    return value.lower()
 
 
 def load_recommended_catalog() -> list[dict[str, Any]]:
@@ -167,7 +177,9 @@ class DownloadManager:
         target: Path,
         stream_factory: Callable[..., Any] | None = None,
         on_complete: Callable[[Path], None] | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
+        expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
             for existing in self._jobs.values():
@@ -184,11 +196,13 @@ class DownloadManager:
                 "total_bytes": None,
                 "error": None,
                 "cancel_requested": False,
+                "sha256": None,
+                "checksum_verified": False,
             }
             self._jobs[job_id] = job
         thread = threading.Thread(
             target=self._run,
-            args=(job_id, repo_id, filename, target, stream_factory, on_complete),
+            args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
             daemon=True,
         )
         initial = dict(job)
@@ -232,6 +246,7 @@ class DownloadManager:
         target: Path,
         stream_factory: Callable[..., Any] | None,
         on_complete: Callable[[Path], None] | None,
+        expected_sha256: str | None = None,
     ) -> None:
         part = target.with_name(f"{target.name}.{job_id}.part")
         with self._lock:
@@ -245,6 +260,7 @@ class DownloadManager:
         url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
         written = 0
         total_bytes = None
+        hasher = hashlib.sha256()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             with opener(
@@ -288,6 +304,7 @@ class DownloadManager:
                         if total_bytes is None:
                             self._reserve(job_id, target.parent, chunk_len)
                         self._write_chunk(job_id, handle, chunk)
+                        hasher.update(chunk)
                         written += chunk_len
                         self._progress(job_id, bytes_downloaded=written)
             if self._is_cancelled(job_id):
@@ -296,6 +313,12 @@ class DownloadManager:
                 raise RuntimeError("Downloaded file was empty")
             if total_bytes is not None and written != total_bytes:
                 raise RuntimeError("Download size does not match Content-Length")
+            actual_sha256 = hasher.hexdigest()
+            if expected_sha256 is not None and actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f"SHA-256 checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+                )
+            checksum_verified = expected_sha256 is not None
             # Cancellation and replacement have one decision point. Keep the
             # destination reserved while indexing, without locking out other jobs.
             with self._lock:
@@ -310,7 +333,13 @@ class DownloadManager:
                 self._indexing.discard(job_id)
                 self._writing.discard(job_id)
                 self._reservations.pop(job_id, None)
-                job.update(status="complete", bytes_downloaded=written, total_bytes=written)
+                job.update(
+                    status="complete",
+                    bytes_downloaded=written,
+                    total_bytes=written,
+                    sha256=actual_sha256,
+                    checksum_verified=checksum_verified,
+                )
         except Exception as error:
             try:
                 part.unlink(missing_ok=True)

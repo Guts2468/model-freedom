@@ -118,6 +118,10 @@ npm run verify:mounted
 On Linux, `--with-deps` installs the Chromium OS libraries needed at launch (if Chromium is already installed, run `python3 -m playwright install-deps chromium`). `scripts/verify-mounted.py` starts `ThreadingHTTPServer` mock routes (including SSE rerun streams with HTTP/1.1 framing) and proxies `/api` through Vite on `127.0.0.1`. CI installs Chromium the same way before `npm run verify:mounted`.
 
 ## Tests
+
+Install the development dependencies before running tests. Starlette's
+TestClient uses `httpx2`. The app continues to use `httpx` for outbound requests.
+
 ```sh
 cd backend
 .venv/bin/python -m pytest tests -q
@@ -197,6 +201,17 @@ Result: 339 passed.
 - Training notes: see `UNSLOTH.md`.
 
 ## Download safeguards
+
+In Model hub, paste a trusted SHA-256 for the exact file into its optional
+field before downloading. The server hashes the incoming bytes as it writes
+them. A mismatch fails the job before replacement, indexing or automatic
+loading. Leaving the field blank preserves the usual download and load flow.
+An unverified download has no trusted checksum comparison.
+
+`POST /api/hub/download` accepts `expected_sha256` as 64 hexadecimal characters
+(case insensitive), null or omitted. A completed job reports the lowercase
+`sha256` and sets `checksum_verified` only for a supplied match. The digest
+describes the transfer. Use the library to recheck a file on disk later.
 
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual

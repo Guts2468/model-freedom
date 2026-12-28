@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 llama = ["llama-cpp-python"]
-dev = ["pytest", "pyinstaller"]
+dev = ["pytest", "httpx2", "pyinstaller"]
 
 [project.scripts]
 model-freedom = "desktop.model_freedom_desktop:main"

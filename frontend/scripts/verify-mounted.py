@@ -746,6 +746,70 @@ def run_checks(app_url):
                all("/download" not in url for url in hub_requests)
                and api("/__harness/state")["load_calls"] == harness["load_calls"], str(hub_requests))
 
+        api("/__harness/config", {"disk_free": 3 * 2**30})
+        refresh_space.click()
+        hub.locator(".hub-space-value").filter(has_text="3.00 GiB free").wait_for(timeout=3000)
+        requests = []
+        loads = []
+        trusted = "ab" * 32
+
+        finished_jobs = {}
+
+        def mock_download(route):
+            body = route.request.post_data_json
+            requests.append(body)
+            job = dict(job_id=str(len(requests)), filename=body["filename"], path="/synthetic/test.gguf",
+                       bytes_downloaded=42, total_bytes=42, status="complete")
+            if len(requests) == 1:
+                job.update(status="error", error=f"SHA-256 mismatch: expected {trusted}, got {'cd' * 32}")
+            elif len(requests) == 2:
+                job.update(sha256="cd" * 32, checksum_verified=True)
+            else:
+                job.update(sha256=trusted, checksum_verified="expected_sha256" in body)
+            finished_jobs[job["job_id"]] = job
+            route.fulfill(json=dict(job_id=job["job_id"], filename=job["filename"],
+                                    status="queued", bytes_downloaded=0))
+
+        def intercept_load(route):
+            loads.append(route.request.post_data_json)
+            route.fulfill(status=503, json={"detail": "Synthetic load intercepted"})
+
+        page.route("**/api/hub/download", mock_download)
+        page.route("**/api/hub/downloads/*", lambda route: route.fulfill(
+            json=finished_jobs[route.request.url.rsplit("/", 1)[-1]]))
+        page.route("**/api/inference/load", intercept_load)
+        field = hub.locator(".variant-row").filter(has_text="test-1.gguf").locator("input")
+        field.fill("bad")
+        report("invalid SHA-256 blocks only its own variant",
+               download_button(1).is_disabled() and download_button(2).is_enabled(), "invalid digest")
+        page.set_viewport_size({"width": 390, "height": 720})
+        page.get_by_title("Collapse sidebar", exact=True).click()
+        field.fill(trusted.upper())
+        download_button(1).click()
+        job_panel = hub.locator(".download-job")
+        job_panel.get_by_text("SHA-256 mismatch", exact=False).wait_for(timeout=3000)
+        report("long checksum error fits narrow layout", job_panel.evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1"), "390px viewport")
+        report("mismatch never requests a load", not loads and
+               requests[0]["expected_sha256"].lower() == trusted, "synthetic mismatch")
+        download_button(1).click()
+        hub.get_by_text("Automatic loading was blocked", exact=False).wait_for(timeout=3000)
+        report("conflicting success response blocks automatic loading",
+               not loads and job_panel.locator(".checksum-unverified").count() == 1, "wrong digest")
+        download_button(2).click()
+        hub.get_by_text("Synthetic load intercepted", exact=False).wait_for(timeout=3000)
+        report("blank variant omits digest and reports unverified result",
+               "expected_sha256" not in requests[2] and len(loads) == 1 and job_panel.locator(".checksum-unverified").count() == 1
+               and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])
+        download_button(1).click()
+        hub.get_by_text("Synthetic load intercepted", exact=False).wait_for(timeout=3000)
+        report("trusted digest survives variant change and matches",
+               len(loads) == 2 and job_panel.locator(".checksum-verified").count() == 1 and requests[3]["expected_sha256"].lower() == trusted
+               and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])
+        page.set_viewport_size({"width": 390, "height": 720})
+        report("Hub checksum fits narrow layout", job_panel.evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1"), "390px viewport")
+
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})
         calculations = []

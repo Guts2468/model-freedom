@@ -1913,6 +1913,42 @@ button.secondary:hover:not(:disabled) {
   font-size: 0.74rem;
 }
 
+.variant-checksum {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+  max-width: 520px;
+  margin-top: 4px;
+}
+
+.variant-checksum label {
+  font-size: 0.76rem;
+  line-height: 1.3;
+  color: var(--fg-secondary);
+}
+
+.model-hub .variant-checksum input {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+}
+
+.variant-checksum input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.variant-checksum-error {
+  color: var(--danger);
+  font-size: 0.76rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .variant-actions {
   display: flex;
   align-items: center;
@@ -2171,6 +2207,41 @@ button.secondary:hover:not(:disabled) {
 .progress-bar > div {
   height: 100%;
   background: var(--accent);
+}
+
+.download-job {
+  overflow-wrap: anywhere;
+}
+
+.download-checksum {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.download-checksum-line {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.download-checksum-digest {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.download-checksum .checksum-verified {
+  color: var(--success);
+}
+
+.download-checksum .checksum-unverified {
+  color: var(--warning);
 }
 
 .chat-first .content {
