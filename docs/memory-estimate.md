@@ -214,3 +214,23 @@ For that input, KV cache is 512 MiB and the advisory total is weight proxy + KV 
 - The model picker requests estimates from `POST /api/models/memory-estimate`. Settings supplies optional cache, runtime overhead and reserve assumptions. Missing inputs or a resident model can prevent a headroom verdict.
 - Output-layer counting was verified against the local llama.cpp sources named above, not against every installed `llama-server` binary.
 - MTP / `n_layer_nextn` extra blocks are not modeled; geometry uses `{arch}.block_count` only.
+
+## Reading context cost in the picker
+
+For supported estimates the picker divides KV cache bytes by allocated KV tokens
+and scales the result to 1,024 tokens. This includes all allocated slots. Reducing
+context lowers projected cache use while leaving the weight proxy unchanged.
+If the shortage equals or exceeds the whole KV cache, reducing context alone
+cannot produce positive headroom. Free GPU memory or choose a smaller model.
+
+The device monitor samples current usage independently. The picker uses a
+snapshot from the estimate request. Use **Refresh estimate** after other applications release memory. The picker
+clears its snapshot after 60 seconds. Refreshing or reopening requests a fresh
+estimate. Device polling does not reread model headers.
+
+When the allocated token pool equals the requested context and the estimate
+has consistent totals, the picker compares half and quarter contexts. It skips
+fractional sizes and sizes below 128 tokens. For each row, the new KV cache
+scales with token count. All other costs, including reserve, stay fixed.
+A positive balance is projected headroom, with no guarantee of a successful
+load. The comparison does not change settings or launch a model.

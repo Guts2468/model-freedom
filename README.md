@@ -24,6 +24,8 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
 - **Profiles**: Custom assistant profiles (icon, name, description, system prompt, base model, sampling, adapters, default skills) with create/edit/duplicate/delete, plus serving profiles
 - **Thinking process**: Model reasoning (Qwen3 `reasoning_content`) streams into a collapsible Thinking block and is saved with the message
+- **Device monitor** shows available RAM and free VRAM for the first GPU reported by `nvidia-smi`. The app samples locally every five seconds while visible. Low means 15% or less remaining and critical means 5% or less. Stale readings suppress warnings. Refresh retries the reading without changing model settings.
+- **Context comparison** shows projected KV cache and remaining VRAM at half and quarter context when the estimate supports it. Use **Refresh estimate** to update the snapshot without loading a model.
 - **Memory advisory**: `POST /api/models/memory-estimate` projects model weights, KV cache, adapters, and runtime headroom from GGUF geometry and GPU stats (advisory only, never blocks loading; file size alone is never reported as a fit verdict)
 - **Per-chat streaming**: A streaming reply stays bound to its owning chat; switching chats shows a banner to switch back or stop instead of bleeding into the open chat
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only
@@ -97,6 +99,8 @@ cd frontend
 npm run verify:profiles
 npm run verify:rerun
 npm run verify:advisory
+npm run verify:device
+npm run verify:context
 ```
 
 **Mounted UI (Playwright Chromium):** install the Python Playwright package and Chromium once, then run the loopback harness:
@@ -125,6 +129,7 @@ Result: 339 passed.
 | POST | /api/settings | Update settings |
 | POST | /api/scan | Scan configured roots for models |
 | GET | /api/models | List discovered models |
+| GET | /api/device | Local RAM, VRAM and GPU snapshot shared for up to one second per app |
 | POST | /api/models/memory-estimate | Advisory memory estimate (weights + KV cache + runtime headroom) for a local GGUF model |
 | DELETE | /api/models | Remove model from index (does not delete file) |
 | DELETE | /api/models/file | Delete model file only when confirm=true |

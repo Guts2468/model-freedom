@@ -51,6 +51,22 @@ export function formatBinaryBytes(bytes: number | null | undefined): string {
   return `${sign}${value.toFixed(digits)} ${units[index]}`;
 }
 
+export function contextGuidance(estimate: MemoryEstimate): string | null {
+  const tokens = estimate.allocated_kv_tokens;
+  const bytes = estimate.components?.kv_cache_bytes;
+  if (estimate.status === 'unknown' || !tokens || !bytes ||
+      !Number.isSafeInteger(tokens) || !Number.isSafeInteger(bytes) ||
+      tokens < 1 || bytes < 1 || bytes % tokens !== 0) return null;
+
+  const rate = formatBinaryBytes((bytes / tokens) * 1024);
+  const cost = `KV cache for ${tokens.toLocaleString('en-US')} allocated tokens averages ${rate} per 1,024 tokens.`;
+  if (estimate.status !== 'insufficient_memory') return cost;
+  const headroom = estimate.advisory_headroom_bytes;
+  return cost + (typeof headroom === 'number' && -headroom >= bytes
+    ? ' Even removing the entire cache would leave no headroom. Free VRAM or choose a smaller model.'
+    : ' Reduce context to lower cache use, or free VRAM before loading.');
+}
+
 export function isKnownInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && Number.isFinite(value);
 }

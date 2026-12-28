@@ -112,6 +112,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/device":
+            with LOCK:
+                mode = STATE.get("device", "normal")
+            if mode == "error":
+                return self._send(503, {"detail": "sample unavailable"})
+            free = {"zero": 0, "unknown": None}.get(mode, 6 * 2**30)
+            return self._send(200, {
+                "ram": {"total_bytes": 16 * 2**30, "available_bytes": 8 * 2**30},
+                "vram": {"available": True, "name": "Test GPU", "total_bytes": 8 * 2**30,
+                         "free_bytes": free, "detail": "synthetic"},
+                "gpu": {"available": True, "name": "Test GPU", "detail": "synthetic"},
+            })
         if path == "/api/health":
             return self._send(200, {
                 "status": "ok", "local_only": True, "database": "ok", "telemetry": False,
@@ -166,6 +178,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         if path == "/__harness/config":
             with LOCK:
+                if "estimate_mode" in body:
+                    STATE["estimate_mode"] = body["estimate_mode"]
+                if "device" in body:
+                    STATE["device"] = body["device"]
                 if "settings_delay_s" in body:
                     STATE["settings_delay_s"] = float(body["settings_delay_s"])
                 if "settings_fail" in body:
@@ -220,11 +236,20 @@ class Handler(BaseHTTPRequestHandler):
                 INFERENCE.update({"loaded": False, "model_path": None, "adapters": []})
             return self._send(200, {"unloaded": True})
         if path == "/api/models/memory-estimate":
+            with LOCK:
+                mode = STATE.get("estimate_mode", "short")
+            if mode == "error":
+                return self._send(503, {"detail": "Estimate temporarily unavailable"})
+            mib = 2**20
             return self._send(200, {
-                "status": "advisory_within_reported_budget",
-                "estimated_total_bytes": 200000000,
-                "free_vram_bytes": 8000000000,
-                "components": {"estimated_total_bytes": 200000000, "kv_cache_bytes": 1000000, "weight_proxy_bytes": 1048576},
+                "status": "unknown" if mode == "unknown" else "insufficient_memory",
+                "allocated_kv_tokens": 4096,
+                "traced": {"n_ctx": 4096},
+                "free_vram_bytes": 152 * mib,
+                "advisory_headroom_bytes": None if mode == "unknown" else -40 * mib,
+                "reasons": ["Missing assumptions"] if mode == "unknown" else [],
+                "components": {"estimated_total_bytes": 192 * mib, "kv_cache_bytes": 64 * mib,
+                               "weight_proxy_bytes": 128 * mib},
                 "disclaimer": "Advisory estimate only",
             })
         if path == "/api/chat/stream":
@@ -346,10 +371,82 @@ def run_checks(app_url):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.clock.install()
         page.goto(app_url, wait_until="networkidle")
+        monitor = page.get_by_role("group", name="Live memory monitor")
+        refresh = monitor.get_by_role("button", name="Refresh memory readings")
+        gpu = monitor.locator(".device-meter").filter(has_text="Test GPU")
+        gpu.get_by_text("6.00 GiB free of 8.00 GiB").wait_for(timeout=4000)
+        report("live device meters show used percentages",
+               gpu.get_by_role("progressbar").get_attribute("aria-valuenow") == "25"
+               and "8.00 GiB available" in monitor.inner_text(), monitor.inner_text())
+
+        def sample(mode, expected):
+            api("/__harness/config", {"device": mode})
+            refresh.click()
+            monitor.get_by_text(expected, exact=True).wait_for(timeout=3000)
+
+        sample("zero", "0 B free of 8.00 GiB")
+        report("zero free VRAM triggers critical warning",
+               gpu.locator(".device-warning.critical").is_visible(), gpu.inner_text())
+        sample("error", "Stale")
+        report("stale sample retains last value and suppresses warnings",
+               "0 B free" in gpu.inner_text() and not monitor.locator(".device-warning").count(),
+               monitor.inner_text())
+        sample("unknown", "Unknown")
+        report("unknown VRAM hides usage and warnings",
+               not gpu.get_by_role("progressbar").count() and not gpu.locator(".device-warning").count(),
+               gpu.inner_text())
+        sample("normal", "6.00 GiB free of 8.00 GiB")
+        report("monitor recovers after refresh", monitor.get_by_text("Live", exact=True).is_visible(),
+               monitor.inner_text())
         page.wait_for_selector("button.model-picker-toggle")
         page.click("button.model-picker-toggle")
         page.wait_for_selector(".model-picker-panel")
+        page.locator(".model-picker-panel .picker-row").filter(has_text="tiny.gguf").first.click()
+        page.click("button.model-picker-toggle")
+        cost = page.locator(".advisory-note").filter(has_text="allocated tokens")
+        cost.wait_for(timeout=4000)
+        report("picker uses allocated tokens for context cost",
+               "4,096 allocated tokens" in cost.inner_text() and "16.00 MiB per 1,024" in cost.inner_text(),
+               cost.inner_text())
+        compare = page.get_by_role("table", name="Smaller context estimates")
+        compare.wait_for(timeout=3000)
+        half = compare.get_by_role("row").filter(has_text="2,048")
+        quarter = compare.get_by_role("row").filter(has_text="1,024")
+        report("smaller contexts compare projected shortages and headroom",
+               "32.00 MiB" in half.inner_text() and "8.00 MiB short" in half.inner_text()
+               and "16.00 MiB" in quarter.inner_text() and "8.00 MiB left" in quarter.inner_text(),
+               compare.inner_text())
+        estimate_refresh = page.get_by_role("button", name="Refresh estimate", exact=True)
+        before = api("/__harness/state")["load_calls"]
+        for mode, expected in [("unknown", "Missing assumptions"), ("error", "Estimate temporarily unavailable")]:
+            api("/__harness/config", {"estimate_mode": mode})
+            estimate_refresh.click()
+            page.locator(".advisory-section").get_by_text(expected, exact=False).first.wait_for(timeout=3000)
+            report(f"{mode} clears comparison", compare.count() == 0, mode)
+        api("/__harness/config", {"estimate_mode": "short"})
+        estimate_refresh.click()
+        compare.wait_for(timeout=3000)
+        report("retry restores comparison without loading", before == api("/__harness/state")["load_calls"],
+               "load calls unchanged")
+        page.set_viewport_size({"width": 390, "height": 720})
+        # React repositions the portal on resize. Wait for the layout condition.
+        fits_picker = """el => {
+            const bounds = el.closest('.model-picker-panel').getBoundingClientRect();
+            const table = el.getBoundingClientRect();
+            return table.left >= bounds.left && table.right <= bounds.right && table.right <= 390;
+        }"""
+        page.wait_for_function(fits_picker, arg=compare.element_handle(), timeout=3000)
+        report("comparison stays inside narrow picker", compare.evaluate(fits_picker),
+               str(compare.bounding_box()))
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.clock.fast_forward(61_000)
+        page.get_by_text("Estimate expired.", exact=True).wait_for(timeout=3000)
+        report("expired estimate removes projections", compare.count() == 0 and cost.count() == 0,
+               "snapshot expired")
+        estimate_refresh.click()
+        compare.wait_for(timeout=3000)
         opener = page.get_by_role("button", name="Browse GGUF", exact=True)
         opener.click()
         dialog = page.locator(".directory-browser")
@@ -506,6 +603,9 @@ def run_checks(app_url):
         page.keyboard.press("Escape")
 
         page.set_viewport_size({"width": 390, "height": 720})
+        report("memory monitor fits narrow viewport", monitor.evaluate(
+            "el => el.getBoundingClientRect().right <= 391 && el.scrollWidth <= el.clientWidth + 1"
+        ), str(monitor.bounding_box()))
         page.click("button.model-picker-toggle")
         page.wait_for_selector(".model-picker-panel")
         box = page.locator(".model-picker-panel").bounding_box()

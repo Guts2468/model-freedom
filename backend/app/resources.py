@@ -1,10 +1,14 @@
 """Resolve bundled resources and user-data paths for source and frozen runs."""
 from __future__ import annotations
 
+import copy
+import math
 import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -218,27 +222,53 @@ def parse_meminfo(text: str) -> dict[str, int | None]:
         except ValueError:
             continue
         unit = parts[1].lower() if len(parts) > 1 else "kb"
-        multiplier = 1024 if unit in {"kb", "kib"} else 1
+        if unit not in {"kb", "kib", "b"}:
+            continue
+        multiplier = 1 if unit == "b" else 1024
         values[key.strip()] = amount * multiplier
     total = values.get("MemTotal")
     available = values.get("MemAvailable", values.get("MemFree"))
+    return _ram_reading(total, available)
+
+
+def _ram_reading(total: int | None, available: int | None) -> dict[str, int | None]:
+    if total is not None and total <= 0:
+        total = None
+    if available is not None and available < 0:
+        available = None
+    if total is not None and available is not None and available > total:
+        available = None
     return {"total_bytes": total, "available_bytes": available}
 
 
+def _unknown_vram(detail: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "name": None,
+        "total_bytes": None,
+        "free_bytes": None,
+        "detail": detail,
+    }
+
+
 def parse_nvidia_smi_memory(text: str) -> dict[str, Any]:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    if not isinstance(text, str):
+        text = ""
     line = next((item.strip() for item in text.splitlines() if item.strip()), "")
     if not line:
-        return {
-            "available": False,
-            "name": None,
-            "total_bytes": None,
-            "free_bytes": None,
-            "detail": "nvidia-smi returned no GPU rows",
-        }
+        return _unknown_vram("nvidia-smi returned no GPU rows")
     parts = [part.strip() for part in line.split(",")]
-    name = parts[0] if parts else "NVIDIA GPU"
-    total_bytes = _mib_to_bytes(parts[1]) if len(parts) > 1 else None
-    free_bytes = _mib_to_bytes(parts[2]) if len(parts) > 2 else None
+    name = parts[0] if parts else ""
+    if len(parts) != 3 or not name:
+        return _unknown_vram("nvidia-smi returned malformed GPU data")
+    total_bytes = _mib_to_bytes(parts[1])
+    free_bytes = _mib_to_bytes(parts[2])
+    if total_bytes is not None and total_bytes <= 0:
+        total_bytes = None
+    if total_bytes is not None and free_bytes is not None and free_bytes > total_bytes:
+        free_bytes = None
     return {
         "available": True,
         "name": name,
@@ -249,13 +279,23 @@ def parse_nvidia_smi_memory(text: str) -> dict[str, Any]:
 
 
 def _mib_to_bytes(raw: str) -> int | None:
-    cleaned = raw.strip().lower().replace("mib", "").replace("mb", "").strip()
-    if not cleaned or cleaned in {"n/a", "[n/a]"}:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned.endswith("mib"):
+        cleaned = cleaned[:-3].strip()
+    elif cleaned.endswith("mb"):
+        cleaned = cleaned[:-2].strip()
+    if not cleaned or cleaned in {"n/a", "[n/a]", "unknown", "[unknown]"}:
         return None
     try:
-        return int(float(cleaned) * 1024 * 1024)
-    except ValueError:
+        value = float(cleaned)
+    except (TypeError, ValueError):
         return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    size = value * 1024 * 1024
+    return int(size) if math.isfinite(size) else None
 
 
 def ram_status() -> dict[str, int | None]:
@@ -269,24 +309,20 @@ def ram_status() -> dict[str, int | None]:
         page_size = os.sysconf("SC_PAGE_SIZE")
         total_pages = os.sysconf("SC_PHYS_PAGES")
         avail_pages = os.sysconf("SC_AVPHYS_PAGES")
-        return {
-            "total_bytes": int(page_size * total_pages),
-            "available_bytes": int(page_size * avail_pages),
-        }
+        if page_size <= 0:
+            return _ram_reading(None, None)
+        return _ram_reading(page_size * total_pages, page_size * avail_pages)
     except (ValueError, OSError, AttributeError):
         return {"total_bytes": None, "available_bytes": None}
 
 
-def vram_status() -> dict[str, Any]:
-    nvidia_smi = shutil.which("nvidia-smi")
+def _probe_nvidia_smi() -> dict[str, Any]:
+    try:
+        nvidia_smi = shutil.which("nvidia-smi")
+    except OSError as error:
+        return _unknown_vram(f"nvidia-smi probe failed: {error}")
     if not nvidia_smi:
-        return {
-            "available": False,
-            "name": None,
-            "total_bytes": None,
-            "free_bytes": None,
-            "detail": "nvidia-smi is not available",
-        }
+        return _unknown_vram("nvidia-smi is not available")
     try:
         output = subprocess.check_output(
             [
@@ -298,27 +334,26 @@ def vram_status() -> dict[str, Any]:
             text=True,
             stderr=subprocess.STDOUT,
         )
-        return parse_nvidia_smi_memory(output)
-    except (OSError, subprocess.SubprocessError) as error:
-        return {
-            "available": False,
-            "name": None,
-            "total_bytes": None,
-            "free_bytes": None,
-            "detail": f"nvidia-smi failed: {error}",
-        }
+    except subprocess.TimeoutExpired:
+        return _unknown_vram("nvidia-smi timed out")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        return _unknown_vram(f"nvidia-smi failed: {error}")
+    return parse_nvidia_smi_memory(output)
 
 
-def device_status() -> dict[str, Any]:
-    return {
-        "ram": ram_status(),
-        "vram": vram_status(),
-        "gpu": gpu_status(),
-    }
+def vram_status() -> dict[str, Any]:
+    return _probe_nvidia_smi()
 
 
-def gpu_status() -> dict[str, Any]:
-    vram = vram_status()
+def _drm_present() -> bool:
+    drm = Path("/dev/dri")
+    try:
+        return drm.is_dir() and any(drm.iterdir())
+    except OSError:
+        return False
+
+
+def _gpu_from_vram(vram: dict[str, Any]) -> dict[str, Any]:
     if vram.get("available"):
         name = vram.get("name") or "NVIDIA GPU"
         return {
@@ -328,10 +363,65 @@ def gpu_status() -> dict[str, Any]:
             "memory_total_bytes": vram.get("total_bytes"),
             "memory_free_bytes": vram.get("free_bytes"),
         }
-    drm = Path("/dev/dri")
-    if drm.is_dir() and any(drm.iterdir()):
-        return {"available": True, "name": "DRM GPU", "detail": "/dev/dri is present"}
-    return {"available": False, "name": None, "detail": vram.get("detail") or "No GPU detected"}
+    if _drm_present():
+        return {
+            "available": True,
+            "name": "DRM GPU",
+            "detail": "/dev/dri is present",
+            "memory_total_bytes": None,
+            "memory_free_bytes": None,
+        }
+    return {
+        "available": False,
+        "name": None,
+        "detail": vram.get("detail") or "No GPU detected",
+        "memory_total_bytes": None,
+        "memory_free_bytes": None,
+    }
+
+
+def device_status() -> dict[str, Any]:
+    vram = vram_status()
+    return {
+        "ram": ram_status(),
+        "vram": vram,
+        "gpu": _gpu_from_vram(vram),
+    }
+
+
+def gpu_status() -> dict[str, Any]:
+    return _gpu_from_vram(vram_status())
+
+
+DEVICE_STATUS_CACHE_TTL_SECONDS = 1.0
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+class DeviceStatusCache:
+    """App-scoped single-flight cache for lightweight device polling."""
+
+    def __init__(self, ttl_seconds: float = DEVICE_STATUS_CACHE_TTL_SECONDS) -> None:
+        self._ttl_seconds = max(0.0, min(float(ttl_seconds), 1.0))
+        self._lock = threading.Lock()
+        self._sample: dict[str, Any] | None = None
+        self._sampled_at: float | None = None
+
+    def get(self, loader: Any) -> dict[str, Any]:
+        with self._lock:
+            now = _monotonic()
+            if (
+                self._sample is not None
+                and self._sampled_at is not None
+                and now - self._sampled_at < self._ttl_seconds
+            ):
+                return copy.deepcopy(self._sample)
+            sample = loader()
+            self._sampled_at = _monotonic()
+            self._sample = copy.deepcopy(sample)
+            return copy.deepcopy(sample)
 
 
 def managed_models_dir(database_path: str | Path | None = None) -> Path:

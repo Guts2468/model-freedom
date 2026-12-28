@@ -19,7 +19,7 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
-  device: () => request<import('../types').DeviceStatus>('/device'),
+  device: (signal?: AbortSignal) => request<import('../types').DeviceStatus>('/device', signal ? { signal } : undefined),
   settings: () => request<import('../types').Settings>('/settings'),
   updateSettings: (s: SettingsUpdate) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
 
