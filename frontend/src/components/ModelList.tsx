@@ -208,6 +208,9 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
       await reloadInventory();
       setAnnouncement(`SHA-256 calculated for ${model.name}. Model library refreshed.`);
     } catch (e) {
+      if (e instanceof Error && 'status' in e && e.status === 409) {
+        setPendingDigests(paths => new Set(paths).add(model.path));
+      }
       const detail = describeError(e, 'Unable to calculate SHA-256.');
       setError(calculatedDigest
         ? `SHA-256 calculated for ${model.name}, but refreshing the library failed: ${detail}`
@@ -367,7 +370,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
             const isSelected = present && model.path === selectedPath;
             const isHashing = busy?.kind === 'hash' && busy.path === model.path;
             const inventoryStale = isHashing || pendingDigests.has(model.path);
-            const duplicateCount = pendingDigests.size ? null : getDuplicateCount(model);
+            const duplicateCount = busy?.kind === 'hash' || pendingDigests.size ? null : getDuplicateCount(model);
             const calculatedDigest = !inventoryStale && present && model.sha256 && isValidSha256Hex(model.sha256)
               ? model.sha256.trim() : null;
             const expectedDigest = expectedDigests[model.path] ?? '';

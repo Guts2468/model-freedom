@@ -823,6 +823,18 @@ def run_checks(app_url):
         listing.get_by_text("Read failed", exact=False).wait_for(timeout=3000)
         report("failed calculation leaves inventory visible",
                listing.locator(".model-digest-value").count() == 2, "previous inventory")
+        held = []
+        library.route("**/api/models/verify", held.append, times=1)
+        with library.expect_request("**/api/models/verify"):
+            tiny.get_by_role("button", name="Calculate SHA-256").click()
+        listing.locator(".model-duplicate-badge").first.wait_for(state="hidden", timeout=3000)
+        report("hashing hides all duplicate badges", bool(held), "pending verification")
+        held[0].fulfill(status=409, json={"detail": "File changed during verification"})
+        listing.get_by_text("File changed during verification", exact=False).wait_for(timeout=3000)
+        report("conflict hides stale match and duplicate counts",
+               not tiny.locator(".model-digest-comparison.match, .model-digest-value").count()
+               and not listing.locator(".model-duplicate-badge").count()
+               and listing.locator(".model-digest-value").count() == 1, "409")
         digest = "cd" * 32
         tiny.get_by_role("button", name="Calculate SHA-256").click()
         listing.get_by_text("Recheck unavailable", exact=False).wait_for(timeout=3000)
