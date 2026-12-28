@@ -135,9 +135,9 @@ export const api = {
     search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
     recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
     variants: (repoId: string) => request<{ repo_id: string; variants: import('../types').HubVariant[]; managed_free_bytes?: number | null }>(`/hub/repo/${repoId}/variants`),
-    download: (repoId: string, filename: string, destination?: string, expectedSha256?: string | null) => {
+    download: (repoId: string, filename: string, { destination, expectedSha256 }: { destination?: string; expectedSha256?: string } = {}) => {
       const checksum = typeof expectedSha256 === 'string' ? expectedSha256.trim() : '';
-      return request<import('../types').DownloadJob>('/hub/download', {
+      return request<import('../types').DownloadJob>(checksum ? '/hub/download/verified' : '/hub/download', {
         method: 'POST',
         body: JSON.stringify({
           repo_id: repoId,

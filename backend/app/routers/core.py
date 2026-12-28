@@ -261,6 +261,10 @@ class HubDownloadRequest(BaseModel):
         return validate_expected_sha256(value)
 
 
+class VerifiedHubDownloadRequest(HubDownloadRequest):
+    expected_sha256: str
+
+
 def create_core_router(store: Store) -> APIRouter:
     router = APIRouter(prefix="/api")
     device_cache = DeviceStatusCache()
@@ -628,6 +632,10 @@ def create_core_router(store: Store) -> APIRouter:
         except OSError:
             free = None
         return {**result, "managed_free_bytes": free}
+
+    @router.post("/hub/download/verified")
+    def verified_download(payload: VerifiedHubDownloadRequest, request: Request) -> dict[str, Any]:
+        return hub_download(payload, request)
 
     @router.post("/hub/download")
     def hub_download(payload: HubDownloadRequest, request: Request) -> dict[str, Any]:

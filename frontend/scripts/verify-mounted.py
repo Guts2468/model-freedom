@@ -775,6 +775,9 @@ def run_checks(app_url):
             route.fulfill(status=503, json={"detail": "Synthetic load intercepted"})
 
         page.route("**/api/hub/download", mock_download)
+        page.route("**/api/hub/download/verified", mock_download)
+        page.route("**/api/hub/download/verified", lambda route: route.fulfill(
+            status=404, json={"detail": "Verified endpoint unavailable"}), times=1)
         page.route("**/api/hub/downloads/*", lambda route: route.fulfill(
             json=finished_jobs[route.request.url.rsplit("/", 1)[-1]]))
         page.route("**/api/inference/load", intercept_load)
@@ -785,6 +788,10 @@ def run_checks(app_url):
         page.set_viewport_size({"width": 390, "height": 720})
         page.get_by_title("Collapse sidebar", exact=True).click()
         field.fill(trusted.upper())
+        download_button(1).click()
+        hub.get_by_text("Verified endpoint unavailable", exact=False).wait_for(timeout=3000)
+        report("older server never receives unchecked fallback", not requests and not loads
+               and not any(url.endswith("/hub/download") for url in hub_requests), "404")
         download_button(1).click()
         job_panel = hub.locator(".download-job")
         job_panel.get_by_text("SHA-256 mismatch", exact=False).wait_for(timeout=3000)
@@ -803,6 +810,9 @@ def run_checks(app_url):
                and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])
         download_button(1).click()
         hub.get_by_text("Synthetic load intercepted", exact=False).wait_for(timeout=3000)
+        report("only blank checksum uses original endpoint",
+               sum(url.endswith("/hub/download") for url in hub_requests) == 1
+               and sum(url.endswith("/hub/download/verified") for url in hub_requests) == 4, "request paths")
         report("trusted digest survives variant change and matches",
                len(loads) == 2 and job_panel.locator(".checksum-verified").count() == 1 and requests[3]["expected_sha256"].lower() == trusted
                and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])

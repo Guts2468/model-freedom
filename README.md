@@ -211,7 +211,12 @@ An unverified download has no trusted checksum comparison.
 `POST /api/hub/download` accepts `expected_sha256` as 64 hexadecimal characters
 (case insensitive), null or omitted. A completed job reports the lowercase
 `sha256` and sets `checksum_verified` only for a supplied match. The digest
-describes the transfer. Use the library to recheck a file on disk later.
+describes the transfer. Use **Calculate SHA-256** on the **Models** tab to recheck a file on disk later.
+
+For a trusted checksum, use `POST /api/hub/download/verified`. This endpoint
+requires `expected_sha256`. The Hub uses it whenever a checksum is supplied.
+Older servers may ignore extra fields on the original endpoint, so the Hub
+never retries a verified request as an unchecked download.
 
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual

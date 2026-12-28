@@ -232,9 +232,7 @@ export function ModelHub({
     setBusy(true);
     setError(null);
     try {
-      const started = expectedSha256
-        ? await api.hf.download(activeRepo, filename, undefined, expectedSha256)
-        : await api.hf.download(activeRepo, filename);
+      const started = await api.hf.download(activeRepo, filename, { expectedSha256 });
       setManagedFreeBytes(undefined);
       setSubmittedDigest(expectedSha256.toLowerCase());
       setJob(started);

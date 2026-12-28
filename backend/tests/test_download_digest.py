@@ -215,7 +215,7 @@ def test_download_endpoint_accepts_absent_null_or_matching_digest(
     )
 
     started = client.post(
-        "/api/hub/download",
+        "/api/hub/download/verified" if verified else "/api/hub/download",
         json={
             "repo_id": "org/model",
             "filename": "tiny.gguf",
@@ -236,6 +236,15 @@ def test_download_endpoint_accepts_absent_null_or_matching_digest(
     assert status["checksum_verified"] is verified
 
 
+@pytest.mark.parametrize("extra", [{}, {"expected_sha256": None}, {"expected_sha256": "bad"}])
+def test_verified_route_requires_digest(tmp_path, extra):
+    client = TestClient(create_app(tmp_path / "test.db", serve_frontend=False))
+    response = client.post("/api/hub/download/verified", json={
+        "repo_id": "org/test", "filename": "tiny.gguf", **extra,
+    })
+    assert response.status_code == 422
+
+
 def test_download_endpoint_mismatch_keeps_previous_file(monkeypatch, tmp_path):
     from app.routers.core import managed_models_dir
 
@@ -246,7 +255,7 @@ def test_download_endpoint_mismatch_keeps_previous_file(monkeypatch, tmp_path):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"original")
     monkeypatch.setattr("app.hub.httpx.stream", lambda *a, **kw: FakeResponse([b"re", b"placement"]))
-    response = client.post("/api/hub/download", json={
+    response = client.post("/api/hub/download/verified", json={
         "repo_id": "org/test", "filename": target.name, "expected_sha256": "0" * 64,
     })
     assert response.status_code == 200
