@@ -259,3 +259,20 @@ def test_store_model_checksums_returns_only_sha256_and_deletes_with_model(tmp_pa
     assert store.get_checksum("/models/a.gguf", "sha256") is None
     assert store.get_checksum("/models/a.gguf", "md5") is None
     assert store.model_checksums() == {"/models/b.gguf": ("bbb", "sig-b")}
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO, errno.EMFILE])
+def test_model_open_preserves_read_errors(tmp_path, monkeypatch, code):
+    path = tmp_path / "file.gguf"
+    path.write_bytes(b"data")
+    real_open = os.open
+
+    def denied(name, flags, **kwargs):
+        if Path(name).name == path.name:
+            raise OSError(code, "cannot open")
+        return real_open(name, flags, **kwargs)
+
+    monkeypatch.setattr(os, "open", denied)
+    with pytest.raises(OSError) as exc:
+        hash_model_file(path)
+    assert exc.value.errno == code

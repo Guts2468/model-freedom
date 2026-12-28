@@ -810,16 +810,24 @@ def run_checks(app_url):
         library.set_viewport_size({"width": 390, "height": 720})
         heading = listing.locator(".model-list-heading")
         report("mobile heading shrinks to content", heading.evaluate(
-            "el => getComputedStyle(el).flexBasis !== '260px'"), str(heading.bounding_box()))
+            "el => getComputedStyle(el).flexBasis === 'auto'"), str(heading.bounding_box()))
         report("checksum card fits narrow layout", tiny.evaluate(
             "el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= 391"),
             str(tiny.bounding_box()))
         library.set_viewport_size({"width": 1280, "height": 800})
         library.route("**/api/models", lambda route: route.fulfill(
             status=503, json={"detail": "Recheck unavailable"}), times=1)
+        library.route("**/api/models/verify", lambda route: route.fulfill(
+            status=400, json={"detail": "Read failed"}), times=1)
+        tiny.get_by_role("button", name="Calculate SHA-256").click()
+        listing.get_by_text("Read failed", exact=False).wait_for(timeout=3000)
+        report("failed calculation leaves inventory visible",
+               listing.locator(".model-digest-value").count() == 2, "previous inventory")
         digest = "cd" * 32
         tiny.get_by_role("button", name="Calculate SHA-256").click()
-        listing.get_by_role("alert").wait_for(timeout=3000)
+        listing.get_by_text("Recheck unavailable", exact=False).wait_for(timeout=3000)
+        report("failed reload preserves unrelated digest",
+               cards.filter(has_text="copy.gguf").locator(".model-digest-value").count() == 1, "copy.gguf")
         report("failed post-hash reload suppresses prior match and duplicates",
                not tiny.locator(".model-digest-comparison.match, .model-digest-value, .model-duplicate-badge").count(),
                tiny.inner_text()[:120])

@@ -270,22 +270,26 @@ def test_cancellation_during_write_holds_space_until_cleanup(tmp_path, monkeypat
     original = Path.open
 
     class HeldWriter:
+        def __init__(self, handle):
+            self.handle = handle
+
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
-            pass
+            self.handle.close()
 
         def write(self, chunk):
+            self.handle.write(chunk)
             entered.set()
             assert release.wait(3)
 
         def flush(self):
-            pass
+            self.handle.flush()
 
     def gated_open(path, *args, **kwargs):
         if path.name.startswith("first.gguf."):
-            return HeldWriter()
+            return HeldWriter(original(path, *args, **kwargs))
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", gated_open)
@@ -305,11 +309,13 @@ def test_cancellation_during_write_holds_space_until_cleanup(tmp_path, monkeypat
     first = start("first.gguf")
     try:
         assert entered.wait(2)
+        assert list(tmp_path.glob("*.part"))
         assert manager.cancel(first["job_id"])["status"] == "cancelled"
         blocked = start("second.gguf")
         assert "disk space" in wait_job(manager, blocked["job_id"])["error"]
     finally:
         release.set()
     assert finished.wait(2)
+    assert not list(tmp_path.glob("*.part"))
     retry = start("second.gguf")
     assert wait_job(manager, retry["job_id"])["status"] == "complete"

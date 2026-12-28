@@ -81,7 +81,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
   const [busy, setBusy] = useState<BusyState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
-  const [inventoryStale, setInventoryStale] = useState(false);
+  const [pendingDigests, setPendingDigests] = useState<Set<string>>(() => new Set());
   const busyRef = useRef(false);
 
   const formatOptions = useMemo(() => {
@@ -124,9 +124,8 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
   };
 
   const reloadInventory = async () => {
-    setInventoryStale(true);
     await onChanged();
-    setInventoryStale(false);
+    setPendingDigests(new Set());
   };
 
   const handleRefresh = async () => {
@@ -195,7 +194,6 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
     if (!isModelPresent(model) || !beginBusy({ kind: 'hash', path: model.path })) {
       return;
     }
-    setInventoryStale(true);
     let calculatedDigest: string | null = null;
     try {
       const result = await api.verifyModel(model.path);
@@ -204,6 +202,8 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
         throw new Error('The server did not return a valid 64-character hexadecimal SHA-256 digest.');
       }
       calculatedDigest = digest;
+      // A failed reload must not restore the old match for this path.
+      setPendingDigests(paths => new Set(paths).add(model.path));
       setAnnouncement(`SHA-256 calculated for ${model.name}. Refreshing the model library…`);
       await reloadInventory();
       setAnnouncement(`SHA-256 calculated for ${model.name}. Model library refreshed.`);
@@ -365,12 +365,13 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
             const status = getInventoryStatus(model);
             const present = status === 'present';
             const isSelected = present && model.path === selectedPath;
-            const duplicateCount = inventoryStale ? null : getDuplicateCount(model);
+            const isHashing = busy?.kind === 'hash' && busy.path === model.path;
+            const inventoryStale = isHashing || pendingDigests.has(model.path);
+            const duplicateCount = pendingDigests.size ? null : getDuplicateCount(model);
             const calculatedDigest = !inventoryStale && present && model.sha256 && isValidSha256Hex(model.sha256)
               ? model.sha256.trim() : null;
             const expectedDigest = expectedDigests[model.path] ?? '';
             const comparison = compareExpectedDigest(expectedDigest, calculatedDigest);
-            const isHashing = busy?.kind === 'hash' && busy.path === model.path;
             const isDeleting = busy?.kind === 'delete' && busy.path === model.path;
             const displaySizeBytes = getDisplaySizeBytes(model);
             const expectedId = `model-expected-digest-${index}`;

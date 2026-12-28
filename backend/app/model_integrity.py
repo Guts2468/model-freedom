@@ -1,9 +1,11 @@
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 import stat
 from pathlib import Path
 
+_PATH_CHANGED = {errno.ELOOP, errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", -1)}
 _DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 CHUNK_SIZE = 1024 * 1024
 
@@ -57,7 +59,9 @@ def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
         try:
             fd = os.open(name, flags, dir_fd=parent)
         except OSError as error:
-            raise ValueError("Could not reopen model safely") from error
+            if error.errno in _PATH_CHANGED:
+                raise ValueError("Could not reopen model safely") from error
+            raise
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or file_signature(opened) != file_signature(before):
@@ -92,7 +96,9 @@ def hash_model_file(path: Path) -> tuple[str, str]:
             if current_signature(path) != opened_signature:
                 raise ValueError("Model changed after read")
         except OSError as error:
-            raise ValueError("Model disappeared after read") from error
+            if error.errno in _PATH_CHANGED:
+                raise ValueError("Model disappeared after read") from error
+            raise
     finally:
         os.close(fd)
 
