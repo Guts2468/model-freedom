@@ -372,6 +372,9 @@ def run_checks(app_url):
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 800})
         page.clock.install()
+        memory_requests = []
+        page.on("request", lambda req: memory_requests.append(req)
+                if urlparse(req.url).path in {"/api/device", "/api/models/memory-estimate"} else None)
         page.goto(app_url, wait_until="networkidle")
         monitor = page.get_by_role("group", name="Live memory monitor")
         refresh = monitor.get_by_role("button", name="Refresh memory readings")
@@ -389,6 +392,29 @@ def run_checks(app_url):
         sample("zero", "0 B free of 8.00 GiB")
         report("zero free VRAM triggers critical warning",
                gpu.locator(".device-warning.critical").is_visible(), gpu.inner_text())
+        # Chromium headless does not reliably hide background tabs. Drive the
+        # visibility event and hold the resumed request until we check the UI.
+        def visibility(value):
+            page.evaluate("""value => {
+                Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""", value)
+
+        visibility("hidden")
+        monitor.get_by_text("Stale", exact=True).wait_for(timeout=2000)
+        report("hidden monitor suppresses critical warning",
+               not gpu.locator(".device-warning").count(), gpu.inner_text())
+        pending = []
+        page.route("**/api/device", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/api/device"):
+            visibility("visible")
+        monitor.locator("button:disabled").wait_for(timeout=2000)
+        report("pending resume keeps prior sample stale",
+               monitor.get_by_text("Stale", exact=True).is_visible()
+               and not gpu.locator(".device-warning").count(), monitor.inner_text())
+        pending[0].continue_()
+        gpu.locator(".device-warning.critical").wait_for(timeout=2000)
+        page.evaluate("delete document.visibilityState")
         sample("error", "Stale")
         report("stale sample retains last value and suppresses warnings",
                "0 B free" in gpu.inner_text() and not monitor.locator(".device-warning").count(),
@@ -447,6 +473,14 @@ def run_checks(app_url):
                "snapshot expired")
         estimate_refresh.click()
         compare.wait_for(timeout=3000)
+        probes = [r for r in memory_requests if urlparse(r.url).path == "/api/device"]
+        estimates = [r for r in memory_requests if urlparse(r.url).path == "/api/models/memory-estimate"]
+        report("memory requests stay local and limit model data to the estimate",
+               bool(probes and estimates)
+               and all(r.url == app_url + "/api/device" and r.method == "GET" and not r.post_data for r in probes)
+               and all(r.url == app_url + "/api/models/memory-estimate" and r.method == "POST"
+                       and set(r.post_data_json) == {"model_path", "n_ctx", "n_gpu_layers"} for r in estimates),
+               f"{len(probes)} device probes and {len(estimates)} estimates")
         opener = page.get_by_role("button", name="Browse GGUF", exact=True)
         opener.click()
         dialog = page.locator(".directory-browser")

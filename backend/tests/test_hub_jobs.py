@@ -68,13 +68,17 @@ def test_hub_variants_parse_mocked_hf_payload(monkeypatch, tmp_path: Path) -> No
     client.post("/api/settings", json={"hf_opt_in": True})
     monkeypatch.setattr("app.hub.httpx.get", lambda *args, **kwargs: FakeHFResponse())
 
+    monkeypatch.setattr("app.hub.device_status", lambda: {
+        "vram": {"available": True, "free_bytes": None, "total_bytes": 2**30},
+        "ram": {"available_bytes": 2**30},
+    })
     response = client.get("/api/hub/repo/org/model/variants")
     assert response.status_code == 200
     variants = response.json()["variants"]
     assert len(variants) == 1
     assert variants[0]["filename"] == "tiny-Q4_K_M.gguf"
     assert variants[0]["quantization"] == "Q4_K_M"
-    assert variants[0]["fit"] in {"fits", "tight", "too-large"}
+    assert variants[0]["fit"] == "unknown"
 
 
 def test_recommended_catalog_does_not_require_opt_in(tmp_path: Path) -> None:

@@ -339,7 +339,7 @@ export class DeviceMonitorController {
   stop(): void {
     this.started = false;
     this.clearIntervalTimer();
-    this.abortActive(false);
+    this.abortActive();
   }
 
   setVisible(visible: boolean): void {
@@ -348,7 +348,16 @@ export class DeviceMonitorController {
     if (!this.started) return;
     if (!visible) {
       this.clearIntervalTimer();
-      this.abortActive(true);
+      const retainAsStale = this.state.phase === 'live' && this.state.sample !== null;
+      const wasRefreshing = this.state.refreshing;
+      this.abortActive();
+      if (retainAsStale || wasRefreshing) {
+        this.setState({
+          ...this.state,
+          phase: retainAsStale ? 'stale' : this.state.phase,
+          refreshing: false,
+        });
+      }
     } else {
       this.pollNow();
       this.startInterval();
@@ -373,16 +382,14 @@ export class DeviceMonitorController {
     this.intervalId = null;
   }
 
-  private abortActive(notify: boolean): void {
+  private abortActive(): void {
     const active = this.active;
     if (!active) return;
     this.active = null;
     this.timers.clearTimeout(active.timeoutId);
     active.controller.abort();
     if (this.state.refreshing) {
-      const next = { ...this.state, refreshing: false };
-      if (notify) this.setState(next);
-      else this.state = next;
+      this.state = { ...this.state, refreshing: false };
     }
   }
 

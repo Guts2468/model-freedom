@@ -121,7 +121,10 @@ def test_register_folder_explains_safetensors_needs_conversion(tmp_path: Path) -
     assert "GGUF" in response.json()["detail"]
 
 
-def test_models_list_annotates_fit_and_existence(tmp_path: Path) -> None:
+def test_models_list_annotates_fit_and_existence(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.routers.core.device_status", lambda: {
+        "vram": {"available": True, "free_bytes": 0, "total_bytes": 2**30},
+    })
     models_dir = tmp_path / "models"
     models_dir.mkdir()
     write_safetensors(models_dir / "tiny.safetensors")
@@ -133,7 +136,7 @@ def test_models_list_annotates_fit_and_existence(tmp_path: Path) -> None:
 
     assert len(models) == 1
     assert models[0]["exists"] is True
-    assert models[0]["fit"] in {"fits", "tight", "too-large"}
+    assert models[0]["fit"] == "too-large"
 
 
 def test_scan_prunes_missing_model_records(tmp_path: Path) -> None:

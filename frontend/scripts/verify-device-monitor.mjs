@@ -348,7 +348,7 @@ await check('controller samples immediately and polls every 5 seconds without ov
   assert.equal(h.clock.pending(), 0);
 });
 
-await check('hung requests time out at the deadline and late results are ignored', async () => {
+await check('hung requests time out and a late first response cannot overwrite active request 2', async () => {
   assert.equal(DEVICE_REQUEST_TIMEOUT_MS, 4000);
   const h = controllerHarness();
   h.controller.start();
@@ -360,18 +360,33 @@ await check('hung requests time out at the deadline and late results are ignored
   assert.equal(h.controller.getState().refreshing, false);
   assert.equal(monitorView(h.controller.getState()).stateLabel, 'Telemetry unavailable');
 
-  // A late resolution after timeout must be ignored even if the fetch ignores abort.
-  first.resolve(devicePayload({ ram: { total_bytes: 16 * GiB, available_bytes: 1 * GiB } }));
-  await flush();
-  assert.equal(h.controller.getState().phase, 'error');
-  assert.equal(h.controller.getState().sample, null);
-
+  // Resolve the timed-out first fetch while request 2 is active, ignoring abort.
   await h.clock.advance(1000);
   assert.equal(h.calls.length, 2);
-  h.requests[1].resolve(devicePayload());
+  const second = h.requests[1];
+  const secondSignal = h.calls[1].signal;
+  assert.equal(h.calls[1].at, 6000);
+  assert.equal(secondSignal.aborted, false);
+  assert.equal(h.controller.getState().refreshing, true);
+  first.resolve(devicePayload({ ram: { total_bytes: 16 * GiB, available_bytes: 1 * GiB } }));
   await flush();
-  assert.equal(h.controller.getState().phase, 'live');
+  const afterLate = h.controller.getState();
+  assert.equal(afterLate.phase, 'error');
+  assert.equal(afterLate.sample, null);
+  assert.equal(afterLate.refreshing, true);
+  assert.equal(secondSignal.aborted, false);
+  assert.equal(monitorView(afterLate).stateLabel, 'Telemetry unavailable');
+
+  // Request 2 still owns the active slot and its fresh success becomes live.
+  second.resolve(devicePayload());
+  await flush();
+  const recovered = h.controller.getState();
+  assert.equal(recovered.phase, 'live');
+  assert.equal(recovered.refreshing, false);
+  assert.equal(recovered.sample.ram.remainingPct, 50);
+  assert.equal(monitorView(recovered).warnings.length, 0);
   h.controller.stop();
+  assert.equal(h.clock.pending(), 0);
 });
 
 await check('invalid telemetry responses fail quietly without wiping the last good sample', async () => {
@@ -399,23 +414,28 @@ await check('hiding pauses and aborts, showing resumes immediately, and stop ign
   const liveSample = h.controller.getState().sample;
 
   h.controller.setVisible(false);
-  assert.equal(monitorView(h.controller.getState()).stateLabel, 'Live');
+  assert.equal(h.controller.getState().phase, 'stale');
+  assert.equal(monitorView(h.controller.getState()).stateLabel, 'Stale');
   await h.clock.advance(20000);
   assert.equal(h.calls.length, 1);
 
   h.controller.setVisible(true);
   assert.equal(h.calls.length, 2);
   assert.equal(h.calls[1].at, 21000);
+  assert.equal(h.controller.getState().phase, 'stale');
+  assert.equal(h.controller.getState().refreshing, true);
   const resumed = h.requests[1];
   const resumedSignal = h.calls[1].signal;
   h.controller.setVisible(false);
   assert.equal(resumedSignal.aborted, true);
-  assert.equal(h.controller.getState().phase, 'live');
+  assert.equal(h.controller.getState().phase, 'stale');
   assert.equal(h.controller.getState().sample, liveSample);
   assert.equal(h.controller.getState().refreshing, false);
+  assert.equal(monitorView(h.controller.getState()).warnings.length, 0);
   resumed.resolve(devicePayload({ ram: { total_bytes: 16 * GiB, available_bytes: 1 * GiB } }));
   await flush();
   assert.equal(h.controller.getState().sample, liveSample);
+  assert.equal(monitorView(h.controller.getState()).warnings.length, 0);
 
   h.controller.setVisible(true);
   assert.equal(h.calls.length, 3);
@@ -429,6 +449,75 @@ await check('hiding pauses and aborts, showing resumes immediately, and stop ign
   sample.resolve(devicePayload({ ram: { total_bytes: 16 * GiB, available_bytes: 1 * GiB } }));
   await flush();
   assert.equal(h.controller.getState().sample, liveSample);
+  assert.equal(monitorView(h.controller.getState()).warnings.length, 0);
+});
+
+await check('visibility hide marks retained sample stale, suppresses warnings, and pending resume waits for fresh success', async () => {
+  const h = controllerHarness();
+  h.controller.start();
+  const criticalPayload = devicePayload({
+    ram: { total_bytes: 16 * GiB, available_bytes: 0 },
+    vram: { available: true, name: 'Synthetic RTX 4090', total_bytes: 24 * GiB, free_bytes: 0, detail: '' },
+  });
+  h.requests[0].resolve(criticalPayload);
+  await flush();
+  const live = h.controller.getState();
+  assert.equal(live.phase, 'live');
+  assert.equal(monitorView(live).warnings.length, 2);
+  const liveSample = live.sample;
+
+  const seen = [];
+  h.controller.subscribe(state => seen.push(monitorWarnings(state).length));
+  h.controller.setVisible(false);
+  assert.deepEqual(seen, [0]);
+  const hidden = h.controller.getState();
+  assert.equal(hidden.phase, 'stale');
+  assert.equal(hidden.sample, liveSample);
+  assert.equal(hidden.hasLiveSample, true);
+  assert.equal(hidden.refreshing, false);
+  const hiddenView = monitorView(hidden);
+  assert.equal(hiddenView.stateLabel, 'Stale');
+  assert.equal(hiddenView.stale, true);
+  assert.equal(hiddenView.warnings.length, 0);
+  assert.equal(hiddenView.ram.warning, null);
+  assert.equal(hiddenView.vram.warning, null);
+  assert.equal(h.clock.pending(), 0);
+  await h.clock.advance(20000);
+  assert.equal(h.calls.length, 1);
+
+  // Resuming shows the retained sample as stale while the fresh request is pending.
+  h.controller.setVisible(true);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].at, 21000);
+  const pending = h.controller.getState();
+  assert.equal(pending.phase, 'stale');
+  assert.equal(pending.refreshing, true);
+  assert.equal(pending.sample, liveSample);
+  assert.equal(monitorView(pending).stateLabel, 'Stale');
+  assert.equal(monitorView(pending).warnings.length, 0);
+  assert.equal(h.clock.pending(), 2);
+  await h.clock.advance(DEVICE_REQUEST_TIMEOUT_MS - 1);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.controller.getState().refreshing, true);
+
+  // Only a fresh success leaves pending/stale and restores live warnings.
+  h.requests[1].resolve(devicePayload());
+  await flush();
+  const recovered = h.controller.getState();
+  assert.equal(recovered.phase, 'live');
+  assert.equal(recovered.refreshing, false);
+  assert.notEqual(recovered.sample, liveSample);
+  assert.equal(recovered.sample.ram.remainingPct, 50);
+  assert.equal(monitorView(recovered).stateLabel, 'Live');
+  assert.equal(monitorView(recovered).stale, false);
+  assert.equal(monitorView(recovered).warnings.length, 0);
+
+  h.controller.refresh();
+  h.requests[2].resolve(criticalPayload);
+  await flush();
+  assert.equal(monitorView(h.controller.getState()).warnings.length, 2);
+  h.controller.stop();
+  assert.equal(h.clock.pending(), 0);
 });
 
 await check('controller starts hidden without sampling and resumes on visible', async () => {
