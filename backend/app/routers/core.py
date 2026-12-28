@@ -1,6 +1,7 @@
-import hashlib
 import os
 import re
+import stat
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,11 @@ from app.hub import (
     validate_repo_id,
 )
 from app.memory_estimate_api import MemoryEstimateRequestError, estimate_discovered_model
+from app.model_integrity import file_signature, hash_model_file
 from app.resources import (
     DeviceStatusCache,
     device_status,
+    disk_free_bytes,
     llama_server_status,
     managed_models_dir,
     vram_status,
@@ -371,16 +374,45 @@ def create_core_router(store: Store) -> APIRouter:
     def list_models() -> list[dict[str, Any]]:
         device = device_status()
         models = store.list_models()
+        checksums = store.model_checksums()
+        roots = []
+        for root in model_file_roots():
+            try:
+                roots.append(Path(root).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
         for model in models:
-            path = Path(str(model["path"]))
-            model["exists"] = path.exists()
+            path = Path(model["path"])
+            model.update(exists=False, inventory_status="unavailable", current_size_bytes=None,
+                         sha256=None, duplicate_count=0, fit="unknown")
+            try:
+                # HF snapshot entries may be links to blobs inside the cache.
+                resolved = path.resolve()
+                if not any(resolved.is_relative_to(root) for root in roots):
+                    continue
+                info = resolved.lstat()
+            except FileNotFoundError:
+                model["inventory_status"] = "missing"
+                continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            model.update(exists=True, current_size_bytes=info.st_size)
+            if info.st_size != model["size_bytes"] or info.st_mtime != model["modified_at"]:
+                model["inventory_status"] = "changed"
+                continue
+            model["inventory_status"] = "present"
+            cached = checksums.get(str(resolved))
+            if cached and cached[1] == file_signature(info) and re.fullmatch(r"[0-9a-f]{64}", cached[0]):
+                model["sha256"] = cached[0]
             metadata = model.get("metadata") or {}
-            if is_split_gguf_name(path.name) or metadata.get("split.count", 1) != 1:
-                # First-shard size is only a fraction of the model; never report
-                # a fit verdict from it without aggregating verified shards.
-                model["fit"] = "unknown"
-            else:
-                model["fit"] = classify_fit(int(model.get("size_bytes") or 0), device)
+            if not is_split_gguf_name(path.name) and metadata.get("split.count", 1) == 1:
+                model["fit"] = classify_fit(info.st_size, device)
+        counts = Counter(row["sha256"] for row in models if row["sha256"])
+        for model in models:
+            if model["sha256"]:
+                model["duplicate_count"] = counts[model["sha256"]] - 1
         return models
 
     @router.post("/models/memory-estimate")
@@ -495,16 +527,17 @@ def create_core_router(store: Store) -> APIRouter:
     def verify_model(payload: VerifyModelRequest) -> dict[str, Any]:
         try:
             path = file_tools.ensure_within_roots(Path(payload.path), model_file_roots())
+        except (ValueError, OSError, RuntimeError) as error:
+            raise HTTPException(status_code=400, detail="Invalid model path or outside configured roots") from error
+        try:
+            value, signature = hash_model_file(path)
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Model file not found") from error
         except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        if not path.is_file():
-            raise HTTPException(status_code=404, detail="Model file not found")
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        value = digest.hexdigest()
-        store.set_checksum(str(path), "sha256", value)
+            raise HTTPException(status_code=409, detail="Model changed or is not a regular file. Refresh and retry.") from error
+        except OSError as error:
+            raise HTTPException(status_code=400, detail="Cannot read model file") from error
+        store.set_checksum(str(path), "sha256", value, file_signature=signature)
         return {"path": str(path), "algorithm": "sha256", "sha256": value}
 
     def require_hf_opt_in() -> None:
@@ -567,16 +600,21 @@ def create_core_router(store: Store) -> APIRouter:
         return {"models": models}
 
     @router.get("/hub/repo/{repo_id:path}/variants")
-    def hub_variants(repo_id: str) -> dict[str, Any]:
+    def hub_variants(repo_id: str, request: Request) -> dict[str, Any]:
         require_hf_opt_in()
         try:
             validate_repo_id(repo_id)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         try:
-            return fetch_repo_variants(repo_id)
+            result = fetch_repo_variants(repo_id)
         except RuntimeError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
+        try:
+            free = disk_free_bytes(managed_models_dir(request.app.state.database_path))
+        except OSError:
+            free = None
+        return {**result, "managed_free_bytes": free}
 
     @router.post("/hub/download")
     def hub_download(payload: HubDownloadRequest, request: Request) -> dict[str, Any]:

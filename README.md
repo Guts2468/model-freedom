@@ -24,6 +24,8 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Agent runs**: Hard tool budgets, truthful termination, cancellation, and persisted run/event traces
 - **Profiles**: Custom assistant profiles (icon, name, description, system prompt, base model, sampling, adapters, default skills) with create/edit/duplicate/delete, plus serving profiles
 - **Thinking process**: Model reasoning (Qwen3 `reasoning_content`) streams into a collapsible Thinking block and is saved with the message
+- **Model library** supports search by path, name, architecture and quantization, status and format filters, sorting, logical size totals, and optional SHA-256 comparison.
+- **Download space** shows a snapshot of free disk space in the managed models folder. Use **Refresh space** to update the snapshot and variant sizes. A known shortage disables that download. Disk capacity and the separate RAM/VRAM fit hint measure different resources.
 - **Device monitor** shows available RAM and free VRAM for the first GPU reported by `nvidia-smi`. The app samples locally every five seconds while visible. Low means 15% or less remaining and critical means 5% or less. Stale readings suppress warnings. Refresh retries the reading without changing model settings.
 - **Context comparison** shows projected KV cache and remaining VRAM at half and quarter context when the estimate supports it. Use **Refresh estimate** to update the snapshot without loading a model.
 - **Memory advisory**: `POST /api/models/memory-estimate` projects model weights, KV cache, adapters, and runtime headroom from GGUF geometry and GPU stats (advisory only, never blocks loading; file size alone is never reported as a fit verdict)
@@ -101,6 +103,7 @@ npm run verify:rerun
 npm run verify:advisory
 npm run verify:device
 npm run verify:context
+npm run verify:library
 ```
 
 **Mounted UI (Playwright Chromium):** install the Python Playwright package and Chromium once, then run the loopback harness:
@@ -128,13 +131,15 @@ Result: 339 passed.
 | GET | /api/settings | Get app settings |
 | POST | /api/settings | Update settings |
 | POST | /api/scan | Scan configured roots for models |
-| GET | /api/models | List discovered models |
+| GET | /api/models | List indexed paths, current file status and size, cached SHA-256 and count of other matching paths |
 | GET | /api/device | Local RAM, VRAM and GPU snapshot shared for up to one second per app |
 | POST | /api/models/memory-estimate | Advisory memory estimate (weights + KV cache + runtime headroom) for a local GGUF model |
 | DELETE | /api/models | Remove model from index (does not delete file) |
 | DELETE | /api/models/file | Delete model file only when confirm=true |
+| GET | /api/hub/repo/{owner}/{repo}/variants | List GGUF variants and managed_free_bytes (nullable, opt-in) |
+| POST | /api/hub/download | Start a download with a fresh destination space check (opt-in) |
 | GET | /api/hub/search?query=... | Search Hugging Face Hub (opt-in) |
-| POST | /api/models/verify | Compute SHA256 for a model inside scan roots |
+| POST | /api/models/verify | Calculate and cache SHA-256 for a regular file inside model roots |
 | GET | /api/scan-roots | List scan roots |
 | POST | /api/scan-roots | Add a scan root |
 | GET | /api/profiles | List saved profiles |
@@ -190,3 +195,36 @@ Result: 339 passed.
 - Adapter inventory: `POST/GET/DELETE /api/adapters`. PEFT conversion always requires a local `--base` config directory.
 - Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.
+
+## Download safeguards
+
+Downloads write to a temporary file beside the destination. The full new file
+needs space even when replacing an existing model. The worker checks the actual
+destination against the declared length, or checks each chunk when the length
+is missing. Free space is a snapshot, not a reservation. If the OS cannot report
+it, the transfer can still proceed and filesystem errors surface in the job.
+
+An empty file or a mismatch with the declared length fails before replacement.
+Length checks cannot verify file contents or detect a truncated transfer that
+ends normally without a declared length. Cancellation accepted before publication
+preserves the previous file. Once replacement succeeds, cancellation cannot
+remove the new file.
+
+## Checking local models
+
+In **Models**, use **Refresh** to inspect indexed paths without scanning for
+new files or reading model contents. **Scan** discovers files, updates changed
+entries and removes missing entries from the index. Removing an index entry
+leaves the file on disk. The logical total counts each present path separately.
+It excludes changed, missing and unavailable records. Links to the same file
+can count more than once, so the total cannot predict space recovered by deletion.
+
+Choose **Calculate SHA-256** to read a model in 1 MiB chunks. Large files may
+take time. Paste a 64-character digest from a trusted source to compare locally.
+Equality alone does not establish who published the model or whether it is safe.
+
+The library only shows a stored digest when the file identity, size and
+nanosecond modification and change timestamps still match. Older checksums
+without this metadata need a fresh calculation. Matching paths share a current
+digest and may refer to the same physical file. Metadata checks can miss
+changes on some filesystems. Recalculate for an independent content check.

@@ -11,7 +11,7 @@ from typing import Any, Callable
 import httpx
 
 from app.discovery import parse_quantization_from_name
-from app.resources import device_status
+from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
@@ -116,10 +116,17 @@ def fetch_repo_variants(repo_id: str, getter: Callable[..., Any] | None = None) 
     }
 
 
+def _require_disk_space(directory: Path, needed: int) -> None:
+    free = disk_free_bytes(directory)
+    if free is not None and free < needed:
+        raise RuntimeError(f"Insufficient disk space: need {needed} bytes, {free} available")
+
+
 class DownloadManager:
     def __init__(self) -> None:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._indexing: set[str] = set()
 
     def snapshot(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -140,45 +147,54 @@ class DownloadManager:
             for existing in self._jobs.values():
                 if existing.get("path") == resolved_target and existing.get("status") in {"queued", "running"}:
                     raise RuntimeError("A download for this file is already running")
-        job_id = uuid.uuid4().hex
-        job = {
-            "job_id": job_id,
-            "status": "queued",
-            "repo_id": repo_id,
-            "filename": filename,
-            "path": str(target),
-            "bytes_downloaded": 0,
-            "total_bytes": None,
-            "error": None,
-            "cancel_requested": False,
-        }
-        with self._lock:
+            job_id = uuid.uuid4().hex
+            job = {
+                "job_id": job_id,
+                "status": "queued",
+                "repo_id": repo_id,
+                "filename": filename,
+                "path": str(target),
+                "bytes_downloaded": 0,
+                "total_bytes": None,
+                "error": None,
+                "cancel_requested": False,
+            }
             self._jobs[job_id] = job
         thread = threading.Thread(
             target=self._run,
             args=(job_id, repo_id, filename, target, stream_factory, on_complete),
             daemon=True,
         )
-        thread.start()
-        return self.snapshot(job_id) or job
+        initial = dict(job)
+        try:
+            thread.start()
+        except RuntimeError:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+            raise
+        return initial
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return None
-            if job["status"] in {"complete", "error", "cancelled"}:
+            if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
                 return dict(job)
             job["cancel_requested"] = True
             job["status"] = "cancelled"
             return dict(job)
 
-    def _update(self, job_id: str, **fields: Any) -> None:
+    def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
-                return
-            job.update(fields)
+            return job is None or bool(job.get("cancel_requested")) or job.get("status") == "cancelled"
+
+    def _progress(self, job_id: str, **fields: int | None) -> None:
+        with self._lock:
+            job = self._jobs[job_id]
+            if job["status"] == "running":
+                job.update(fields)
 
     def _run(
         self,
@@ -190,67 +206,88 @@ class DownloadManager:
         on_complete: Callable[[Path], None] | None,
     ) -> None:
         part = target.with_name(f"{target.name}.{job_id}.part")
-        self._update(job_id, status="running")
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            if job.get("cancel_requested") or job.get("status") == "cancelled":
+                return
+            job["status"] = "running"
         opener = stream_factory or httpx.stream
         url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
         written = 0
         total_bytes = None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with opener("GET", url, follow_redirects=True, timeout=60.0) as response:
+            with opener(
+                "GET",
+                url,
+                follow_redirects=True,
+                timeout=60.0,
+                headers={"Accept-Encoding": "identity"},
+            ) as response:
                 status_code = getattr(response, "status_code", 0)
                 if status_code != 200:
                     raise RuntimeError("Hugging Face download failed")
-                headers = getattr(response, "headers", {}) or {}
-                total = headers.get("content-length") or headers.get("Content-Length")
-                total_bytes = int(total) if total and str(total).isdigit() else None
+                headers = httpx.Headers(getattr(response, "headers", {}) or {})
+                if headers.get("content-encoding", "identity").lower() != "identity":
+                    raise RuntimeError("Unexpected download encoding")
+                length = headers.get("content-length")
+                if length is not None:
+                    if not re.fullmatch(r"[0-9]+", length.strip()):
+                        raise RuntimeError("Malformed Content-Length header")
+                    total_bytes = int(length)
+                if total_bytes == 0:
+                    raise RuntimeError("Downloaded file was empty")
                 if total_bytes is not None and total_bytes > MAX_DOWNLOAD_BYTES:
                     raise RuntimeError("Download exceeds the maximum allowed size")
-                self._update(job_id, total_bytes=total_bytes)
+                if total_bytes is not None:
+                    _require_disk_space(target.parent, total_bytes)
+                self._progress(job_id, total_bytes=total_bytes)
+                if self._is_cancelled(job_id):
+                    raise InterruptedError("cancelled")
                 with part.open("wb") as handle:
                     for chunk in response.iter_bytes(chunk_size=1024 * 1024):
-                        snapshot = self.snapshot(job_id) or {}
-                        if snapshot.get("cancel_requested"):
+                        if self._is_cancelled(job_id):
                             raise InterruptedError("cancelled")
-                        written += handle.write(chunk)
-                        if written > MAX_DOWNLOAD_BYTES:
+                        chunk_len = len(chunk)
+                        if chunk_len == 0:
+                            continue
+                        if written + chunk_len > MAX_DOWNLOAD_BYTES:
                             raise RuntimeError("Download exceeds the maximum allowed size")
-                        self._update(job_id, bytes_downloaded=written, status="running")
-            snapshot = self.snapshot(job_id) or {}
-            if snapshot.get("cancel_requested"):
+                        if total_bytes is not None and written + chunk_len > total_bytes:
+                            raise RuntimeError("Download size does not match Content-Length")
+                        if total_bytes is None:
+                            _require_disk_space(target.parent, chunk_len)
+                        handle.write(chunk)
+                        written += chunk_len
+                        self._progress(job_id, bytes_downloaded=written)
+            if self._is_cancelled(job_id):
                 raise InterruptedError("cancelled")
             if written <= 0:
                 raise RuntimeError("Downloaded file was empty")
-            snapshot = self.snapshot(job_id) or {}
-            if snapshot.get("cancel_requested"):
-                raise InterruptedError("cancelled")
-            part.replace(target)
-            snapshot = self.snapshot(job_id) or {}
-            if snapshot.get("cancel_requested"):
-                if target.exists():
-                    target.unlink()
-                raise InterruptedError("cancelled")
+            if total_bytes is not None and written != total_bytes:
+                raise RuntimeError("Download size does not match Content-Length")
+            # Cancellation and replacement have one decision point. Keep the
+            # destination reserved while indexing, without locking out other jobs.
+            with self._lock:
+                job = self._jobs[job_id]
+                if job["cancel_requested"]:
+                    raise InterruptedError("cancelled")
+                part.replace(target)
+                self._indexing.add(job_id)
             if on_complete is not None:
                 on_complete(target)
-            current = self.snapshot(job_id) or {}
-            if current.get("status") == "cancelled" or current.get("cancel_requested"):
-                raise InterruptedError("cancelled")
-            self._update(
-                job_id,
-                status="complete",
-                bytes_downloaded=written,
-                total_bytes=total_bytes or written,
-                path=str(target),
-            )
-        except InterruptedError:
-            if part.exists():
-                part.unlink()
-            self._update(job_id, status="cancelled", error=None, bytes_downloaded=written)
-        except Exception as error:  # noqa: BLE001 - job status must capture any failure
-            if part.exists():
-                part.unlink()
-            current = self.snapshot(job_id) or {}
-            if current.get("cancel_requested"):
-                self._update(job_id, status="cancelled", error=None)
-            else:
-                self._update(job_id, status="error", error=str(error), bytes_downloaded=written)
+            with self._lock:
+                self._indexing.discard(job_id)
+                job.update(status="complete", bytes_downloaded=written, total_bytes=written)
+        except Exception as error:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError as cleanup:
+                error = RuntimeError(f"{error}. Partial file cleanup failed: {cleanup}")
+            with self._lock:
+                self._indexing.discard(job_id)
+                job = self._jobs[job_id]
+                if not job["cancel_requested"]:
+                    job.update(status="error", error=str(error), bytes_downloaded=written)

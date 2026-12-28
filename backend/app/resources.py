@@ -424,6 +424,15 @@ class DeviceStatusCache:
             return copy.deepcopy(sample)
 
 
+def disk_free_bytes(directory: Path) -> int | None:
+    """Read available space on the destination filesystem without reserving it."""
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError:
+        return None
+    return free if free >= 0 else None
+
+
 def managed_models_dir(database_path: str | Path | None = None) -> Path:
     if database_path is not None:
         root = Path(database_path).expanduser().resolve().parent

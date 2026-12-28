@@ -112,6 +112,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/hub/recommended":
+            return self._send(200, {"models": [{"repo_id": "org/test", "display_name": "Test model"}]})
+        if path == "/api/hub/repo/org/test/variants":
+            with LOCK:
+                free = STATE.get("disk_free", 2**30)
+            if free == "error":
+                return self._send(503, {"detail": "Synthetic space refresh failed"})
+            return self._send(200, {
+                "repo_id": "org/test", "managed_free_bytes": free,
+                "variants": [{"filename": f"test-{size}.gguf", "size_bytes": size * 2**30,
+                              "fit": "unknown", "quantization": f"Q{size}"} for size in (1, 2, 0)],
+            })
         if path == "/api/device":
             with LOCK:
                 mode = STATE.get("device", "normal")
@@ -178,6 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         if path == "/__harness/config":
             with LOCK:
+                if "disk_free" in body:
+                    STATE["disk_free"] = body["disk_free"]
                 if "estimate_mode" in body:
                     STATE["estimate_mode"] = body["estimate_mode"]
                 if "device" in body:
@@ -685,6 +699,128 @@ def run_checks(app_url):
             f"harness={harness}",
         )
 
+        hub_requests = []
+        page.on("request", lambda req: hub_requests.append(req.url) if "/api/hub/" in req.url else None)
+        page.locator(".nav-item").filter(has_text="Model hub").click()
+        hub = page.locator(".model-hub")
+        opt_in = hub.get_by_role("button", name="Enable Hugging Face access")
+        if opt_in.is_visible():
+            opt_in.click()
+            opt_in.wait_for(state="hidden", timeout=3000)
+        hub.get_by_role("button", name="Test model").click()
+        refresh_space = hub.get_by_role("button", name="Refresh space")
+        refresh_space.wait_for(timeout=3000)
+
+        def download_button(size):
+            return hub.locator(".variant-row").filter(has_text=f"test-{size}.gguf").get_by_role("button")
+
+        report("Hub distinguishes exact fit, shortage and missing size",
+               download_button(1).is_enabled() and download_button(2).is_disabled()
+               and download_button(0).is_enabled(), hub.inner_text()[:500])
+        page.set_viewport_size({"width": 390, "height": 720})
+        report("Hub disk guidance fits narrow rows", hub.locator(".variant-row").evaluate_all(
+            "rows => rows.every(row => row.scrollWidth <= row.clientWidth + 1)"), "390px viewport")
+        page.set_viewport_size({"width": 1280, "height": 800})
+        for free, blocked, label in [(0, True, "0 B free"), (None, False, "unknown"),
+                                     (3 * 2**30, False, "3.00 GiB free")]:
+            api("/__harness/config", {"disk_free": free})
+            with page.expect_response("**/api/hub/repo/org/test/variants") as response:
+                refresh_space.click()
+            response.value.finished()
+            hub.locator(".hub-space-value").filter(has_text=label).wait_for(timeout=3000)
+            page.wait_for_function("""blocked => {
+                const buttons = [...document.querySelectorAll('.variant-row button')];
+                return buttons.length === 3 && buttons.slice(0, 2).every(b => b.disabled === blocked)
+                    && !buttons[2].disabled;
+            }""", arg=blocked, timeout=3000)
+            report(f"Hub refresh with {free} free bytes", download_button(2).is_disabled() == blocked,
+                   hub.inner_text()[:450])
+        api("/__harness/config", {"disk_free": "error"})
+        refresh_space.click()
+        hub.get_by_text("Synthetic space refresh failed", exact=False).first.wait_for(timeout=3000)
+        report("failed refresh removes previous disk projection",
+               hub.locator(".hub-space-value").inner_text() == "unknown"
+               and not hub.locator(".variant-space.available").count(), "no stale balance")
+        report("Hub preview does not download or load",
+               all("/download" not in url for url in hub_requests)
+               and api("/__harness/state")["load_calls"] == harness["load_calls"], str(hub_requests))
+
+        page.close()
+        library = browser.new_page(viewport={"width": 1280, "height": 800})
+        calculations = []
+        digest = "ab" * 32
+        items = [
+            dict(MODEL, inventory_status="present", current_size_bytes=2**20,
+                 sha256=None, duplicate_count=0),
+            dict(MODEL, name="copy.gguf", path="/archive/copy.gguf", inventory_status="present",
+                 current_size_bytes=2**20, sha256=digest, duplicate_count=0),
+            dict(MODEL, name="missing.gguf", path="/archive/missing.gguf", exists=False,
+                 inventory_status="missing", current_size_bytes=None),
+            dict(MODEL, name="changed.safetensors", path="/archive/changed.safetensors",
+                 format="safetensors", inventory_status="changed", current_size_bytes=3 * 2**20),
+        ]
+
+        def calculate(route):
+            calculations.append(route.request.post_data_json)
+            items[0].update(sha256=digest, duplicate_count=1)
+            items[1].update(duplicate_count=1)
+            route.fulfill(json={"sha256": digest, "path": MODEL["path"], "algorithm": "sha256"})
+
+        library.route("**/api/models", lambda route: route.fulfill(json=items))
+        library.route("**/api/models/verify", calculate)
+        library.goto(app_url, wait_until="networkidle")
+        library.locator(".nav-item").filter(has_text="Models").click()
+        listing = library.locator(".model-list")
+        listing.wait_for(timeout=3000)
+        report("library listing does not hash automatically", not calculations, str(calculations))
+        cards = listing.locator(".model-card")
+        tiny = cards.filter(has_text="tiny.gguf")
+        search = listing.locator("#model-library-search")
+        search.fill("archive q4")
+        report("library search combines path and quantization", cards.count() == 3, str(cards.count()))
+        search.fill("")
+        status = listing.locator("#model-status-filter")
+        status.select_option("missing")
+        report("missing path cannot be selected or hashed", cards.count() == 1
+               and cards.locator(".model-select-button").is_disabled()
+               and cards.get_by_role("button", name="Calculate SHA-256").is_disabled(), cards.inner_text()[:120])
+        status.select_option("all")
+        listing.locator("#model-format-filter").select_option("safetensors")
+        report("format filter isolates changed file", cards.count() == 1
+               and cards.locator(".model-select-button").is_disabled(), cards.inner_text()[:100])
+        listing.locator("#model-format-filter").select_option("all")
+        expected = tiny.locator("input")
+        expected.fill("0" * 64)
+        tiny.get_by_role("button", name="Calculate SHA-256").click()
+        tiny.locator(".model-digest-comparison.mismatch").wait_for(timeout=3000)
+        expected.fill(digest.upper())
+        tiny.locator(".model-digest-comparison.match").wait_for(timeout=3000)
+        report("digest comparison stays local and recognizes identical paths",
+               calculations == [{"path": MODEL["path"]}]
+               and tiny.locator(".model-duplicate-badge").inner_text().endswith("1"),
+               str(calculations))
+        library.set_viewport_size({"width": 390, "height": 720})
+        report("checksum card fits narrow layout", tiny.evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= 391"),
+            str(tiny.bounding_box()))
+        library.set_viewport_size({"width": 1280, "height": 800})
+        items[0].update(inventory_status="changed", current_size_bytes=123, sha256=None, duplicate_count=0)
+        items[1].update(duplicate_count=0)
+        listing.get_by_role("button", name="Refresh", exact=True).click()
+        listing.locator('.model-card[data-status="changed"]').filter(has_text="tiny.gguf").wait_for(timeout=3000)
+        report("refresh invalidates replaced file digest", not tiny.locator(".model-digest-value").count()
+               and not tiny.locator(".model-digest-comparison.match").count(), tiny.inner_text()[:140])
+        report("library inspection never loads a model",
+               api("/__harness/state")["load_calls"] == harness["load_calls"], str(calculations))
+        library.route("**/api/models", lambda route: route.fulfill(
+            status=503, json={"detail": "Inventory unavailable"}), times=1)
+        listing.get_by_role("button", name="Refresh", exact=True).click()
+        listing.get_by_role("alert").wait_for(timeout=3000)
+        report("library refresh reports a failed request",
+               "Inventory unavailable" in listing.get_by_role("alert").inner_text(),
+               listing.get_by_role("alert").inner_text())
+        listing.get_by_role("button", name="Refresh", exact=True).click()
+        listing.get_by_role("alert").wait_for(state="hidden", timeout=3000)
         browser.close()
 
     failed = sum(1 for ok in results if not ok)
