@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.model_integrity import current_signature
+
 
 class TranscriptConflictError(RuntimeError):
     """The chat transcript changed since a rerun captured its version."""
@@ -319,6 +321,21 @@ class Store:
                     json.dumps(record.get("metadata", {})),
                 ),
             )
+            # Rediscovery accepts the new inventory version, never the old digest.
+            resolved = str(Path(record["path"]).resolve())
+            cached = connection.execute(
+                "SELECT file_signature FROM checksums WHERE path=? AND algorithm='sha256'",
+                (resolved,),
+            ).fetchone()
+            if cached and cached[0]:
+                try:
+                    signature = current_signature(Path(resolved))
+                except (OSError, ValueError):
+                    return
+                if signature != cached[0]:
+                    connection.execute(
+                        "DELETE FROM checksums WHERE path=? AND algorithm='sha256'", (resolved,)
+                    )
 
     def list_models(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1376,8 +1393,14 @@ class Store:
         algorithm: str,
         value: str,
         file_signature: str | None = None,
+        *, require_current: bool = False,
     ) -> None:
         with self._connect() as connection:
+            if require_current:
+                # Serialize only publication, never the expensive file read.
+                connection.execute("BEGIN IMMEDIATE")
+                if current_signature(Path(path)) != file_signature:
+                    raise ValueError("Checksum calculation superseded")
             connection.execute(
                 """
                 INSERT INTO checksums (path, algorithm, value, file_signature)

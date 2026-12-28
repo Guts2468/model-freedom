@@ -201,7 +201,9 @@ Result: 339 passed.
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual
 destination against the declared length, or checks each chunk when the length
-is missing. Free space is a snapshot, not a reservation. If the OS cannot report
+is missing. Concurrent downloads in the same app account for each other's
+unwritten bytes on the same filesystem. This cannot reserve space against
+other processes or other app instances. If the OS cannot report
 it, the transfer can still proceed and filesystem errors surface in the job.
 
 An empty file or a mismatch with the declared length fails before replacement.

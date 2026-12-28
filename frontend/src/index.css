@@ -163,6 +163,7 @@ button.secondary:hover:not(:disabled) {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  container-type: inline-size;
 }
 
 .model-list-header {
@@ -344,10 +345,6 @@ button.secondary:hover:not(:disabled) {
   border-radius: 8px;
   background: var(--bg-primary);
   transition: border-color 0.2s ease, background 0.2s ease;
-}
-
-.model-card.status-present {
-  cursor: pointer;
 }
 
 .model-card:hover {
@@ -657,6 +654,16 @@ button.secondary:hover:not(:disabled) {
   margin-bottom: 8px;
 }
 
+@container (max-width: 720px) {
+  .model-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .model-control-search {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (max-width: 900px) {
   .model-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -674,6 +681,10 @@ button.secondary:hover:not(:disabled) {
 
   .model-list-header {
     flex-direction: column;
+  }
+
+  .model-list-heading {
+    flex-basis: auto;
   }
 
   .scan-controls {

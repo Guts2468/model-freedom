@@ -402,8 +402,11 @@ def create_core_router(store: Store) -> APIRouter:
             if info.st_size != model["size_bytes"] or info.st_mtime != model["modified_at"]:
                 model["inventory_status"] = "changed"
                 continue
-            model["inventory_status"] = "present"
             cached = checksums.get(str(resolved))
+            if cached and cached[1] and cached[1] != file_signature(info):
+                model["inventory_status"] = "changed"
+                continue
+            model["inventory_status"] = "present"
             if cached and cached[1] == file_signature(info) and re.fullmatch(r"[0-9a-f]{64}", cached[0]):
                 model["sha256"] = cached[0]
             metadata = model.get("metadata") or {}
@@ -537,7 +540,10 @@ def create_core_router(store: Store) -> APIRouter:
             raise HTTPException(status_code=409, detail="Model changed or is not a regular file. Refresh and retry.") from error
         except OSError as error:
             raise HTTPException(status_code=400, detail="Cannot read model file") from error
-        store.set_checksum(str(path), "sha256", value, file_signature=signature)
+        try:
+            store.set_checksum(str(path), "sha256", value, file_signature=signature, require_current=True)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=409, detail="Model changed before checksum save. Refresh and retry.") from error
         return {"path": str(path), "algorithm": "sha256", "sha256": value}
 
     def require_hf_opt_in() -> None:

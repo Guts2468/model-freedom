@@ -75,12 +75,18 @@ export function getLogicalSizeSummary(models: ModelRecord[]): LogicalSizeSummary
 
 export const formatByteSize = formatBinaryBytes;
 
-/** Size shown on a card and used for size sorting; unknown values sort as zero. */
-export function getDisplaySizeBytes(model: ModelRecord): number {
+/** Size shown on a card and used for size sorting; explicit null is unknown and never falls back. */
+export function getDisplaySizeBytes(model: ModelRecord): number | null {
+  if (model.current_size_bytes === null) {
+    return null;
+  }
   if (isNonNegativeFinite(model.current_size_bytes)) {
     return model.current_size_bytes;
   }
-  return isNonNegativeFinite(model.size_bytes) ? model.size_bytes : 0;
+  if (model.current_size_bytes === undefined && isNonNegativeFinite(model.size_bytes)) {
+    return model.size_bytes;
+  }
+  return null;
 }
 
 export function getDuplicateCount(model: ModelRecord): number | null {
@@ -172,7 +178,17 @@ export function filterAndSortModels(models: ModelRecord[], options: ModelLibrary
   return [...filtered].sort((a, b) => {
     let primary = 0;
     if (options.sortBy === 'size') {
-      primary = getDisplaySizeBytes(a) - getDisplaySizeBytes(b);
+      const aSize = getDisplaySizeBytes(a);
+      const bSize = getDisplaySizeBytes(b);
+      if (aSize === null && bSize !== null) {
+        return 1;
+      }
+      if (aSize !== null && bSize === null) {
+        return -1;
+      }
+      if (aSize !== null && bSize !== null) {
+        primary = aSize - bSize;
+      }
     } else if (options.sortBy === 'date') {
       const aTime = Number.isFinite(a.modified_at) ? a.modified_at : 0;
       const bTime = Number.isFinite(b.modified_at) ? b.modified_at : 0;

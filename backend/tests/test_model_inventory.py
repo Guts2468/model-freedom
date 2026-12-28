@@ -57,6 +57,9 @@ def test_matching_paths_require_current_checksums(library, monkeypatch):
     replacement.replace(b)
     rows = inventory(client)
     assert rows[b]["sha256"] is None and rows[a]["duplicate_count"] == 0
+    assert rows[b]["inventory_status"] == "changed" and rows[b]["fit"] == "unknown"
+    assert client.post("/api/models/register", json={"path": b}).status_code == 200
+    assert inventory(client)[b]["inventory_status"] == "present"
     assert verify(client, b).status_code == 200
     assert inventory(client)[c]["duplicate_count"] == 1
 
@@ -107,3 +110,44 @@ def test_changed_during_hash_is_conflict(library, monkeypatch):
     monkeypatch.setattr("app.routers.core.hash_model_file", changed)
     assert verify(client, key).status_code == 409
     assert client.app.state.store.get_checksum(key, "sha256") is None
+
+
+def test_swapped_parent_after_authorization_never_reads_outside(library, monkeypatch):
+    from app.routers import core
+    client, root = library
+    folder = root / "folder"
+    folder.mkdir()
+    path = folder / "model.gguf"
+    path.write_bytes(b"old")
+    outside = root.parent / "outside"
+    outside.mkdir()
+    (outside / path.name).write_bytes(b"external")
+    original = core.hash_model_file
+
+    def swap(authorized):
+        folder.rename(root / "former")
+        folder.symlink_to(outside, target_is_directory=True)
+        return original(authorized)
+
+    monkeypatch.setattr(core, "hash_model_file", swap)
+    assert verify(client, path).status_code in (400, 409)
+    assert client.app.state.store.get_checksum(str(path), "sha256") is None
+
+
+def test_superseded_verification_cannot_replace_newer_hash(library, monkeypatch):
+    from app.routers import core
+    client, root = library
+    path = root / "model.gguf"
+    key = register(client, path)
+    original = core.hash_model_file
+
+    def paused(authorized):
+        result = original(authorized)
+        monkeypatch.setattr(core, "hash_model_file", original)
+        register(client, path, b"new")
+        assert verify(client, path).status_code == 200
+        return result
+
+    monkeypatch.setattr(core, "hash_model_file", paused)
+    assert verify(client, path).status_code == 409
+    assert inventory(client)[key]["sha256"] == hashlib.sha256(b"new").hexdigest()

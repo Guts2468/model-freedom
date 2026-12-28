@@ -1,9 +1,10 @@
-import errno
+from contextlib import contextmanager
 import hashlib
 import os
 import stat
 from pathlib import Path
 
+_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -15,31 +16,56 @@ def file_signature(stat_result: os.stat_result) -> str:
     )
 
 
-def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
-    before = os.lstat(path)
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"model path is not a regular file: {path}")
-    before_signature = file_signature(before)
+@contextmanager
+def _parent(path: Path):
+    """Walk the already authorized canonical path without re-following links."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Expected an absolute canonical path")
+    if not _DIR_FD:
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError("Parent path changed")
+        yield None, path
+        return
 
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, flags)
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", None)}:
-            raise ValueError(f"model file changed before open: {path}") from exc
-        raise
+        for component in path.parts[1:-1]:
+            child = os.open(component, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent, path.name
+    finally:
+        os.close(parent)
 
+
+def current_signature(path: Path) -> str:
+    with _parent(path) as (parent, name):
+        info = os.lstat(name, dir_fd=parent)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Not a regular model file")
+        return file_signature(info)
+
+
+def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
+    with _parent(path) as (parent, name):
+        before = os.lstat(name, dir_fd=parent)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Not a regular model file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(name, flags, dir_fd=parent)
+        except OSError as error:
+            raise ValueError("Could not reopen model safely") from error
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError(f"model path is not a regular file: {path}")
-        if file_signature(opened) != before_signature:
-            raise ValueError(f"model file changed before open: {path}")
+        if not stat.S_ISREG(opened.st_mode) or file_signature(opened) != file_signature(before):
+            raise ValueError("Model changed before open")
+        return fd, opened
     except BaseException:
         os.close(fd)
         raise
-    return fd, opened
 
 
 def hash_model_file(path: Path) -> tuple[str, str]:
@@ -62,11 +88,11 @@ def hash_model_file(path: Path) -> tuple[str, str]:
             raise ValueError(f"model path is not a regular file: {path}")
         if total != opened.st_size or file_signature(final_fd) != opened_signature:
             raise ValueError(f"model file changed during read: {path}")
-        final_path = os.lstat(path)
-        if stat.S_ISLNK(final_path.st_mode) or not stat.S_ISREG(final_path.st_mode):
-            raise ValueError(f"model path is not a regular file: {path}")
-        if file_signature(final_path) != opened_signature:
-            raise ValueError(f"model file changed after read: {path}")
+        try:
+            if current_signature(path) != opened_signature:
+                raise ValueError("Model changed after read")
+        except OSError as error:
+            raise ValueError("Model disappeared after read") from error
     finally:
         os.close(fd)
 

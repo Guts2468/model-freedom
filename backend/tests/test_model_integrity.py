@@ -71,6 +71,7 @@ def test_hash_model_file_rejects_nonregular_and_symlink(tmp_path: Path) -> None:
         hash_model_file(tmp_path / "missing.gguf")
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO support required")
 def test_hash_model_file_rejects_fifo_without_blocking(tmp_path: Path) -> None:
     fifo = tmp_path / "pipe.gguf"
     os.mkfifo(fifo)
@@ -87,6 +88,8 @@ def test_hash_model_file_rejects_replacement_before_open(tmp_path: Path, monkeyp
     real_open = os.open
 
     def swapping_open(p: object, flags: int, *args: object, **kwargs: object) -> int:
+        if flags & getattr(os, "O_DIRECTORY", 0):
+            return real_open(p, flags, *args, **kwargs)
         os.replace(replacement, path)
         return real_open(p, flags, *args, **kwargs)
 
@@ -103,6 +106,8 @@ def test_hash_model_file_rejects_symlink_swap_before_open(tmp_path: Path, monkey
     real_open = os.open
 
     def symlink_swap_open(p: object, flags: int, *args: object, **kwargs: object) -> int:
+        if flags & getattr(os, "O_DIRECTORY", 0):
+            return real_open(p, flags, *args, **kwargs)
         os.unlink(path)
         os.symlink(target, path)
         return real_open(p, flags, *args, **kwargs)

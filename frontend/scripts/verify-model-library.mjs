@@ -39,6 +39,21 @@ check('sort uses current size, name and date without mutating source', () => {
   assert.deepEqual(names({ sortBy: 'date', direction: 'desc' }), ['B', 'C', 'A']);
   assert.equal(records[0].name, 'B');
 });
+check('explicit null size is unknown, absent falls back, and unknown sorts last both ways', () => {
+  const base = { format: 'gguf', modified_at: 3, metadata: {} };
+  const unknown = { ...base, name: 'Unknown', path: '/unknown.gguf', size_bytes: 10, current_size_bytes: null };
+  const fallback = { ...base, name: 'Fallback', path: '/fallback.gguf', size_bytes: 150, current_size_bytes: undefined };
+  const small = { ...base, name: 'Small', path: '/small.gguf', size_bytes: 999, current_size_bytes: 20 };
+  const large = { ...base, name: 'Large', path: '/large.gguf', size_bytes: 5, current_size_bytes: 100 };
+  const list = [unknown, large, fallback, small];
+  const bySize = direction => lib.filterAndSortModels(list, {
+    query: '', status: 'all', format: 'all', sortBy: 'size', direction,
+  }).map(row => row.name);
+  assert.equal(lib.getDisplaySizeBytes(unknown), null);
+  assert.equal(lib.getDisplaySizeBytes(fallback), 150);
+  assert.deepEqual(bySize('asc'), ['Small', 'Large', 'Fallback', 'Unknown']);
+  assert.deepEqual(bySize('desc'), ['Fallback', 'Large', 'Small', 'Unknown']);
+});
 check('digest comparisons require a complete expected value', () => {
   const hex = 'ab'.repeat(32);
   for (const [expected, actual, state] of [['', hex, 'empty'], ['xyz', hex, 'invalid'],

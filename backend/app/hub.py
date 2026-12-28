@@ -116,17 +116,43 @@ def fetch_repo_variants(repo_id: str, getter: Callable[..., Any] | None = None) 
     }
 
 
-def _require_disk_space(directory: Path, needed: int) -> None:
-    free = disk_free_bytes(directory)
-    if free is not None and free < needed:
-        raise RuntimeError(f"Insufficient disk space: need {needed} bytes, {free} available")
-
-
 class DownloadManager:
     def __init__(self) -> None:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._indexing: set[str] = set()
+        # job -> (filesystem, bytes promised but not yet written)
+        self._reservations: dict[str, tuple[int, int]] = {}
+        self._writing: set[str] = set()
+
+    def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
+        dev = directory.stat().st_dev
+        with self._lock:
+            if self._jobs[job_id]["cancel_requested"]:
+                raise InterruptedError("cancelled")
+            free = disk_free_bytes(directory)
+            reserved = sum(n for device, n in self._reservations.values() if device == dev)
+            if free is not None and free - reserved < needed:
+                raise RuntimeError(
+                    f"Insufficient disk space: need {needed} bytes, {max(0, free - reserved)} available"
+                )
+            self._reservations[job_id] = (dev, needed)
+
+    def _write_chunk(self, job_id: str, handle: Any, chunk: bytes) -> None:
+        with self._lock:
+            if self._jobs[job_id]["cancel_requested"]:
+                raise InterruptedError("cancelled")
+            self._writing.add(job_id)
+        # Keep credit until the bytes leave the Python buffer. Never hold the
+        # manager lock during file writes. The error path releases on failure.
+        handle.write(chunk)
+        handle.flush()
+        with self._lock:
+            self._writing.remove(job_id)
+            dev, remaining = self._reservations[job_id]
+            if self._jobs[job_id]["cancel_requested"]:
+                raise InterruptedError("cancelled")
+            self._reservations[job_id] = (dev, remaining - len(chunk))
 
     def snapshot(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -181,6 +207,8 @@ class DownloadManager:
                 return None
             if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
                 return dict(job)
+            if job_id not in self._writing:
+                self._reservations.pop(job_id, None)
             job["cancel_requested"] = True
             job["status"] = "cancelled"
             return dict(job)
@@ -242,7 +270,7 @@ class DownloadManager:
                 if total_bytes is not None and total_bytes > MAX_DOWNLOAD_BYTES:
                     raise RuntimeError("Download exceeds the maximum allowed size")
                 if total_bytes is not None:
-                    _require_disk_space(target.parent, total_bytes)
+                    self._reserve(job_id, target.parent, total_bytes)
                 self._progress(job_id, total_bytes=total_bytes)
                 if self._is_cancelled(job_id):
                     raise InterruptedError("cancelled")
@@ -258,8 +286,8 @@ class DownloadManager:
                         if total_bytes is not None and written + chunk_len > total_bytes:
                             raise RuntimeError("Download size does not match Content-Length")
                         if total_bytes is None:
-                            _require_disk_space(target.parent, chunk_len)
-                        handle.write(chunk)
+                            self._reserve(job_id, target.parent, chunk_len)
+                        self._write_chunk(job_id, handle, chunk)
                         written += chunk_len
                         self._progress(job_id, bytes_downloaded=written)
             if self._is_cancelled(job_id):
@@ -280,6 +308,8 @@ class DownloadManager:
                 on_complete(target)
             with self._lock:
                 self._indexing.discard(job_id)
+                self._writing.discard(job_id)
+                self._reservations.pop(job_id, None)
                 job.update(status="complete", bytes_downloaded=written, total_bytes=written)
         except Exception as error:
             try:
@@ -287,6 +317,8 @@ class DownloadManager:
             except OSError as cleanup:
                 error = RuntimeError(f"{error}. Partial file cleanup failed: {cleanup}")
             with self._lock:
+                self._writing.discard(job_id)
+                self._reservations.pop(job_id, None)
                 self._indexing.discard(job_id)
                 job = self._jobs[job_id]
                 if not job["cancel_requested"]:

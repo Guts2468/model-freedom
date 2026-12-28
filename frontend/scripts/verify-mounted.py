@@ -710,6 +710,7 @@ def run_checks(app_url):
         hub.get_by_role("button", name="Test model").click()
         refresh_space = hub.get_by_role("button", name="Refresh space")
         refresh_space.wait_for(timeout=3000)
+        hub.locator(".variant-row").nth(2).wait_for(timeout=3000)
 
         def download_button(size):
             return hub.locator(".variant-row").filter(has_text=f"test-{size}.gguf").get_by_role("button")
@@ -776,6 +777,13 @@ def run_checks(app_url):
         cards = listing.locator(".model-card")
         tiny = cards.filter(has_text="tiny.gguf")
         search = listing.locator("#model-library-search")
+        library.set_viewport_size({"width": 1000, "height": 800})
+        library.evaluate("""document.querySelector('[style*="--sidebar-width"]').style.setProperty(
+            '--sidebar-width', '460px')""")
+        controls = listing.locator(".model-controls")
+        report("filters fit beside expanded sidebar", controls.evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1"), str(controls.bounding_box()))
+        library.set_viewport_size({"width": 1280, "height": 800})
         search.fill("archive q4")
         report("library search combines path and quantization", cards.count() == 3, str(cards.count()))
         search.fill("")
@@ -800,10 +808,23 @@ def run_checks(app_url):
                and tiny.locator(".model-duplicate-badge").inner_text().endswith("1"),
                str(calculations))
         library.set_viewport_size({"width": 390, "height": 720})
+        heading = listing.locator(".model-list-heading")
+        report("mobile heading shrinks to content", heading.evaluate(
+            "el => getComputedStyle(el).flexBasis !== '260px'"), str(heading.bounding_box()))
         report("checksum card fits narrow layout", tiny.evaluate(
             "el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= 391"),
             str(tiny.bounding_box()))
         library.set_viewport_size({"width": 1280, "height": 800})
+        library.route("**/api/models", lambda route: route.fulfill(
+            status=503, json={"detail": "Recheck unavailable"}), times=1)
+        digest = "cd" * 32
+        tiny.get_by_role("button", name="Calculate SHA-256").click()
+        listing.get_by_role("alert").wait_for(timeout=3000)
+        report("failed post-hash reload suppresses prior match and duplicates",
+               not tiny.locator(".model-digest-comparison.match, .model-digest-value, .model-duplicate-badge").count(),
+               tiny.inner_text()[:120])
+        listing.get_by_role("button", name="Refresh", exact=True).click()
+        tiny.locator(".model-digest-comparison.mismatch").wait_for(timeout=3000)
         items[0].update(inventory_status="changed", current_size_bytes=123, sha256=None, duplicate_count=0)
         items[1].update(duplicate_count=0)
         listing.get_by_role("button", name="Refresh", exact=True).click()

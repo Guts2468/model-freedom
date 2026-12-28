@@ -81,6 +81,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
   const [busy, setBusy] = useState<BusyState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
+  const [inventoryStale, setInventoryStale] = useState(false);
   const busyRef = useRef(false);
 
   const formatOptions = useMemo(() => {
@@ -122,12 +123,18 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
     setFormatFilter('all');
   };
 
+  const reloadInventory = async () => {
+    setInventoryStale(true);
+    await onChanged();
+    setInventoryStale(false);
+  };
+
   const handleRefresh = async () => {
     if (!beginBusy({ kind: 'refresh' })) {
       return;
     }
     try {
-      await onChanged();
+      await reloadInventory();
       setAnnouncement('Model library refreshed.');
     } catch (e) {
       setError(`Refresh failed: ${describeError(e, 'Unable to refresh the model library.')}`);
@@ -145,7 +152,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
       await api.scan();
       scanned = true;
       setAnnouncement('Scan complete. Refreshing the model library…');
-      await onChanged();
+      await reloadInventory();
       setAnnouncement('Scan complete. Model library refreshed.');
     } catch (e) {
       const detail = describeError(e, 'Unable to scan for models.');
@@ -172,7 +179,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
         return next;
       });
       setAnnouncement(`Removed ${model.name} from the index. The file on disk was not deleted.`);
-      await onChanged();
+      await reloadInventory();
       setAnnouncement(`Removed ${model.name} from the index and refreshed the library. No file was deleted.`);
     } catch (e) {
       const detail = describeError(e, 'Unable to remove the model from the index.');
@@ -188,6 +195,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
     if (!isModelPresent(model) || !beginBusy({ kind: 'hash', path: model.path })) {
       return;
     }
+    setInventoryStale(true);
     let calculatedDigest: string | null = null;
     try {
       const result = await api.verifyModel(model.path);
@@ -197,7 +205,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
       }
       calculatedDigest = digest;
       setAnnouncement(`SHA-256 calculated for ${model.name}. Refreshing the model library…`);
-      await onChanged();
+      await reloadInventory();
       setAnnouncement(`SHA-256 calculated for ${model.name}. Model library refreshed.`);
     } catch (e) {
       const detail = describeError(e, 'Unable to calculate SHA-256.');
@@ -357,13 +365,14 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
             const status = getInventoryStatus(model);
             const present = status === 'present';
             const isSelected = present && model.path === selectedPath;
-            const duplicateCount = getDuplicateCount(model);
-            const calculatedDigest = present && model.sha256 && isValidSha256Hex(model.sha256)
+            const duplicateCount = inventoryStale ? null : getDuplicateCount(model);
+            const calculatedDigest = !inventoryStale && present && model.sha256 && isValidSha256Hex(model.sha256)
               ? model.sha256.trim() : null;
             const expectedDigest = expectedDigests[model.path] ?? '';
             const comparison = compareExpectedDigest(expectedDigest, calculatedDigest);
             const isHashing = busy?.kind === 'hash' && busy.path === model.path;
             const isDeleting = busy?.kind === 'delete' && busy.path === model.path;
+            const displaySizeBytes = getDisplaySizeBytes(model);
             const expectedId = `model-expected-digest-${index}`;
             const comparisonId = `model-digest-comparison-${index}`;
             const metadata = model.metadata;
@@ -408,7 +417,7 @@ export function ModelList({ models, onSelect, onChanged, selectedPath }: ModelLi
                 )}
 
                 <div className="model-meta">
-                  <span className="model-size">{formatByteSize(getDisplaySizeBytes(model))}</span>
+                  <span className="model-size">{displaySizeBytes === null ? 'Unknown size' : formatByteSize(displaySizeBytes)}</span>
                   <span className="model-date">{formatDate(model.modified_at)}</span>
                 </div>
                 {(metadata?.quantization || metadata?.architecture || metadata?.context_length) && (
