@@ -30,6 +30,11 @@ class LoadModelRequest(BaseModel):
     launch_flags: list[str] = Field(default_factory=list)
 
 
+class VerifiedLoadRequest(BaseModel):
+    job_id: str = Field(min_length=1)
+    parameters: InferenceParameters = Field(default_factory=InferenceParameters)
+
+
 class ChatAdapterSelection(BaseModel):
     id: int | str
     scale: float = 1.0
@@ -223,6 +228,27 @@ def create_inference_router() -> APIRouter:
 
     @router.post("/inference/load")
     def load(request: Request, payload: LoadModelRequest) -> dict[str, Any]:
+        return load_model(request, payload)
+
+    @router.post("/inference/load/verified")
+    def load_verified(request: Request, payload: VerifiedLoadRequest) -> dict[str, Any]:
+        downloads = request.app.state.downloads
+        job = downloads.snapshot(payload.job_id)
+        if job is None:
+            raise HTTPException(status_code=409, detail="Verified download is no longer available")
+        try:
+            with downloads.verified_load(payload.job_id, job["path"]):
+                model = LoadModelRequest(
+                    model_path=job["path"], parameters=payload.parameters,
+                    backend=ServingBackend.llama_server.value,
+                )
+                return load_model(request, model, force_reload=True)
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    def load_model(
+        request: Request, payload: LoadModelRequest, *, force_reload: bool = False,
+    ) -> dict[str, Any]:
         store = request.app.state.store
         backend = payload.backend or ServingBackend.llama_cpp_inprocess.value
         try:
@@ -269,6 +295,7 @@ def create_inference_router() -> APIRouter:
                 backend=selected.value,
                 port=payload.port,
                 launch_flags=payload.launch_flags,
+                **({"force_reload": True} if force_reload else {}),
             )
         except FileNotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error

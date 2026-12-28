@@ -1,9 +1,12 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 import re
+import stat
 import threading
 import uuid
 from pathlib import Path
@@ -12,6 +15,7 @@ from typing import Any, Callable
 import httpx
 
 from app.discovery import parse_quantization_from_name
+from app.model_integrity import file_signature
 from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -134,6 +138,10 @@ class DownloadManager:
         # job -> (filesystem, bytes promised but not yet written)
         self._reservations: dict[str, tuple[int, int]] = {}
         self._writing: set[str] = set()
+        # Private publication identity per job: (dev, ino, size, mtime_ns, ctime_ns).
+        self._published_identities: dict[str, str] = {}
+        # Destination paths reserved by active verified_load contexts.
+        self._verified_loads: dict[str, int] = {}
 
     def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
         dev = directory.stat().st_dev
@@ -164,6 +172,44 @@ class DownloadManager:
                 raise InterruptedError("cancelled")
             self._reservations[job_id] = (dev, remaining - len(chunk))
 
+    @contextmanager
+    def verified_load(self, job_id: str, model_path: str):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise RuntimeError("Unknown download job")
+            if job.get("status") != "complete" or not job.get("checksum_verified"):
+                raise RuntimeError("Download job is not complete and checksum verified")
+            if job.get("path") != model_path:
+                raise RuntimeError("Model path does not match the verified download target")
+            for pending in self._jobs.values():
+                if (
+                    pending.get("path") == model_path
+                    and pending.get("status") in {"queued", "running"}
+                ):
+                    raise RuntimeError("A same-target download is still pending")
+            expected_identity = self._published_identities.get(job_id)
+            if expected_identity is None:
+                raise RuntimeError("Published model identity is unavailable")
+            try:
+                current = os.lstat(model_path)
+            except OSError as error:
+                raise RuntimeError("Verified model file is missing or inaccessible") from error
+            if not stat.S_ISREG(current.st_mode):
+                raise RuntimeError("Verified model path is not a regular file")
+            if file_signature(current) != expected_identity:
+                raise RuntimeError("Verified model file changed after publication")
+            self._verified_loads[model_path] = self._verified_loads.get(model_path, 0) + 1
+        try:
+            yield model_path
+        finally:
+            with self._lock:
+                remaining = self._verified_loads.get(model_path, 0) - 1
+                if remaining > 0:
+                    self._verified_loads[model_path] = remaining
+                else:
+                    self._verified_loads.pop(model_path, None)
+
     def snapshot(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -182,6 +228,8 @@ class DownloadManager:
         expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
+            if self._verified_loads.get(resolved_target):
+                raise RuntimeError("Model file is reserved by an active verified load")
             for existing in self._jobs.values():
                 if existing.get("path") == resolved_target and existing.get("status") in {"queued", "running"}:
                     raise RuntimeError("A download for this file is already running")
@@ -326,6 +374,14 @@ class DownloadManager:
                 if job["cancel_requested"]:
                     raise InterruptedError("cancelled")
                 part.replace(target)
+                if checksum_verified:
+                    try:
+                        published = os.lstat(target)
+                    except OSError as error:
+                        raise RuntimeError("Cannot identify the published model") from error
+                    if not stat.S_ISREG(published.st_mode):
+                        raise RuntimeError("Published model is not a regular file")
+                    self._published_identities[job_id] = file_signature(published)
                 self._indexing.add(job_id)
             if on_complete is not None:
                 on_complete(target)

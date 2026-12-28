@@ -118,7 +118,11 @@ export function ModelHub({
           setError('llama-server is not available, so the downloaded model cannot be loaded.');
           return;
         }
-        await api.loadModel(job.path, parameters, [], 'llama_server');
+        if (submittedDigest) {
+          await api.loadVerifiedDownload(job.job_id, parameters);
+        } else {
+          await api.loadModel(job.path, parameters, [], 'llama_server');
+        }
         onSelectPath(job.path);
         await onLoaded();
         onOpenChat();
@@ -408,7 +412,7 @@ export function ModelHub({
               <p className="download-checksum-line">
                 Checksum:{' '}
                 <strong className={checksumVerified ? 'checksum-verified' : 'checksum-unverified'}>
-                  {checksumVerified ? 'Verified' : 'Unverified'}
+                  {checksumVerified ? 'Transfer verified' : 'Unverified'}
                 </strong>
               </p>
             </div>

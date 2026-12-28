@@ -218,6 +218,14 @@ requires `expected_sha256`. The Hub uses it whenever a checksum is supplied.
 Older servers may ignore extra fields on the original endpoint, so the Hub
 never retries a verified request as an unchecked download.
 
+For automatic loading, the Hub sends the completed job ID to
+`POST /api/inference/load/verified`. The server checks the published file’s
+identity, reserves that destination against other Hub downloads during startup,
+and starts a fresh llama-server even if the same path was already loaded.
+A stale job or a busy provider blocks the load. Job records expire on restart.
+The reservation applies within this app instance. External programs can still
+change files, and verification covers only the downloaded file.
+
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual
 destination against the declared length, or checks each chunk when the length

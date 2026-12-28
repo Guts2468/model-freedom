@@ -263,3 +263,47 @@ def test_download_endpoint_mismatch_keeps_previous_file(monkeypatch, tmp_path):
     assert job["status"] == "error" and "mismatch" in job["error"]
     assert target.read_bytes() == b"original"
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_verified_load_binds_job_and_rejects_replaced_file(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "test.db", serve_frontend=False)
+    client = TestClient(app)
+    target = tmp_path / "tiny.gguf"
+    app.state.store.add_scan_root(str(tmp_path))
+    downloads = app.state.downloads
+    calls = []
+
+    class Provider:
+        def start(self, profile):
+            calls.append(Path(profile["base_model"]).read_bytes())
+            with pytest.raises(RuntimeError, match="reserved"):
+                downloads.start(repo_id="org/race", filename=target.name, target=target)
+
+        def health(self):
+            return {"ok": True}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(app.state.inference, "_make_provider", lambda backend: Provider())
+
+    def publish(repo, data, verified=True):
+        job = downloads.start(
+            repo_id=repo, filename=target.name, target=target,
+            expected_sha256=hashlib.sha256(data).hexdigest() if verified else None,
+            stream_factory=stream_factory(FakeResponse([data])),
+        )
+        assert wait_job(downloads, job["job_id"])["status"] == "complete"
+        return {"job_id": job["job_id"]}
+
+    endpoint = "/api/inference/load/verified"
+    first = publish("org/first", b"first")
+    assert client.post(endpoint, json=first).status_code == 200
+    assert calls == [b"first"]
+    second = publish("org/second", b"other")
+    assert client.post(endpoint, json=first).status_code == 409
+    assert client.post(endpoint, json=second).status_code == 200
+    unchecked = publish("org/third", b"third", verified=False)
+    assert client.post(endpoint, json=unchecked).status_code == 409
+    assert client.post(endpoint, json={"job_id": "missing"}).status_code == 409
+    assert calls == [b"first", b"other"]

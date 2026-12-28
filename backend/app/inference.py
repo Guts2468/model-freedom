@@ -583,6 +583,8 @@ class InferenceManager:
         backend: str | ServingBackend | None = None,
         port: int | None = None,
         launch_flags: list[str] | None = None,
+        *,
+        force_reload: bool = False,
     ) -> dict[str, Any]:
         selected = ServingBackend(backend) if backend else ServingBackend.llama_cpp_inprocess
         path = Path(model_path).expanduser()
@@ -637,7 +639,8 @@ class InferenceManager:
         with self._lock:
             self._ensure_accepting_locked()
             if (
-                self.provider is not None
+                not force_reload
+                and self.provider is not None
                 and self._load_signature == signature
                 and bool(self.provider.health().get("ok"))
             ):

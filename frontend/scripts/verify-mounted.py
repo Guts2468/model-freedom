@@ -781,6 +781,7 @@ def run_checks(app_url):
         page.route("**/api/hub/downloads/*", lambda route: route.fulfill(
             json=finished_jobs[route.request.url.rsplit("/", 1)[-1]]))
         page.route("**/api/inference/load", intercept_load)
+        page.route("**/api/inference/load/verified", intercept_load)
         field = hub.locator(".variant-row").filter(has_text="test-1.gguf").locator("input")
         field.fill("bad")
         report("invalid SHA-256 blocks only its own variant",
@@ -813,6 +814,9 @@ def run_checks(app_url):
         report("only blank checksum uses original endpoint",
                sum(url.endswith("/hub/download") for url in hub_requests) == 1
                and sum(url.endswith("/hub/download/verified") for url in hub_requests) == 4, "request paths")
+        report("verified load uses job identity without path fallback",
+               len(loads) == 2 and loads[0]["model_path"] == "/synthetic/test.gguf"
+               and loads[1]["job_id"] == "4" and "model_path" not in loads[1], "verified job 4")
         report("trusted digest survives variant change and matches",
                len(loads) == 2 and job_panel.locator(".checksum-verified").count() == 1 and requests[3]["expected_sha256"].lower() == trusted
                and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])

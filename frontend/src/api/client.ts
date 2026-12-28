@@ -87,6 +87,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model_path: modelPath, parameters, loras, backend, port }),
     }),
+  loadVerifiedDownload: (jobId: string, parameters: InferenceParameters) =>
+    request<import('../types').InferenceStatus>('/inference/load/verified', {
+      method: 'POST',
+      body: JSON.stringify({ job_id: jobId, parameters }),
+    }),
   unloadModel: () => request<{ unloaded: boolean }>('/inference/unload', { method: 'POST' }),
   inferenceStatus: () => request<import('../types').InferenceStatus>('/inference/status'),
   chatStream: async (payload: { message: string; system_prompt?: string; history?: Array<{ role: string; content: string }>; parameters?: InferenceParameters; adapters?: Array<{ id: number | string; scale: number; slot?: number }>; chat_id?: number; skills?: string[]; use_tools?: boolean; rerun_from_message_id?: number; expected_transcript_version?: number }, signal?: AbortSignal) => {
