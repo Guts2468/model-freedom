@@ -294,7 +294,7 @@ def create_core_router(store: Store) -> APIRouter:
             "local_only": True,
             "database": "ok",
             "telemetry": False,
-            "database_path": str(database_path),
+            "database_path": str(store.path),
             "data_dir": str(database_path.parent),
             "scan_roots": roots,
             "auto_model_dirs": auto_dirs,
@@ -371,8 +371,13 @@ def create_core_router(store: Store) -> APIRouter:
 
     @router.post("/scan")
     def scan(request: Request) -> dict[str, Any]:
-        prepare_auto_discovery(store, request.app.state.database_path)
-        found = scan_roots(store.list_scan_roots(), store)
+        if store.path == Path(":memory:"):
+            managed = str(managed_models_dir(request.app.state.database_path).resolve())
+            roots = list(dict.fromkeys([managed, *store.list_scan_roots()]))
+        else:
+            prepare_auto_discovery(store, request.app.state.database_path)
+            roots = store.list_scan_roots()
+        found = scan_roots(roots, store)
         # Drop records whose files disappeared so stale paths do not linger in
         # the model picker.
         removed = 0

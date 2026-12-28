@@ -2,8 +2,9 @@ import ctypes
 import os
 import signal
 import sys
+import tempfile
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,15 @@ from fastapi.staticfiles import StaticFiles
 from app.discovery import prepare_auto_discovery
 from app.hub import DownloadManager
 from app.inference import InferenceManager
-from app.resources import bundle_root, default_db_path, frontend_dist, ownership_token_from_env, prepare_database
+from app.resources import (
+    DB_FILENAME,
+    bundle_root,
+    default_db_path,
+    frontend_dist,
+    managed_models_dir,
+    ownership_token_from_env,
+    prepare_database,
+)
 from app.routers.adapters import create_adapters_router
 from app.routers.agent import create_agent_router
 from app.routers.core import create_core_router
@@ -52,14 +61,20 @@ def _die_with_parent() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    yield
-    inference = getattr(app.state, "inference", None)
-    if inference is not None:
-        shutdown = getattr(inference, "shutdown", None)
-        if callable(shutdown):
-            shutdown()
-        else:
-            inference.unload()
+    with ExitStack() as cleanup:
+        resources = getattr(app.state, "_memory_resources", None)
+        if resources is not None:
+            cleanup.callback(resources.close)
+        try:
+            yield
+        finally:
+            inference = getattr(app.state, "inference", None)
+            if inference is not None:
+                shutdown = getattr(inference, "shutdown", None)
+                if callable(shutdown):
+                    shutdown()
+                else:
+                    inference.unload()
 
 
 def create_app(
@@ -67,7 +82,19 @@ def create_app(
     serve_frontend: bool | None = None,
 ) -> FastAPI:
     database_path = _resolve_db_path(db_path)
-    store = Store(database_path)
+    if database_path != Path(":memory:"):
+        return _build_app(database_path, Store(database_path), serve_frontend)
+
+    with ExitStack() as resources:
+        root = resources.enter_context(tempfile.TemporaryDirectory(prefix="model-freedom-memory-"))
+        store = Store(database_path)
+        resources.callback(lambda: store.close())
+        app = _build_app(Path(root) / DB_FILENAME, store, serve_frontend)
+        app.state._memory_resources = resources.pop_all()
+        return app
+
+
+def _build_app(database_path: Path, store: Store, serve_frontend: bool | None) -> FastAPI:
     should_serve_frontend = (
         serve_frontend
         if serve_frontend is not None
@@ -95,7 +122,10 @@ def create_app(
     app.state.last_bench = None
     app.state.last_refusals = None
     app.state.downloads = DownloadManager()
-    prepare_auto_discovery(store, database_path)
+    if store.path == Path(":memory:"):
+        store.set_setting("auto_model_dirs", [str(managed_models_dir(database_path).resolve())])
+    else:
+        prepare_auto_discovery(store, database_path)
 
     origins = [
         "http://127.0.0.1:5173",

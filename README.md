@@ -118,6 +118,14 @@ npm run verify:mounted
 
 On Linux, `--with-deps` installs the Chromium OS libraries needed at launch (if Chromium is already installed, run `python3 -m playwright install-deps chromium`). `scripts/verify-mounted.py` starts `ThreadingHTTPServer` mock routes (including SSE rerun streams with HTTP/1.1 framing) and proxies `/api` through Vite on `127.0.0.1`. CI installs Chromium the same way before `npm run verify:mounted`.
 
+## Temporary backend sessions
+
+Set `MODEL_FREEDOM_DB=:memory:` for a single-process test session. Each app instance
+starts with an empty database. Shutdown discards chats and settings and removes
+temporary skills, logs, and managed downloads. Automatic discovery stays inside
+the temporary models folder. Explicit scan roots and file tools can still access
+real files. Keep the default disk database for persistent use.
+
 ## Tests
 
 Install the development dependencies before running tests. Starlette's
