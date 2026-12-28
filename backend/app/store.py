@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.model_integrity import current_signature
+
 
 class TranscriptConflictError(RuntimeError):
     """The chat transcript changed since a rerun captured its version."""
@@ -141,6 +143,7 @@ class Store:
                     path TEXT NOT NULL,
                     algorithm TEXT NOT NULL,
                     value TEXT NOT NULL,
+                    file_signature TEXT,
                     PRIMARY KEY (path, algorithm)
                 )
                 """
@@ -292,6 +295,9 @@ class Store:
                 connection.execute("ALTER TABLE agent_runs ADD COLUMN trigger_message_id INTEGER")
             if "assistant_message_id" not in run_columns:
                 connection.execute("ALTER TABLE agent_runs ADD COLUMN assistant_message_id INTEGER")
+            checksum_columns = {row["name"] for row in connection.execute("PRAGMA table_info(checksums)")}
+            if "file_signature" not in checksum_columns:
+                connection.execute("ALTER TABLE checksums ADD COLUMN file_signature TEXT")
 
     def upsert_model(self, record: dict[str, Any]) -> None:
         with self._connect() as connection:
@@ -315,6 +321,21 @@ class Store:
                     json.dumps(record.get("metadata", {})),
                 ),
             )
+            # Rediscovery accepts the new inventory version, never the old digest.
+            resolved = str(Path(record["path"]).resolve())
+            cached = connection.execute(
+                "SELECT file_signature FROM checksums WHERE path=? AND algorithm='sha256'",
+                (resolved,),
+            ).fetchone()
+            if cached and cached[0]:
+                try:
+                    signature = current_signature(Path(resolved))
+                except (OSError, ValueError):
+                    return
+                if signature != cached[0]:
+                    connection.execute(
+                        "DELETE FROM checksums WHERE path=? AND algorithm='sha256'", (resolved,)
+                    )
 
     def list_models(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1366,14 +1387,29 @@ class Store:
             )
             return cursor.rowcount > 0
 
-    def set_checksum(self, path: str, algorithm: str, value: str) -> None:
+    def set_checksum(
+        self,
+        path: str,
+        algorithm: str,
+        value: str,
+        file_signature: str | None = None,
+        *, require_current: bool = False,
+    ) -> None:
         with self._connect() as connection:
+            if require_current:
+                # Serialize only publication, never the expensive file read.
+                connection.execute("BEGIN IMMEDIATE")
+                if current_signature(Path(path)) != file_signature:
+                    raise ValueError("Checksum calculation superseded")
             connection.execute(
                 """
-                INSERT INTO checksums (path, algorithm, value) VALUES (?, ?, ?)
-                ON CONFLICT(path, algorithm) DO UPDATE SET value = excluded.value
+                INSERT INTO checksums (path, algorithm, value, file_signature)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(path, algorithm) DO UPDATE SET
+                    value = excluded.value,
+                    file_signature = excluded.file_signature
                 """,
-                (path, algorithm, value),
+                (path, algorithm, value, file_signature),
             )
 
     def get_checksum(self, path: str, algorithm: str) -> str | None:
@@ -1383,6 +1419,16 @@ class Store:
                 (path, algorithm),
             ).fetchone()
         return row["value"] if row else None
+
+    def model_checksums(self) -> dict[str, tuple[str, str | None]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT path, value, file_signature FROM checksums WHERE algorithm = 'sha256'"
+            ).fetchall()
+        return {
+            row["path"]: (row["value"], row["file_signature"])
+            for row in rows
+        }
 
     def delete_model(self, path: str) -> None:
         with self._connect() as connection:

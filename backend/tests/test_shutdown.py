@@ -275,15 +275,19 @@ def test_lifespan_shutdown_stops_busy_provider(
     app = create_app(tmp_path / "mf.db", serve_frontend=False)
     manager = _manager(tmp_path, provider, drain_s=0.15)
     app.state.inference = manager
-    with TestClient(app) as client:
-        worker = threading.Thread(
-            target=lambda: client.post("/api/chat/stream", json={"message": "hi"})
-        )
-        worker.start()
-        assert provider.entered.wait(timeout=TIMEOUT)
-        # Leaving the client context runs lifespan shutdown.
-    provider.release.set()
-    worker.join(timeout=TIMEOUT)
+    # Keep the request transport alive when the lifespan client's portal closes.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        client = TestClient(app)
+        try:
+            with TestClient(app):
+                request = pool.submit(client.post, "/api/chat/stream", json={"message": "hi"})
+                assert provider.entered.wait(timeout=TIMEOUT)
+        finally:
+            provider.release.set()
+        assert request.result(timeout=TIMEOUT).status_code == 200
+        client.close()
     assert provider.stopped is True
 
 

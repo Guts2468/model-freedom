@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { formatVariantSize, managedSpaceSnapshot, variantSpaceProjection } from '../lib/downloadSpace';
 import type { DownloadJob, HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
 
 interface ModelHubProps {
@@ -10,17 +11,6 @@ interface ModelHubProps {
   onLoaded: () => Promise<void> | void;
   onOpenChat: () => void;
   onSelectPath: (path: string) => void;
-}
-
-function formatSize(bytes: number): string {
-  if (!bytes) {
-    return 'unknown size';
-  }
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) {
-    return `${gb.toFixed(2)} GB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function ModelHub({
@@ -37,10 +27,32 @@ export function ModelHub({
   const [results, setResults] = useState<HFModel[]>([]);
   const [activeRepo, setActiveRepo] = useState<string | null>(null);
   const [variants, setVariants] = useState<HubVariant[]>([]);
+  const [managedFreeBytes, setManagedFreeBytes] = useState<number | null | undefined>(undefined);
+  const [spaceLoading, setSpaceLoading] = useState(false);
   const [job, setJob] = useState<DownloadJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const loadedJobId = useRef<string | null>(null);
+  const variantRequestRef = useRef(0);
+  const optedIn = !!settings?.hf_opt_in;
+  const optedInRef = useRef(optedIn);
+
+  useEffect(() => {
+    optedInRef.current = optedIn;
+    if (optedIn) {
+      return;
+    }
+    variantRequestRef.current += 1;
+    setActiveRepo(null);
+    setVariants([]);
+    setManagedFreeBytes(undefined);
+    setSpaceLoading(false);
+    setBusy(false);
+  }, [optedIn]);
+
+  useEffect(() => () => {
+    variantRequestRef.current += 1;
+  }, []);
 
   useEffect(() => {
     api.hf.recommended().then(data => setRecommended(data.models || [])).catch(e => {
@@ -111,35 +123,78 @@ export function ModelHub({
     }
   };
 
-  const openRepo = async (repoId: string) => {
-    if (!settings?.hf_opt_in) {
-      setError('Enable Hugging Face access to fetch quantization variants.');
+  const loadVariants = async (repoId: string, mode: 'open' | 'refresh') => {
+    if (!optedInRef.current) {
+      if (mode === 'open') {
+        setError('Enable Hugging Face access to fetch quantization variants.');
+      }
       return;
     }
-    setBusy(true);
+    const requestId = variantRequestRef.current + 1;
+    variantRequestRef.current = requestId;
+    if (mode === 'open') {
+      setBusy(true);
+      setActiveRepo(repoId);
+      setVariants([]);
+    }
+    setManagedFreeBytes(undefined);
+    setSpaceLoading(true);
     setError(null);
     try {
       const data = await api.hf.variants(repoId);
+      // Ignore superseded repo responses and anything that finishes after opt-out.
+      if (requestId !== variantRequestRef.current || !optedInRef.current) {
+        return;
+      }
       setActiveRepo(repoId);
-      setVariants(data.variants || []);
+      setVariants(Array.isArray(data?.variants) ? data.variants : []);
+      setManagedFreeBytes(data?.managed_free_bytes);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load variants');
+      if (requestId !== variantRequestRef.current || !optedInRef.current) {
+        return;
+      }
+      setError(e instanceof Error ? e.message : mode === 'refresh' ? 'Failed to refresh disk space' : 'Failed to load variants');
     } finally {
-      setBusy(false);
+      if (requestId === variantRequestRef.current) {
+        setSpaceLoading(false);
+        if (mode === 'open') {
+          setBusy(false);
+        }
+      }
     }
   };
 
+  const openRepo = async (repoId: string) => {
+    await loadVariants(repoId, 'open');
+  };
+
+  const refreshSpace = async () => {
+    if (!activeRepo) {
+      return;
+    }
+    await loadVariants(activeRepo, 'refresh');
+  };
+
   const download = async (filename: string) => {
+    if (!optedInRef.current) {
+      setError('Enable Hugging Face access to download models.');
+      return;
+    }
     if (!activeRepo) {
       return;
     }
     if (job && (job.status === 'queued' || job.status === 'running')) {
       return;
     }
+    const variant = variants.find(item => item.filename === filename);
+    if (spaceLoading || !variant || !variantSpaceProjection(managedFreeBytes, variant.size_bytes).canDownload) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const started = await api.hf.download(activeRepo, filename);
+      setManagedFreeBytes(undefined);
       setJob(started);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Download failed to start');
@@ -161,6 +216,7 @@ export function ModelHub({
   };
 
   const progress = job?.total_bytes ? Math.min(100, Math.round((job.bytes_downloaded / job.total_bytes) * 100)) : 0;
+  const spaceSnapshot = managedSpaceSnapshot(managedFreeBytes);
 
   return (
     <div className="model-hub">
@@ -204,19 +260,68 @@ export function ModelHub({
         </section>
       )}
 
-      {activeRepo && (
-        <section>
-          <h3>Variants for {activeRepo}</h3>
-          {variants.map(variant => (
-            <div key={variant.filename} className="variant-row">
-              <div>
-                <strong>{variant.quantization || variant.filename}</strong>
-                <div className="muted">{variant.filename} · {formatSize(variant.size_bytes)}</div>
+      {activeRepo && optedIn && (
+        <section className="hub-variants" aria-labelledby="hub-variants-heading">
+          <h3 id="hub-variants-heading">Variants for {activeRepo}</h3>
+          <div
+            className={`hub-space-snapshot ${spaceSnapshot.status}`}
+            role="group"
+            aria-label="Managed disk space"
+            aria-busy={spaceLoading}
+          >
+            <span className="hub-space-text" role="status" aria-live="polite">
+              Managed storage{' '}
+              <strong className="hub-space-value">{spaceLoading ? 'Checking…' : spaceSnapshot.text}</strong>
+            </span>
+            <button
+              type="button"
+              className="secondary hub-space-refresh"
+              onClick={() => void refreshSpace()}
+              disabled={spaceLoading || busy}
+              title="Refresh managed disk space"
+            >
+              <span aria-hidden="true">↻</span> Refresh space
+            </button>
+          </div>
+          {variants.map((variant, index) => {
+            const projection = variantSpaceProjection(managedFreeBytes, variant.size_bytes);
+            const spaceHintId = `hub-variant-space-${index}`;
+            const shortageTitle = projection.status === 'shortage' && projection.reason
+              ? `${projection.label}: ${projection.reason}`
+              : undefined;
+            return (
+              <div key={variant.filename} className="variant-row" data-space={projection.status}>
+                <div className="variant-info">
+                  <strong>{variant.quantization || variant.filename}</strong>
+                  <div className="muted">{variant.filename} · {formatVariantSize(variant.size_bytes)}</div>
+                  <div
+                    id={spaceHintId}
+                    className={`variant-space ${projection.status}`}
+                    title={projection.status === 'unknown' ? 'Managed disk space or file size is unknown.' : undefined}
+                  >
+                    <span className="variant-space-label">Managed disk:</span>{' '}
+                    <span className="variant-space-value">{projection.label}</span>
+                    {projection.status === 'shortage' && projection.reason && (
+                      <span className="variant-space-reason"> — {projection.reason}</span>
+                    )}
+                  </div>
+                </div>
+                <div className="variant-actions">
+                  <span className={`fit-badge ${variant.fit}`} title="Memory fit (separate from managed disk space)">{variant.fit}</span>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void download(variant.filename)}
+                    disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload}
+                    aria-describedby={spaceHintId}
+                    title={shortageTitle}
+                  >
+                    Download
+                  </button>
+                </div>
               </div>
-              <span className={`fit-badge ${variant.fit}`}>{variant.fit}</span>
-              <button className="primary" onClick={() => void download(variant.filename)} disabled={busy || job?.status === 'queued' || job?.status === 'running'}>Download</button>
-            </div>
-          ))}
+            );
+          })}
         </section>
       )}
 

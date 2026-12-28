@@ -1,3 +1,5 @@
+export type ModelInventoryStatus = 'present' | 'missing' | 'changed' | 'unavailable';
+
 export interface ModelRecord {
   path: string;
   name: string;
@@ -6,6 +8,12 @@ export interface ModelRecord {
   modified_at: number;
   fit?: FitHint;
   exists?: boolean;
+  inventory_status?: ModelInventoryStatus;
+  /** Current logical size on disk; null means unknown. Absent falls back to size_bytes for totals. */
+  current_size_bytes?: number | null;
+  sha256?: string | null;
+  /** Number of OTHER current paths with the same digest (excludes this path). */
+  duplicate_count?: number;
   metadata?: {
     quantization?: string;
     architecture?: string;

@@ -313,10 +313,13 @@ export default function App() {
     }
   };
 
+  const refreshLibrary = async () => {
+    setModels(await api.models());
+  };
+
   const fetchModels = async () => {
     try {
-      const data = await api.models();
-      setModels(data);
+      await refreshLibrary();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch models');
     }
@@ -838,7 +841,7 @@ export default function App() {
           </div>
           {activeTab === 'models' && (
             <div className="panel-scroll advanced-panel">
-              <ModelList models={models} onSelect={handleModelSelect} onChanged={fetchModels} selectedPath={selectedModel?.path} />
+              <ModelList models={models} onSelect={handleModelSelect} onChanged={refreshLibrary} selectedPath={selectedModel?.path} />
               <ModelConfigEditor
                 model={selectedModel}
                 config={config}

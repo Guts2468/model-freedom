@@ -134,7 +134,7 @@ export const api = {
   hf: {
     search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
     recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
-    variants: (repoId: string) => request<{ repo_id: string; variants: import('../types').HubVariant[] }>(`/hub/repo/${repoId}/variants`),
+    variants: (repoId: string) => request<{ repo_id: string; variants: import('../types').HubVariant[]; managed_free_bytes?: number | null }>(`/hub/repo/${repoId}/variants`),
     download: (repoId: string, filename: string, destination?: string) =>
       request<import('../types').DownloadJob>('/hub/download', {
         method: 'POST',
