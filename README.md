@@ -223,8 +223,13 @@ For automatic loading, the Hub sends the completed job ID to
 identity, reserves that destination against other Hub downloads during startup,
 and starts a fresh llama-server even if the same path was already loaded.
 A stale job or a busy provider blocks the load. Job records expire on restart.
-The reservation applies within this app instance. External programs can still
-change files, and verification covers only the downloaded file.
+The server copies the file into a private temporary directory beside the
+download and rechecks SHA-256 while copying. Startup uses this snapshot so
+edits to the original cannot change what the provider opens. Allow space for
+a second copy. Insufficient space blocks automatic loading and leaves the
+download intact. The snapshot is removed after startup, but a memory-mapped
+model can retain the disk space until unload. This protects against changes
+to the original file, not malicious access to the private directory.
 
 Downloads write to a temporary file beside the destination. The full new file
 needs space even when replacing an existing model. The worker checks the actual

@@ -12,10 +12,11 @@ from app.hub import DownloadManager
 class FakeResponse:
     status_code = 200
 
-    def __init__(self, chunks, *, headers=None, release=None):
+    def __init__(self, chunks, *, headers=None, release=None, entered=None):
         self._chunks = list(chunks)
         self.headers = {} if headers is None else headers
         self._release = release
+        self._entered = entered
 
     def __enter__(self):
         return self
@@ -25,7 +26,8 @@ class FakeResponse:
 
     def iter_bytes(self, chunk_size: int = 1024 * 1024):
         if self._release is not None:
-            self._release.wait(timeout=2)
+            self._entered.set()
+            self._release.wait()
         for chunk in self._chunks:
             yield chunk
 
@@ -70,8 +72,11 @@ def test_verified_load_accepts_completed_checksum_verified_job(tmp_path: Path) -
     job_id = completed_download(manager, target)
 
     with manager.verified_load(job_id, str(target)) as loaded:
-        assert loaded == str(target)
-        assert target.read_bytes() == b"GGUFdata"
+        assert Path(loaded) != target and Path(loaded).read_bytes() == b"GGUFdata"
+        target.write_bytes(b"tampered")
+        assert Path(loaded).read_bytes() == b"GGUFdata"
+    assert not Path(loaded).exists()
+    assert not manager._reservations
 
 
 @pytest.mark.parametrize("verify", [False, "pending", "missing"])
@@ -88,19 +93,22 @@ def test_verified_load_refuses_unverified_pending_or_missing_job(
         return
 
     if verify == "pending":
-        release = threading.Event()
+        release, entered = threading.Event(), threading.Event()
         job = manager.start(
             repo_id="org/model",
             filename=target.name,
             target=target,
             stream_factory=stream_factory(
-                FakeResponse([b"GGUFdata"], headers={"content-length": "8"}, release=release)
+                FakeResponse([b"GGUFdata"], headers={"content-length": "8"}, release=release, entered=entered)
             ),
         )
-        with pytest.raises(RuntimeError):
-            with manager.verified_load(job["job_id"], str(target)):
-                pass
-        release.set()
+        try:
+            assert entered.wait(5)
+            with pytest.raises(RuntimeError, match="not complete"):
+                with manager.verified_load(job["job_id"], str(target)):
+                    pass
+        finally:
+            release.set()
         wait_job(manager, job["job_id"])
         return
 
@@ -154,26 +162,28 @@ def test_verified_load_rejects_pending_same_target_download(tmp_path: Path) -> N
     manager = DownloadManager()
     target = tmp_path / "tiny.gguf"
     job_id = completed_download(manager, target)
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     pending = manager.start(
         repo_id="org/model",
         filename=target.name,
         target=target,
         stream_factory=stream_factory(
-            FakeResponse([b"NEXT"], headers={"content-length": "4"}, release=release)
+            FakeResponse([b"NEXT"], headers={"content-length": "4"}, release=release, entered=entered)
         ),
     )
 
-    with pytest.raises(RuntimeError):
-        with manager.verified_load(job_id, str(target)):
-            pass
-
-    manager.cancel(pending["job_id"])
-    release.set()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(RuntimeError, match="pending"):
+            with manager.verified_load(job_id, str(target)):
+                pass
+    finally:
+        manager.cancel(pending["job_id"])
+        release.set()
     final = wait_job(manager, pending["job_id"])
     assert final is not None and final["status"] == "cancelled"
     with manager.verified_load(job_id, str(target)) as loaded:
-        assert loaded == str(target)
+        assert Path(loaded) != target and Path(loaded).read_bytes() == b"GGUFdata"
 
 
 def test_verified_load_reserves_destination_without_global_lock(tmp_path: Path) -> None:
@@ -236,6 +246,8 @@ def test_verified_load_releases_reservation_on_exception(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="boom"):
         with manager.verified_load(job_id, str(target)):
             raise ValueError("boom")
+    assert not list(tmp_path.glob(".verified-*"))
+    assert not manager._reservations
 
     restarted = manager.start(
         repo_id="org/model",
@@ -247,3 +259,14 @@ def test_verified_load_releases_reservation_on_exception(tmp_path: Path) -> None
     )
     final = wait_job(manager, restarted["job_id"])
     assert final is not None and final["status"] == "complete"
+
+def test_verified_load_refuses_unavailable_snapshot_space(tmp_path, monkeypatch):
+    manager = DownloadManager()
+    target = tmp_path / "tiny.gguf"
+    job_id = completed_download(manager, target)
+    monkeypatch.setattr("app.hub.disk_free_bytes", lambda directory: 0)
+    with pytest.raises(RuntimeError, match="Insufficient disk space"):
+        with manager.verified_load(job_id, str(target)):
+            pytest.fail("insufficient space must block startup")
+    assert not manager._verified_loads
+    assert not list(tmp_path.glob(".verified-*"))

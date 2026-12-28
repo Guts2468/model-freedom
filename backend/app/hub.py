@@ -1,12 +1,13 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 import re
 import stat
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any, Callable
 import httpx
 
 from app.discovery import parse_quantization_from_name
-from app.model_integrity import file_signature
+from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -141,7 +142,7 @@ class DownloadManager:
         # Private publication identity per job: (dev, ino, size, mtime_ns, ctime_ns).
         self._published_identities: dict[str, str] = {}
         # Destination paths reserved by active verified_load contexts.
-        self._verified_loads: dict[str, int] = {}
+        self._verified_loads: set[str] = set()
 
     def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
         dev = directory.stat().st_dev
@@ -199,16 +200,31 @@ class DownloadManager:
                 raise RuntimeError("Verified model path is not a regular file")
             if file_signature(current) != expected_identity:
                 raise RuntimeError("Verified model file changed after publication")
-            self._verified_loads[model_path] = self._verified_loads.get(model_path, 0) + 1
+            if model_path in self._verified_loads:
+                raise RuntimeError("A verified load is already in progress")
+            self._verified_loads.add(model_path)
+        source = Path(model_path)
         try:
-            yield model_path
+            with ExitStack() as stack:
+                try:
+                    self._reserve(job_id, source.parent, current.st_size)
+                    directory = stack.enter_context(
+                        tempfile.TemporaryDirectory(dir=source.parent, prefix=".verified-")
+                    )
+                    snapshot = Path(directory) / "model.gguf"
+                    with snapshot.open("xb") as output:
+                        digest, identity = hash_model_file(source, copy_to=output)
+                except (OSError, ValueError) as error:
+                    raise RuntimeError(f"Verified model snapshot failed: {error}") from error
+                if identity != expected_identity or digest != job["sha256"]:
+                    raise RuntimeError("Model changed while preparing verified load")
+                with self._lock:
+                    self._reservations.pop(job_id, None)
+                yield str(snapshot)
         finally:
             with self._lock:
-                remaining = self._verified_loads.get(model_path, 0) - 1
-                if remaining > 0:
-                    self._verified_loads[model_path] = remaining
-                else:
-                    self._verified_loads.pop(model_path, None)
+                self._reservations.pop(job_id, None)
+                self._verified_loads.discard(model_path)
 
     def snapshot(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -228,7 +244,7 @@ class DownloadManager:
         expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
-            if self._verified_loads.get(resolved_target):
+            if resolved_target in self._verified_loads:
                 raise RuntimeError("Model file is reserved by an active verified load")
             for existing in self._jobs.values():
                 if existing.get("path") == resolved_target and existing.get("status") in {"queued", "running"}:

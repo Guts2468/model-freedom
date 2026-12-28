@@ -770,7 +770,10 @@ def run_checks(app_url):
             route.fulfill(json=dict(job_id=job["job_id"], filename=job["filename"],
                                     status="queued", bytes_downloaded=0))
 
+        load_paths = []
+
         def intercept_load(route):
+            load_paths.append(urlparse(route.request.url).path)
             loads.append(route.request.post_data_json)
             route.fulfill(status=503, json={"detail": "Synthetic load intercepted"})
 
@@ -815,7 +818,8 @@ def run_checks(app_url):
                sum(url.endswith("/hub/download") for url in hub_requests) == 1
                and sum(url.endswith("/hub/download/verified") for url in hub_requests) == 4, "request paths")
         report("verified load uses job identity without path fallback",
-               len(loads) == 2 and loads[0]["model_path"] == "/synthetic/test.gguf"
+               load_paths == ["/api/inference/load", "/api/inference/load/verified"]
+               and loads[0]["model_path"] == "/synthetic/test.gguf"
                and loads[1]["job_id"] == "4" and "model_path" not in loads[1], "verified job 4")
         report("trusted digest survives variant change and matches",
                len(loads) == 2 and job_panel.locator(".checksum-verified").count() == 1 and requests[3]["expected_sha256"].lower() == trusted

@@ -275,7 +275,10 @@ def test_verified_load_binds_job_and_rejects_replaced_file(tmp_path, monkeypatch
 
     class Provider:
         def start(self, profile):
-            calls.append(Path(profile["base_model"]).read_bytes())
+            snapshot = Path(profile["base_model"])
+            assert snapshot != target
+            target.write_bytes(b"external replacement")
+            calls.append(snapshot.read_bytes())
             with pytest.raises(RuntimeError, match="reserved"):
                 downloads.start(repo_id="org/race", filename=target.name, target=target)
 

@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
+from typing import BinaryIO
 
 _PATH_CHANGED = {errno.ELOOP, errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", -1)}
 _DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
@@ -72,7 +73,7 @@ def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
         raise
 
 
-def hash_model_file(path: Path) -> tuple[str, str]:
+def hash_model_file(path: Path, *, copy_to: BinaryIO | None = None) -> tuple[str, str]:
     """Stream-hash a regular, non-symlink file and verify it did not change."""
     fd, opened = _open_regular_nofollow(path)
     opened_signature = file_signature(opened)
@@ -86,6 +87,8 @@ def hash_model_file(path: Path) -> tuple[str, str]:
             total += len(chunk)
             if total > opened.st_size:
                 raise ValueError("model grew during hashing")
+            if copy_to is not None and copy_to.write(chunk) != len(chunk):
+                raise OSError("Incomplete model snapshot write")
             digest.update(chunk)
         final_fd = os.fstat(fd)
         if not stat.S_ISREG(final_fd.st_mode):

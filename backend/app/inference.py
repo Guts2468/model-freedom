@@ -585,6 +585,7 @@ class InferenceManager:
         launch_flags: list[str] | None = None,
         *,
         force_reload: bool = False,
+        verified_snapshot: str | None = None,
     ) -> dict[str, Any]:
         selected = ServingBackend(backend) if backend else ServingBackend.llama_cpp_inprocess
         path = Path(model_path).expanduser()
@@ -639,7 +640,7 @@ class InferenceManager:
         with self._lock:
             self._ensure_accepting_locked()
             if (
-                not force_reload
+                not force_reload and verified_snapshot is None
                 and self.provider is not None
                 and self._load_signature == signature
                 and bool(self.provider.health().get("ok"))
@@ -651,7 +652,7 @@ class InferenceManager:
             self._unload_locked()
             provider = self._make_provider(selected)
             profile = {
-                "base_model": resolved_model,
+                "base_model": verified_snapshot or resolved_model,
                 "parameters": merged,
                 "adapter_slots": slots,
                 "launch_flags": launch_flags or [],
@@ -668,7 +669,7 @@ class InferenceManager:
                 raise
             self.provider = provider
             self.backend = selected
-            self.model_path = profile["base_model"]
+            self.model_path = resolved_model
             self.parameters = merged
             self.adapters = slots
             self._load_signature = signature
