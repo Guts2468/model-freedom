@@ -4,7 +4,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
-from typing import BinaryIO
+from collections.abc import Callable
 
 _PATH_CHANGED = {errno.ELOOP, errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", -1)}
 _DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
@@ -73,13 +73,18 @@ def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
         raise
 
 
-def hash_model_file(path: Path, *, copy_to: BinaryIO | None = None) -> tuple[str, str]:
+def hash_model_file(
+    path: Path, *, expected_signature: str | None = None,
+    on_chunk: Callable[[bytes], None] | None = None,
+) -> tuple[str, str]:
     """Stream-hash a regular, non-symlink file and verify it did not change."""
     fd, opened = _open_regular_nofollow(path)
     opened_signature = file_signature(opened)
     digest = hashlib.sha256()
     total = 0
     try:
+        if expected_signature is not None and opened_signature != expected_signature:
+            raise ValueError("Model changed before snapshot copy")
         while True:
             chunk = os.read(fd, CHUNK_SIZE)
             if not chunk:
@@ -87,8 +92,8 @@ def hash_model_file(path: Path, *, copy_to: BinaryIO | None = None) -> tuple[str
             total += len(chunk)
             if total > opened.st_size:
                 raise ValueError("model grew during hashing")
-            if copy_to is not None and copy_to.write(chunk) != len(chunk):
-                raise OSError("Incomplete model snapshot write")
+            if on_chunk is not None:
+                on_chunk(chunk)
             digest.update(chunk)
         final_fd = os.fstat(fd)
         if not stat.S_ISREG(final_fd.st_mode):

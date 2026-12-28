@@ -223,7 +223,8 @@ For automatic loading, the Hub sends the completed job ID to
 identity, reserves that destination against other Hub downloads during startup,
 and starts a fresh llama-server even if the same path was already loaded.
 A stale job or a busy provider blocks the load. Job records expire on restart.
-The server copies the file into a private temporary directory beside the
+Verified startup supports single-file GGUF models only. The server copies
+the file into a private temporary directory beside the
 download and rechecks SHA-256 while copying. Startup uses this snapshot so
 edits to the original cannot change what the provider opens. Allow space for
 a second copy. Insufficient space blocks automatic loading and leaves the

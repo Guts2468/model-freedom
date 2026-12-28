@@ -17,6 +17,7 @@ from app.discovery import model_load_roots
 from app.hooks import combined_output, run_event
 from app.inference import InferenceBusyError, InferenceManager
 from app.providers.base import ServingBackend
+from app.routers.core import is_split_gguf_name
 from app.routers.profiles import InferenceParameters, LoraAdapter
 from app.store import Store
 
@@ -236,14 +237,16 @@ def create_inference_router() -> APIRouter:
         job = downloads.snapshot(payload.job_id)
         if job is None:
             raise HTTPException(status_code=409, detail="Verified download is no longer available")
+        if is_split_gguf_name(Path(job["path"]).name):
+            raise HTTPException(status_code=409, detail="Verified loading requires a single GGUF file")
         model = LoadModelRequest(
             model_path=job["path"], parameters=payload.parameters,
             backend=ServingBackend.llama_server.value,
         )
-        return load_model(request, model, job_id=payload.job_id)
+        return load_model(request, model, verified_job=job)
 
     def load_model(
-        request: Request, payload: LoadModelRequest, *, job_id: str | None = None,
+        request: Request, payload: LoadModelRequest, *, verified_job: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         store = request.app.state.store
         backend = payload.backend or ServingBackend.llama_cpp_inprocess.value
@@ -284,11 +287,12 @@ def create_inference_router() -> APIRouter:
                 if item.get("scale") is None:
                     item["scale"] = item.get("alpha", 1.0)
                 dumped.append(item)
-            if job_id is not None:
-                with request.app.state.downloads.verified_load(job_id, payload.model_path) as snapshot:
+            if verified_job is not None:
+                with request.app.state.downloads.verified_load(verified_job["job_id"], payload.model_path) as snapshot:
                     return manager(request).load(
                         payload.model_path, payload.parameters.model_dump(), [],
                         backend=selected.value, force_reload=True, verified_snapshot=snapshot,
+                        verified_sha256=verified_job["sha256"],
                     )
             return manager(request).load(
                 payload.model_path,

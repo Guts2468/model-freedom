@@ -270,3 +270,56 @@ def test_verified_load_refuses_unavailable_snapshot_space(tmp_path, monkeypatch)
             pytest.fail("insufficient space must block startup")
     assert not manager._verified_loads
     assert not list(tmp_path.glob(".verified-*"))
+
+
+def test_snapshot_replacement_rejected_before_copy(tmp_path, monkeypatch):
+    from app import hub
+
+    manager = DownloadManager()
+    target = tmp_path / "tiny.gguf"
+    job = completed_download(manager, target)
+    original = hub.hash_model_file
+
+    def swap(source, **kwargs):
+        source.write_bytes(b"larger replacement")
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(hub, "hash_model_file", swap)
+    monkeypatch.setattr(manager, "_write_chunk", lambda *args: pytest.fail("copied stale data"))
+    with pytest.raises(RuntimeError, match="before snapshot copy"):
+        with manager.verified_load(job, str(target)):
+            pytest.fail("unexpected load")
+    assert not manager._reservations
+
+
+def test_snapshot_hidden_and_reservation_tracks_remaining_bytes(tmp_path, monkeypatch):
+    from app.discovery import detect_format
+    from app.model_integrity import CHUNK_SIZE
+
+    manager = DownloadManager()
+    target = tmp_path / "tiny.gguf"
+    job = completed_download(manager, target, b"x" * (CHUNK_SIZE + 3))
+    write = manager._write_chunk
+    remaining = []
+
+    def observe(job_id, output, chunk):
+        write(job_id, output, chunk)
+        remaining.append(manager._reservations[job_id][1])
+
+    monkeypatch.setattr(manager, "_write_chunk", observe)
+    with manager.verified_load(job, str(target)) as snapshot:
+        assert detect_format(Path(snapshot)) is None
+        assert remaining == [3, 0]
+
+
+def test_snapshot_rejects_split_metadata(tmp_path):
+    import struct
+
+    data = (b"GGUF" + struct.pack("<IQQQ", 3, 0, 1, 11)
+            + b"split.count" + struct.pack("<II", 4, 2))
+    manager = DownloadManager()
+    target = tmp_path / "renamed.gguf"
+    job = completed_download(manager, target, data)
+    with pytest.raises(RuntimeError, match="single GGUF"):
+        with manager.verified_load(job, str(target)):
+            pytest.fail("unexpected load")

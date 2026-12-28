@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 import httpx
 
-from app.discovery import parse_quantization_from_name
+from app.discovery import parse_gguf_metadata, parse_quantization_from_name
 from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
@@ -164,7 +164,8 @@ class DownloadManager:
             self._writing.add(job_id)
         # Keep credit until the bytes leave the Python buffer. Never hold the
         # manager lock during file writes. The error path releases on failure.
-        handle.write(chunk)
+        if handle.write(chunk) != len(chunk):
+            raise OSError("Incomplete model write")
         handle.flush()
         with self._lock:
             self._writing.remove(job_id)
@@ -211,9 +212,14 @@ class DownloadManager:
                     directory = stack.enter_context(
                         tempfile.TemporaryDirectory(dir=source.parent, prefix=".verified-")
                     )
-                    snapshot = Path(directory) / "model.gguf"
+                    snapshot = Path(directory) / "model.gguf.part"
                     with snapshot.open("xb") as output:
-                        digest, identity = hash_model_file(source, copy_to=output)
+                        digest, identity = hash_model_file(
+                            source, expected_signature=expected_identity,
+                            on_chunk=lambda chunk: self._write_chunk(job_id, output, chunk),
+                        )
+                    if parse_gguf_metadata(snapshot).get("split.count", 1) != 1:
+                        raise RuntimeError("Verified loading requires a single GGUF file")
                 except (OSError, ValueError) as error:
                     raise RuntimeError(f"Verified model snapshot failed: {error}") from error
                 if identity != expected_identity or digest != job["sha256"]:
@@ -224,6 +230,7 @@ class DownloadManager:
         finally:
             with self._lock:
                 self._reservations.pop(job_id, None)
+                self._writing.discard(job_id)
                 self._verified_loads.discard(model_path)
 
     def snapshot(self, job_id: str) -> dict[str, Any] | None:

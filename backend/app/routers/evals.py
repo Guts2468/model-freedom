@@ -133,6 +133,8 @@ def create_evals_router() -> APIRouter:
             result = {
                 "model_path": status.get("model_path"),
                 "model_backend": status.get("backend"),
+                "verified_sha256": status.get("verified_sha256"),
+                "verified_size_bytes": status.get("verified_size_bytes"),
                 "max_tokens": payload.max_tokens,
                 "temperature": payload.temperature,
                 "chunks_per_second": total_chunks / max(total_elapsed, 1e-6),
@@ -165,13 +167,16 @@ def create_evals_router() -> APIRouter:
     @router.post("/export")
     def export_results(request: Request, payload: ExportRequest | None = None) -> dict[str, Any]:
         bench_result = getattr(request.app.state, "last_bench", None) or {}
-        facts = _model_file_facts(bench_result.get("model_path"))
+        digest = bench_result.get("verified_sha256")
+        facts = ({"model_size_bytes": bench_result.get("verified_size_bytes")} if digest
+                 else _model_file_facts(bench_result.get("model_path")))
         lines = [
             "## Bench export",
             "",
             f"- model_path: `{bench_result.get('model_path') or ''}`",
             f"- backend: `{bench_result.get('model_backend') or ''}`",
             f"- model_size_bytes: {facts['model_size_bytes'] if facts['model_size_bytes'] is not None else 'n/a'}",
+            *([f"- verified_sha256: `{digest}`"] if digest else []),
             f"- max_tokens: {bench_result.get('max_tokens', 'n/a')}",
             f"- temperature: {bench_result.get('temperature', 'n/a')}",
             f"- chunks_per_second: {bench_result.get('chunks_per_second', 'n/a')}",

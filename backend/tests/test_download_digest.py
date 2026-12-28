@@ -310,3 +310,17 @@ def test_verified_load_binds_job_and_rejects_replaced_file(tmp_path, monkeypatch
     assert client.post(endpoint, json=unchecked).status_code == 409
     assert client.post(endpoint, json={"job_id": "missing"}).status_code == 409
     assert calls == [b"first", b"other"]
+    digest = hashlib.sha256(b"other").hexdigest()
+    status = client.get("/api/inference/status").json()
+    assert status["verified_sha256"] == digest
+    assert status["verified_size_bytes"] == 5
+    monkeypatch.setattr(app.state.inference, "stream", lambda *a, **kw: iter(["Hello"]))
+    assert client.post("/api/evals/bench", json={"prompt": "Hi"}).status_code == 200
+    report = client.post("/api/evals/export").json()["markdown"]
+    assert digest in report and "model_size_bytes: 5" in report
+    assert client.get("/api/evals/refusals?limit=1").json()["model_hash"] == f"sha256-{digest}"
+    target = tmp_path / "family-00001-of-00002.gguf"
+    shard = publish("org/split", b"shard")
+    assert client.post(endpoint, json=shard).status_code == 409
+    assert client.get("/api/inference/status").json()["verified_sha256"] == digest
+    assert client.post("/api/inference/unload").json()["verified_sha256"] is None
