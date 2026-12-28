@@ -542,7 +542,7 @@ export default function App() {
   // Use the loaded runtime's actual n_ctx/n_gpu_layers when the selected model
   // is already loaded; otherwise use the effective values from the config editor.
   // Never invent defaults when either value is unknown.
-  const matchesLoaded = inferenceStatus.loaded && inferenceStatus.model_path === loadTargetPath;
+  const matchesLoaded = inferenceStatus.loaded && !inferenceStatus.model_file_changed && inferenceStatus.model_path === loadTargetPath;
   const loadedParams = matchesLoaded ? inferenceStatus.parameters ?? null : null;
   const effectiveNCtx = isKnownInt(loadedParams?.n_ctx)
     ? loadedParams.n_ctx
@@ -557,6 +557,8 @@ export default function App() {
       selectedPath={loadTargetPath ?? undefined}
       settings={settings}
       loadedPath={inferenceStatus.model_path}
+      loadedFileChanged={inferenceStatus.model_file_changed}
+      onInferenceStatus={setInferenceStatus}
       refreshKey={advisoryRefreshKey}
       loading={loading}
       nCtx={effectiveNCtx}
@@ -785,7 +787,7 @@ export default function App() {
               <span className="dot" /> {inferenceStatusText}
             </span>
             {inferenceStatus.loaded && (
-              <span className="model-loaded">▣ {loadedModelName}</span>
+              <span className="model-loaded">▣ {loadedModelName}{inferenceStatus.model_file_changed && ' (file changed on disk)'}</span>
             )}
             {inferenceStatus.loaded && (
               <button className="tool-chip danger" onClick={() => void handleUnloadModel()} disabled={loading}>Unload</button>

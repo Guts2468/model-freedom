@@ -26,6 +26,8 @@ from app.resources import (
     owned_pid_filename,
     ownership_token_from_env,
 )
+from app.evals.refusal_harness import model_hash as cheap_model_hash
+from app.model_integrity import file_signature
 from app.providers.base import ServingBackend
 from app.providers.llama_cpp_inprocess import DEFAULT_PARAMETERS, LlamaCppInprocessProvider
 from app.providers.llama_server import LlamaServerProvider, resolve_lora_path
@@ -362,6 +364,9 @@ class InferenceManager:
         self.model_path: str | None = None
         self.verified_sha256: str | None = None
         self.verified_size_bytes: int | None = None
+        self.model_hash: str | None = None
+        self.model_size_bytes: int | None = None
+        self._loaded_file_signature: str | None = None
         self.parameters: dict[str, Any] = {}
         self.adapters: list[dict[str, Any]] = []
         # Serializes load/unload and active-call reservations so two clicks (or
@@ -403,6 +408,14 @@ class InferenceManager:
         provider = self.provider
         health = provider.health() if provider is not None else {}
         loaded = provider is not None and bool(health.get("ok"))
+        model_file_changed = False
+        if (
+            provider is not None
+            and self.backend != ServingBackend.vllm_http
+            and self._loaded_file_signature is not None
+        ):
+            current = self._file_signature(self.model_path)
+            model_file_changed = current != self._loaded_file_signature
         return {
             "backend_available": self._backend_available() if provider is None else True,
             "backends": self._backend_availability(),
@@ -411,6 +424,9 @@ class InferenceManager:
             "model_path": self.model_path,
             "verified_sha256": self.verified_sha256,
             "verified_size_bytes": self.verified_size_bytes,
+            "model_hash": self.model_hash,
+            "model_size_bytes": self.model_size_bytes,
+            "model_file_changed": model_file_changed,
             "parameters": self.parameters,
             "adapters": self.adapters,
             "backend": self.backend.value,
@@ -419,6 +435,15 @@ class InferenceManager:
             "python": sys.version.split()[0],
             "device": "auto",
         }
+
+    @staticmethod
+    def _file_signature(path: str | Path | None) -> str | None:
+        if not path:
+            return None
+        try:
+            return file_signature(Path(path).expanduser().stat())
+        except OSError:
+            return None
 
     def _ensure_idle_locked(self) -> None:
         if self._active_calls:
@@ -514,6 +539,9 @@ class InferenceManager:
         self.model_path = None
         self.verified_sha256 = None
         self.verified_size_bytes = None
+        self.model_hash = None
+        self.model_size_bytes = None
+        self._loaded_file_signature = None
         self.parameters = {}
         self.adapters = []
         self.backend = ServingBackend.llama_server
@@ -650,16 +678,36 @@ class InferenceManager:
         )
         with self._lock:
             self._ensure_accepting_locked()
-            if (
+            reusable = (
                 not force_reload and verified_snapshot is None
                 and self.provider is not None
                 and self._load_signature == signature
                 and bool(self.provider.health().get("ok"))
-            ):
+            )
+            if reusable and selected != ServingBackend.vllm_http:
+                current_signature = self._file_signature(resolved_model)
+                reusable = (
+                    current_signature is not None
+                    and current_signature == self._loaded_file_signature
+                )
+            if reusable:
                 # Duplicate load of the exact same configuration: keep the
                 # already-running server instead of restarting it.
                 return self.status()
             self._ensure_idle_locked()
+            pinned_file_signature = None
+            pinned_hash = None
+            pinned_size = verified_size
+            if selected != ServingBackend.vllm_http:
+                info = Path(resolved_model).stat()
+                pinned_file_signature = file_signature(info)
+                if verified_sha256:
+                    pinned_hash = f"sha256-{verified_sha256}"
+                else:
+                    pinned_hash = cheap_model_hash(resolved_model)
+                    pinned_size = info.st_size
+                    if pinned_file_signature != self._file_signature(resolved_model):
+                        raise RuntimeError("Model file changed while preparing to load")
             self._unload_locked()
             provider = self._make_provider(selected)
             profile = {
@@ -671,6 +719,9 @@ class InferenceManager:
             }
             try:
                 provider.start(profile)
+                if (not verified_snapshot and pinned_file_signature is not None
+                        and self._file_signature(resolved_model) != pinned_file_signature):
+                    raise RuntimeError("Model file changed during startup. Retry the load.")
             except Exception:
                 # Never leave an orphaned server behind after a failed start.
                 try:
@@ -683,6 +734,9 @@ class InferenceManager:
             self.model_path = resolved_model
             self.verified_sha256 = verified_sha256
             self.verified_size_bytes = verified_size
+            self.model_hash = pinned_hash
+            self.model_size_bytes = pinned_size
+            self._loaded_file_signature = pinned_file_signature
             self.parameters = merged
             self.adapters = slots
             self._load_signature = signature

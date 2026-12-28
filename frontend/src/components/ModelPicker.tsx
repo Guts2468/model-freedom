@@ -13,7 +13,7 @@ import {
   isResidentModelBlocked,
   modelKind,
 } from '../lib/advisory';
-import type { HealthStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
+import type { HealthStatus, InferenceStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { parseScaleDraft } from './ChatInterface';
 
@@ -22,6 +22,8 @@ interface ModelPickerProps {
   selectedPath?: string;
   settings: Settings | null;
   loadedPath?: string;
+  loadedFileChanged?: boolean;
+  onInferenceStatus?: (status: InferenceStatus) => void;
   /** Increments on settings changes and model load/unload, even with identical path/config. */
   refreshKey?: number | string;
   loading: boolean;
@@ -169,6 +171,8 @@ export function ModelPicker({
   selectedPath,
   settings,
   loadedPath,
+  loadedFileChanged,
+  onInferenceStatus,
   refreshKey = 0,
   loading,
   nCtx,
@@ -197,6 +201,27 @@ export function ModelPicker({
   const containerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [panelPos, setPanelPos] = useState<PanelPosition | null>(null);
+
+  useEffect(() => {
+    if (!open || loading || !onInferenceStatus) return;
+    let active = true;
+    let timer: number | undefined;
+    async function refresh() {
+      try {
+        const status = await api.inferenceStatus();
+        if (active) onInferenceStatus?.(status);
+      } catch {
+        // Retain the previous status while the local server is unavailable.
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 3000);
+      }
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, loading, onInferenceStatus]);
 
   const updatePosition = () => {
     const anchor = containerRef.current;
@@ -407,7 +432,7 @@ export function ModelPicker({
       <section className="advisory-section" aria-label="Memory advisory">
         <h4>
           Memory advisory · {selected ? selected.path : 'selected local GGUF'}
-          {' '}({loadedPath ? `resident model: ${loadedPath}` : 'no resident model'})
+          {' '}({loadedPath ? `resident model: ${loadedPath}${loadedFileChanged ? ' (file changed on disk)' : ''}` : 'no resident model'})
         </h4>
         {selected && !advisory.skipReason && (
           <div className="estimate-refresh">
@@ -580,7 +605,7 @@ export function ModelPicker({
       <button className="secondary model-picker-toggle" onClick={toggleOpen} title={advisoryTitle}>
         {selected ? selected.name : 'Select model'}
       </button>
-      {selected && selected.path !== loadedPath && (
+      {selected && (loadedFileChanged || selected.path !== loadedPath) && (
         <button className="primary" onClick={onLoad} disabled={loading}>
           {loading ? 'Loading...' : 'Load'}
         </button>

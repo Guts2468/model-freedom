@@ -104,6 +104,7 @@ npm run verify:advisory
 npm run verify:device
 npm run verify:context
 npm run verify:library
+npm run verify:download-space
 ```
 
 **Mounted UI (Playwright Chromium):** install the Python Playwright package and Chromium once, then run the loopback harness:
@@ -140,7 +141,7 @@ Result: 339 passed.
 | POST | /api/models/memory-estimate | Advisory memory estimate (weights + KV cache + runtime headroom) for a local GGUF model |
 | DELETE | /api/models | Remove model from index (does not delete file) |
 | DELETE | /api/models/file | Delete model file only when confirm=true |
-| GET | /api/hub/repo/{owner}/{repo}/variants | List GGUF variants and managed_free_bytes (nullable, opt-in) |
+| GET | /api/hub/repo/{owner}/{repo}/variants | List GGUF variants, managed_free_bytes and managed_available_bytes (nullable, opt-in) |
 | POST | /api/hub/download | Start a download with a fresh destination space check (opt-in) |
 | GET | /api/hub/search?query=... | Search Hugging Face Hub (opt-in) |
 | POST | /api/models/verify | Calculate and cache SHA-256 for a regular file inside model roots |
@@ -201,6 +202,28 @@ Result: 339 passed.
 - Training notes: see `UNSLOTH.md`.
 
 ## Download safeguards
+
+**Load after download** is on by default. Turn it off before starting a
+transfer to keep the current model active and add the new file to **Models**.
+The choice applies when you click Download. If inspection fails, the Hub
+reports that the file was saved and suggests a scan. In download-only mode, replacing a file at the
+same path leaves the earlier model running. Use **Load** to switch. With
+automatic loading enabled, the Hub attempts to load the indexed replacement.
+Local benchmark exports include the running model’s identity and size.
+Refusal reports include its identity.
+
+**Refresh space** checks the managed folder. The variants API reports
+filesystem free space in `managed_free_bytes`. `managed_available_bytes`
+subtracts bytes this app has reserved but has yet to write on the same
+filesystem. A missing estimate does not block a download. The server checks
+space again when writing. The Hub refreshes local space via `GET /api/hub/space`
+after a transfer ends and after verified startup. Availability can briefly
+show as unknown while another transfer is writing on the same device.
+
+A verified 4 GiB download needs 4 GiB for the file and up to another 4 GiB
+for its startup copy. With 6 GiB available, the Hub still lets you download
+the file. Turn off **Load after download** to skip the startup copy.
+The estimate assumes no space is reclaimed from replacing an existing file.
 
 In Model hub, paste a trusted SHA-256 for the exact file into its optional
 field before downloading. The server hashes the incoming bytes as it writes

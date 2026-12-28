@@ -276,6 +276,60 @@ def prepare_auto_discovery(store: Any, database_path: str | Path) -> list[str]:
     return dirs
 
 
+def index_model_file(path: Path, store: ModelStore, gguf_only: bool = False) -> bool:
+    """Index exactly one inspected file, reporting skipped files to the caller."""
+    try:
+        if not path.is_file():
+            return False
+        fmt = detect_format(path)
+        if fmt is None:
+            return False
+        if gguf_only and fmt != "gguf":
+            return False
+        if ".no_exist" in path.parts:
+            return False
+        lowered = path.name.lower()
+        if gguf_only and (
+            lowered.startswith("mmproj")
+            or lowered.startswith("mtp-")
+            or "lora" in lowered
+        ):
+            return False
+        if path.name.endswith(".part"):
+            return False
+        metadata: dict[str, Any] = {}
+        if fmt == "gguf":
+            metadata = parse_gguf_metadata(path)
+            if not metadata:
+                return False
+        elif fmt == "safetensors":
+            metadata = parse_safetensors_metadata(path)
+        stat = path.stat()
+        normalized = _normalize_metadata(fmt, metadata)
+        filename_quant = parse_quantization_from_name(path.name)
+        if filename_quant and not isinstance(normalized.get("quantization"), str):
+            normalized["quantization"] = filename_quant
+        # HF hub cache stores models as snapshot symlinks into blobs/<sha>;
+        # keep the snapshot path so the model shows its real filename.
+        if gguf_only and path.is_symlink():
+            record_path = str(path.absolute())
+        else:
+            record_path = str(path.resolve())
+        store.upsert_model(
+            {
+                "path": record_path,
+                "name": path.name,
+                "format": fmt,
+                "size_bytes": stat.st_size,
+                "modified_at": stat.st_mtime,
+                "metadata": normalized,
+            }
+        )
+        return True
+    except (OSError, PermissionError, ValueError, MemoryError, OverflowError, struct.error):
+        return False
+
+
 def scan_roots(roots: list[str], store: ModelStore, gguf_only: bool = False) -> int:
     found = 0
     for root in roots:
@@ -283,54 +337,6 @@ def scan_roots(roots: list[str], store: ModelStore, gguf_only: bool = False) -> 
         if not root_path.exists():
             continue
         for path in root_path.rglob("*"):
-            try:
-                if not path.is_file():
-                    continue
-                fmt = detect_format(path)
-                if fmt is None:
-                    continue
-                if gguf_only and fmt != "gguf":
-                    continue
-                if ".no_exist" in path.parts:
-                    continue
-                lowered = path.name.lower()
-                if gguf_only and (
-                    lowered.startswith("mmproj")
-                    or lowered.startswith("mtp-")
-                    or "lora" in lowered
-                ):
-                    continue
-                if path.name.endswith(".part"):
-                    continue
-                metadata: dict[str, Any] = {}
-                if fmt == "gguf":
-                    metadata = parse_gguf_metadata(path)
-                    if not metadata:
-                        continue
-                elif fmt == "safetensors":
-                    metadata = parse_safetensors_metadata(path)
-                stat = path.stat()
-                normalized = _normalize_metadata(fmt, metadata)
-                filename_quant = parse_quantization_from_name(path.name)
-                if filename_quant and not isinstance(normalized.get("quantization"), str):
-                    normalized["quantization"] = filename_quant
-                # HF hub cache stores models as snapshot symlinks into blobs/<sha>;
-                # keep the snapshot path so the model shows its real filename.
-                if gguf_only and path.is_symlink():
-                    record_path = str(path.absolute())
-                else:
-                    record_path = str(path.resolve())
-                store.upsert_model(
-                    {
-                        "path": record_path,
-                        "name": path.name,
-                        "format": fmt,
-                        "size_bytes": stat.st_size,
-                        "modified_at": stat.st_mtime,
-                        "metadata": normalized,
-                    }
-                )
+            if index_model_file(path, store, gguf_only):
                 found += 1
-            except (OSError, PermissionError, ValueError, MemoryError, OverflowError, struct.error):
-                continue
     return found

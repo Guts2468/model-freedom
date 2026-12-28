@@ -143,6 +143,60 @@ class DownloadManager:
         self._published_identities: dict[str, str] = {}
         # Destination paths reserved by active verified_load contexts.
         self._verified_loads: set[str] = set()
+        # Monotonic per-device revision bumped on reservation/write changes.
+        self._revisions: dict[int, int] = {}
+
+    def _revision_locked(self, dev: int) -> int:
+        return self._revisions.get(dev, 0)
+
+    def _bump_revision_locked(self, dev: int) -> None:
+        self._revisions[dev] = self._revisions.get(dev, 0) + 1
+
+    def _release_reservation_locked(self, job_id: str) -> None:
+        released = self._reservations.pop(job_id, None)
+        if released is not None:
+            self._bump_revision_locked(released[0])
+
+    def _reserved_bytes_locked(self, dev: int) -> int:
+        return sum(n for device, n in self._reservations.values() if device == dev)
+
+    def _writing_on_device_locked(self, dev: int) -> bool:
+        for job_id in self._writing:
+            reservation = self._reservations.get(job_id)
+            if reservation is not None and reservation[0] == dev:
+                return True
+        return False
+
+    def space_snapshot(
+        self, directory: Path, probe: Callable[[Path], int | None] | None = None
+    ) -> tuple[int | None, int | None]:
+        """Return raw free and unreserved bytes from one filesystem sample."""
+        sample = probe or disk_free_bytes
+        try:
+            dev = directory.stat().st_dev
+        except OSError:
+            dev = None
+        if dev is None:
+            rev = None
+        else:
+            with self._lock:
+                rev = self._revision_locked(dev)
+        try:
+            raw = sample(directory)
+        except OSError:
+            raw = None
+        if type(raw) is not int or raw < 0:
+            return None, None
+        if dev is None:
+            return raw, None
+        with self._lock:
+            if (
+                self._revision_locked(dev) != rev
+                or self._writing_on_device_locked(dev)
+            ):
+                return raw, None
+            reserved = self._reserved_bytes_locked(dev)
+            return raw, max(0, raw - reserved)
 
     def _reserve(self, job_id: str, directory: Path, needed: int) -> None:
         dev = directory.stat().st_dev
@@ -150,29 +204,36 @@ class DownloadManager:
             if self._jobs[job_id]["cancel_requested"]:
                 raise InterruptedError("cancelled")
             free = disk_free_bytes(directory)
-            reserved = sum(n for device, n in self._reservations.values() if device == dev)
+            reserved = self._reserved_bytes_locked(dev)
             if free is not None and free - reserved < needed:
                 raise RuntimeError(
                     f"Insufficient disk space: need {needed} bytes, {max(0, free - reserved)} available"
                 )
+            previous = self._reservations.get(job_id)
+            if previous is not None and previous[0] != dev:
+                self._bump_revision_locked(previous[0])
             self._reservations[job_id] = (dev, needed)
+            self._bump_revision_locked(dev)
 
     def _write_chunk(self, job_id: str, handle: Any, chunk: bytes) -> None:
         with self._lock:
             if self._jobs[job_id]["cancel_requested"]:
                 raise InterruptedError("cancelled")
             self._writing.add(job_id)
+            dev = self._reservations[job_id][0]
+            self._bump_revision_locked(dev)
         # Keep credit until the bytes leave the Python buffer. Never hold the
         # manager lock during file writes. The error path releases on failure.
         if handle.write(chunk) != len(chunk):
             raise OSError("Incomplete model write")
         handle.flush()
         with self._lock:
-            self._writing.remove(job_id)
             dev, remaining = self._reservations[job_id]
             if self._jobs[job_id]["cancel_requested"]:
                 raise InterruptedError("cancelled")
+            self._writing.remove(job_id)
             self._reservations[job_id] = (dev, remaining - len(chunk))
+            self._bump_revision_locked(dev)
 
     @contextmanager
     def verified_load(self, job_id: str, model_path: str):
@@ -225,11 +286,11 @@ class DownloadManager:
                 if identity != expected_identity or digest != job["sha256"]:
                     raise RuntimeError("Model changed while preparing verified load")
                 with self._lock:
-                    self._reservations.pop(job_id, None)
+                    self._release_reservation_locked(job_id)
                 yield str(snapshot)
         finally:
             with self._lock:
-                self._reservations.pop(job_id, None)
+                self._release_reservation_locked(job_id)
                 self._writing.discard(job_id)
                 self._verified_loads.discard(model_path)
 
@@ -245,7 +306,7 @@ class DownloadManager:
         filename: str,
         target: Path,
         stream_factory: Callable[..., Any] | None = None,
-        on_complete: Callable[[Path], None] | None = None,
+        on_complete: Callable[[Path], bool | None] | None = None,
         expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         expected_sha256 = validate_expected_sha256(expected_sha256)
@@ -293,7 +354,7 @@ class DownloadManager:
             if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
                 return dict(job)
             if job_id not in self._writing:
-                self._reservations.pop(job_id, None)
+                self._release_reservation_locked(job_id)
             job["cancel_requested"] = True
             job["status"] = "cancelled"
             return dict(job)
@@ -316,7 +377,7 @@ class DownloadManager:
         filename: str,
         target: Path,
         stream_factory: Callable[..., Any] | None,
-        on_complete: Callable[[Path], None] | None,
+        on_complete: Callable[[Path], bool | None] | None,
         expected_sha256: str | None = None,
     ) -> None:
         part = target.with_name(f"{target.name}.{job_id}.part")
@@ -406,13 +467,13 @@ class DownloadManager:
                         raise RuntimeError("Published model is not a regular file")
                     self._published_identities[job_id] = file_signature(published)
                 self._indexing.add(job_id)
-            if on_complete is not None:
-                on_complete(target)
+            indexed = on_complete(target) if on_complete is not None else None
             with self._lock:
                 self._indexing.discard(job_id)
                 self._writing.discard(job_id)
-                self._reservations.pop(job_id, None)
+                self._release_reservation_locked(job_id)
                 job.update(
+                    indexed=indexed,
                     status="complete",
                     bytes_downloaded=written,
                     total_bytes=written,
@@ -426,7 +487,7 @@ class DownloadManager:
                 error = RuntimeError(f"{error}. Partial file cleanup failed: {cleanup}")
             with self._lock:
                 self._writing.discard(job_id)
-                self._reservations.pop(job_id, None)
+                self._release_reservation_locked(job_id)
                 self._indexing.discard(job_id)
                 job = self._jobs[job_id]
                 if not job["cancel_requested"]:

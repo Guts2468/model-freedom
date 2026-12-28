@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import { formatVariantSize, managedSpaceSnapshot, variantSpaceProjection } from '../lib/downloadSpace';
+import { formatBinaryBytes } from '../lib/advisory';
+import {
+  formatVariantSize,
+  managedSpaceSnapshot,
+  variantSpaceProjection,
+  verifiedStartupSpaceProjection,
+} from '../lib/downloadSpace';
 import type { DownloadJob, HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
 import { isValidSha256Hex } from '../lib/modelLibrary';
 
@@ -44,8 +50,10 @@ export function ModelHub({
   const [results, setResults] = useState<HFModel[]>([]);
   const [activeRepo, setActiveRepo] = useState<string | null>(null);
   const [variants, setVariants] = useState<HubVariant[]>([]);
-  const [managedFreeBytes, setManagedFreeBytes] = useState<number | null | undefined>(undefined);
+  const [spaceSnapshot, setSpaceSnapshot] = useState(() => managedSpaceSnapshot(undefined));
   const [spaceLoading, setSpaceLoading] = useState(false);
+  const [loadAfterDownload, setLoadAfterDownload] = useState(true);
+  const [submittedLoadAfterDownload, setSubmittedLoadAfterDownload] = useState(true);
   const [job, setJob] = useState<DownloadJob | null>(null);
   const [expectedChecksums, setExpectedChecksums] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -54,10 +62,29 @@ export function ModelHub({
   const downloadedDigest = job?.sha256 && isValidSha256Hex(job.sha256) ? job.sha256.trim().toLowerCase() : null;
   const checksumVerified = job?.status === 'complete' && job.checksum_verified === true
     && !!submittedDigest && downloadedDigest === submittedDigest;
-  const loadedJobId = useRef<string | null>(null);
+  const handledJobId = useRef<string | null>(null);
   const variantRequestRef = useRef(0);
+  const spaceRevision = useRef(0);
   const optedIn = !!settings?.hf_opt_in;
   const optedInRef = useRef(optedIn);
+
+  // Space is shared across repositories. A transfer invalidates only the
+  // balance, so an in-flight repository switch can still populate its rows.
+  const invalidateSpace = () => {
+    spaceRevision.current += 1;
+    setSpaceSnapshot(managedSpaceSnapshot(undefined));
+  };
+
+  const refreshLocalSpace = () => {
+    if (!optedInRef.current) return;
+    invalidateSpace();
+    const revision = spaceRevision.current;
+    void api.hf.space().then(data => {
+      if (revision === spaceRevision.current && optedInRef.current) {
+        setSpaceSnapshot(managedSpaceSnapshot(data.managed_free_bytes, data.managed_available_bytes));
+      }
+    }).catch(() => { /* Keep the estimate unknown on older or unavailable servers. */ });
+  };
 
   useEffect(() => {
     optedInRef.current = optedIn;
@@ -65,17 +92,26 @@ export function ModelHub({
       return;
     }
     variantRequestRef.current += 1;
+    spaceRevision.current += 1;
     setActiveRepo(null);
     setVariants([]);
     setExpectedChecksums({});
-    setManagedFreeBytes(undefined);
+    setSpaceSnapshot(managedSpaceSnapshot(undefined));
     setSpaceLoading(false);
     setBusy(false);
   }, [optedIn]);
 
   useEffect(() => () => {
     variantRequestRef.current += 1;
+    spaceRevision.current += 1;
   }, []);
+
+  useEffect(() => {
+    if (!job || (job.status !== 'complete' && job.status !== 'error' && job.status !== 'cancelled')) {
+      return;
+    }
+    refreshLocalSpace();
+  }, [job]);
 
   useEffect(() => {
     api.hf.recommended().then(data => setRecommended(data.models || [])).catch(e => {
@@ -103,23 +139,29 @@ export function ModelHub({
   }, [job]);
 
   useEffect(() => {
-    if (job?.status !== 'complete' || job.error || loadedJobId.current === job.job_id) {
+    if (job?.status !== 'complete' || job.error || handledJobId.current === job.job_id) {
       return;
     }
     if (submittedDigest && !checksumVerified) {
       setError('The server did not confirm the expected SHA-256. Automatic loading was blocked.');
       return;
     }
-    loadedJobId.current = job.job_id;
+    handledJobId.current = job.job_id;
     void (async () => {
       try {
         await onLoaded();
+        if (!submittedLoadAfterDownload || job.indexed === false) return;
         if (!llamaAvailable) {
           setError('llama-server is not available, so the downloaded model cannot be loaded.');
           return;
         }
         if (submittedDigest) {
-          await api.loadVerifiedDownload(job.job_id, parameters);
+          invalidateSpace();
+          try {
+            await api.loadVerifiedDownload(job.job_id, parameters);
+          } finally {
+            refreshLocalSpace();
+          }
         } else {
           await api.loadModel(job.path, parameters, [], 'llama_server');
         }
@@ -130,7 +172,7 @@ export function ModelHub({
         setError(e instanceof Error ? e.message : 'Load after download failed');
       }
     })();
-  }, [job, submittedDigest, checksumVerified, llamaAvailable, onLoaded, onOpenChat, parameters]);
+  }, [job, submittedDigest, checksumVerified, llamaAvailable, onLoaded, onOpenChat, parameters, submittedLoadAfterDownload]);
 
   const enableHub = async () => {
     setBusy(true);
@@ -170,12 +212,13 @@ export function ModelHub({
     }
     const requestId = variantRequestRef.current + 1;
     variantRequestRef.current = requestId;
+    const revision = ++spaceRevision.current;
     if (mode === 'open') {
       setBusy(true);
       setActiveRepo(repoId);
       setVariants([]);
     }
-    setManagedFreeBytes(undefined);
+    setSpaceSnapshot(managedSpaceSnapshot(undefined));
     setSpaceLoading(true);
     setError(null);
     try {
@@ -186,7 +229,9 @@ export function ModelHub({
       }
       setActiveRepo(repoId);
       setVariants(Array.isArray(data?.variants) ? data.variants : []);
-      setManagedFreeBytes(data?.managed_free_bytes);
+      if (revision === spaceRevision.current) {
+        setSpaceSnapshot(managedSpaceSnapshot(data?.managed_free_bytes, data?.managed_available_bytes));
+      }
     } catch (e) {
       if (requestId !== variantRequestRef.current || !optedInRef.current) {
         return;
@@ -225,7 +270,7 @@ export function ModelHub({
       return;
     }
     const variant = variants.find(item => item.filename === filename);
-    if (spaceLoading || !variant || !variantSpaceProjection(managedFreeBytes, variant.size_bytes).canDownload) {
+    if (spaceLoading || !variant || !variantSpaceProjection(spaceSnapshot.availableBytes, variant.size_bytes).canDownload) {
       return;
     }
     const rawChecksum = expectedChecksums[checksumFieldKey(activeRepo, filename)] ?? '';
@@ -233,14 +278,18 @@ export function ModelHub({
       return;
     }
     const expectedSha256 = rawChecksum.trim();
+    const loadAfterDownloadChoice = loadAfterDownload;
+    invalidateSpace();
     setBusy(true);
     setError(null);
     try {
       const started = await api.hf.download(activeRepo, filename, { expectedSha256 });
-      setManagedFreeBytes(undefined);
+      invalidateSpace();
       setSubmittedDigest(expectedSha256.toLowerCase());
+      setSubmittedLoadAfterDownload(loadAfterDownloadChoice);
       setJob(started);
     } catch (e) {
+      refreshLocalSpace();
       setError(e instanceof Error ? e.message : 'Download failed to start');
     } finally {
       setBusy(false);
@@ -260,8 +309,6 @@ export function ModelHub({
   };
 
   const progress = job?.total_bytes ? Math.min(100, Math.round((job.bytes_downloaded / job.total_bytes) * 100)) : 0;
-  const spaceSnapshot = managedSpaceSnapshot(managedFreeBytes);
-
   return (
     <div className="model-hub">
       <h2>Model hub</h2>
@@ -313,10 +360,20 @@ export function ModelHub({
             aria-label="Managed disk space"
             aria-busy={spaceLoading}
           >
-            <span className="hub-space-text" role="status" aria-live="polite">
-              Managed storage{' '}
-              <strong className="hub-space-value">{spaceLoading ? 'Checking…' : spaceSnapshot.text}</strong>
-            </span>
+            <div className="hub-space-details" role="status" aria-live="polite">
+              {spaceLoading ? (
+                <span className="hub-space-text">
+                  Managed storage <strong className="hub-space-value">Checking…</strong>
+                </span>
+              ) : (
+                <>
+                  <span className={`hub-space-text hub-space-available ${spaceSnapshot.status}`}>
+                    {spaceSnapshot.availableText}
+                  </span>
+                  <span className="hub-space-text hub-space-raw">{spaceSnapshot.rawText}</span>
+                </>
+              )}
+            </div>
             <button
               type="button"
               className="secondary hub-space-refresh"
@@ -327,9 +384,23 @@ export function ModelHub({
               <span aria-hidden="true">↻</span> Refresh space
             </button>
           </div>
+          <div className="hub-load-option">
+            <input
+              id="hub-load-after-download"
+              type="checkbox"
+              checked={loadAfterDownload}
+              onChange={event => setLoadAfterDownload(event.target.checked)}
+              aria-describedby="hub-load-after-download-hint"
+            />
+            <label htmlFor="hub-load-after-download">Load after download</label>
+            <span id="hub-load-after-download-hint" className="hub-load-hint">
+              Turn off to save the file and keep your current model active.
+            </span>
+          </div>
           {variants.map((variant, index) => {
-            const projection = variantSpaceProjection(managedFreeBytes, variant.size_bytes);
+            const projection = variantSpaceProjection(spaceSnapshot.availableBytes, variant.size_bytes);
             const spaceHintId = `hub-variant-space-${index}`;
+            const startupHintId = `hub-variant-startup-${index}`;
             const shortageTitle = projection.status === 'shortage' && projection.reason
               ? `${projection.label}: ${projection.reason}`
               : undefined;
@@ -338,6 +409,11 @@ export function ModelHub({
             const checksumError = expectedSha256Error(expectedChecksum);
             const checksumInputId = `hub-variant-sha-${index}`;
             const checksumErrorId = `${checksumInputId}-error`;
+            const startupProjection = verifiedStartupSpaceProjection(
+              spaceSnapshot.availableBytes,
+              variant.size_bytes,
+              expectedChecksum,
+            );
             return (
               <div key={variant.filename} className="variant-row" data-space={projection.status}>
                 <div className="variant-info">
@@ -346,14 +422,37 @@ export function ModelHub({
                   <div
                     id={spaceHintId}
                     className={`variant-space ${projection.status}`}
-                    title={projection.status === 'unknown' ? 'Managed disk space or file size is unknown.' : undefined}
+                    title={projection.status === 'unknown' ? 'Available managed disk space or file size is unknown.' : undefined}
                   >
-                    <span className="variant-space-label">Managed disk:</span>{' '}
-                    <span className="variant-space-value">{projection.label}</span>
+                    <span className="variant-space-label">After download:</span>{' '}
+                    <span className="variant-space-value">{spaceLoading ? 'Checking…' : projection.label}</span>
                     {projection.status === 'shortage' && projection.reason && (
                       <span className="variant-space-reason"> — {projection.reason}</span>
                     )}
                   </div>
+                  {startupProjection && (
+                    <div
+                      id={startupHintId}
+                      className={`variant-startup-space ${startupProjection.status}`}
+                      role="note"
+                      aria-label="Verified startup space projection (advisory)"
+                    >
+                      <span className="variant-startup-label">Verified startup:</span>{' '}
+                      <span className="variant-startup-value">{spaceLoading ? 'Checking…' : startupProjection.label}</span>
+                      {!spaceLoading && (
+                        <span className="variant-startup-detail">
+                          {startupProjection.requiredBytes !== null
+                            && startupProjection.downloadBytes !== null
+                            && startupProjection.extraCopyBytes !== null
+                            ? ` Needs ${formatBinaryBytes(startupProjection.requiredBytes)} (${formatBinaryBytes(startupProjection.downloadBytes)} download + ${formatBinaryBytes(startupProjection.extraCopyBytes)} extra copy).`
+                            : ' Required space is unknown.'}
+                        </span>
+                      )}
+                      <span className="variant-startup-advisory">
+                        {spaceLoading ? '' : ` ${startupProjection.advisory}`}
+                      </span>
+                    </div>
+                  )}
                   <div className="variant-checksum">
                     <label htmlFor={checksumInputId}>Expected SHA-256 (optional)</label>
                     <input
@@ -385,7 +484,7 @@ export function ModelHub({
                     className="primary"
                     onClick={() => void download(variant.filename)}
                     disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload || !!checksumError}
-                    aria-describedby={spaceHintId}
+                    aria-describedby={startupProjection ? `${spaceHintId} ${startupHintId}` : spaceHintId}
                     title={shortageTitle}
                   >
                     Download
@@ -401,6 +500,7 @@ export function ModelHub({
         <section className="download-job">
           <h3>Download {job.filename}</h3>
           <p>Status: {job.status}</p>
+          {!submittedLoadAfterDownload && <p className="muted">Download only. This job will not load a model.</p>}
           <div className="progress-bar"><div style={{ width: `${progress}%` }} /></div>
           <p className="muted">{job.bytes_downloaded} / {job.total_bytes ?? '?'} bytes</p>
           {job.status === 'complete' && (
@@ -419,6 +519,9 @@ export function ModelHub({
           )}
           {(job.status === 'queued' || job.status === 'running') && (
             <button className="danger" onClick={() => void cancel()}>Cancel</button>
+          )}
+          {job.status === 'complete' && job.indexed === false && (
+            <p role="alert">File saved but missing from Models. Check the file and run Scan in Models.</p>
           )}
           {job.error && <div className="error">{job.error}</div>}
         </section>

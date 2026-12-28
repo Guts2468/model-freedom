@@ -271,6 +271,7 @@ export interface HealthStatus {
 }
 
 export interface InferenceStatus {
+  model_file_changed?: boolean;
   backend_available: boolean;
   loaded: boolean;
   model_path?: string;
@@ -403,6 +404,7 @@ export interface RecommendedModel {
 export type DownloadJobStatus = 'queued' | 'running' | 'complete' | 'error' | 'cancelled';
 
 export interface DownloadJob {
+  indexed?: boolean | null;
   job_id: string;
   status: DownloadJobStatus;
   repo_id: string;

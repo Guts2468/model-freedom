@@ -324,3 +324,31 @@ def test_verified_load_binds_job_and_rejects_replaced_file(tmp_path, monkeypatch
     assert client.post(endpoint, json=shard).status_code == 409
     assert client.get("/api/inference/status").json()["verified_sha256"] == digest
     assert client.post("/api/inference/unload").json()["verified_sha256"] is None
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_download_reports_exact_file_index_result(tmp_path, monkeypatch, valid):
+    import struct
+
+    app = create_app(tmp_path / "test.db", serve_frontend=False)
+    client = TestClient(app)
+    assert client.get("/api/hub/space").status_code == 403
+    client.post("/api/settings", json={"hf_opt_in": True})
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
+    models = tmp_path / "models"
+    (models / "sibling.gguf").write_bytes(header)
+    monkeypatch.setattr("app.hub.httpx.stream", lambda *a, **kw: FakeResponse(
+        [header if valid else b"invalid header"]))
+    job = client.post("/api/hub/download", json={
+        "repo_id": "org/model", "filename": "target.gguf",
+    }).json()
+    result = wait_job(app.state.downloads, job["job_id"])
+    assert result["status"] == "complete" and result["indexed"] is valid
+    assert (models / "target.gguf").exists()
+    names = {item["name"] for item in app.state.store.list_models()}
+    assert ("target.gguf" in names) is valid
+    assert "sibling.gguf" not in names
+    monkeypatch.setattr("app.routers.core.disk_free_bytes", lambda directory: 90)
+    assert client.get("/api/hub/space").json() == {
+        "managed_free_bytes": 90, "managed_available_bytes": 90,
+    }
