@@ -45,19 +45,18 @@ def _estimated_tokens(text: str) -> int:
 
 
 def _cache_key(text: str, status: dict, port: int, raw: Any) -> tuple | None:
-    model = status.get("model_path")
-    instance = None
-    if raw is not None:
-        # A restarted server can reuse both the port and the file path.
-        process = getattr(raw, "process", None)
-        try:
-            instance = weakref.ref(process if process is not None else raw)
-            hash(instance)
-        except TypeError:
-            return None
-    elif not model:
+    # A status snapshot cannot distinguish restarts at the same port and path.
+    if raw is None:
         return None
-    return (instance, str(model), port, hashlib.sha1(text.encode("utf-8")).digest())
+    process = getattr(raw, "process", None)
+    owner = process if process is not None else raw
+    try:
+        instance = weakref.ref(owner)
+        hash(instance)
+    except TypeError:
+        return None
+    digest = hashlib.sha1(text.encode("utf-8")).digest()
+    return (id(owner), instance, str(status.get("model_path")), port, digest)
 
 
 def count_tokens(text: str, provider: Any = None) -> int:

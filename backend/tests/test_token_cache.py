@@ -48,11 +48,11 @@ def test_unavailable_or_unsupported_backend_uses_estimate():
     assert provider.calls == 1
 
 
-def test_status_only_requires_model_identity_to_cache(monkeypatch):
+def test_status_only_never_reuses_counts_across_restarts(monkeypatch):
     transport = Tokenizer(5)
     monkeypatch.setattr(token_count.httpx, "post", transport.post)
     status = {"loaded": True, "backend": "llama_server", "port": 18188}
-    for size, path in [(5, None), (6, None), (7, "first"), (8, "second")]:
+    for size, path in [(5, None), (6, None), (7, "first"), (8, "second"), (9, "second")]:
         transport.size = size
         status["model_path"] = path
         assert token_count.count_tokens("status only", status) == size
