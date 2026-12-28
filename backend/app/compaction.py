@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from app.context_models import CompactionUpdate, merge_task_state
-from app.store import Store
+from app.store import Store, SummaryConflictError
 from app.token_count import count_tokens
 
 RECENT_TAIL_MESSAGES = 8
@@ -25,18 +25,26 @@ Preserve the existing goal, constraints, definition_of_done, and open_questions 
 Use empty values when a field is unknown. Do not invent facts. Do not wrap the JSON in code fences."""
 
 
-def _deps(context_deps: Any) -> tuple[Any, Any, bool]:
+def _deps(context_deps: Any) -> tuple[Any, Any, bool, Any]:
     if isinstance(context_deps, dict):
         manager = context_deps.get("inference") or context_deps.get("manager")
         provider = context_deps.get("token_provider") or context_deps.get("provider_status")
-        return manager, provider, bool(context_deps.get("allow_compaction", True))
+        allowed = bool(context_deps.get("allow_compaction", True))
+        pin = context_deps.get("pin") or context_deps.get("lease")
+        if pin is not None:
+            pinned_provider = getattr(pin, "provider", None)
+            if pinned_provider is not None:
+                provider = pinned_provider
+        return manager, provider, allowed, pin
     manager = context_deps if callable(getattr(context_deps, "complete", None)) else None
-    return manager, context_deps, True
+    return manager, context_deps, True, None
 
 
-def _loaded(manager: Any) -> bool:
+def _loaded(manager: Any, provider_status: Any = None) -> bool:
     if manager is None or not callable(getattr(manager, "complete", None)):
         return False
+    if isinstance(provider_status, dict) and "loaded" in provider_status:
+        return bool(provider_status["loaded"])
     try:
         status = manager.status() if callable(getattr(manager, "status", None)) else {"loaded": True}
         return bool(status.get("loaded", True))
@@ -148,19 +156,26 @@ def compact_chat(
     ``force=True`` (the manual compact endpoint) skips the auto-compaction
     hysteresis threshold.
     """
-    chat = store.get_chat(chat_id)
-    if chat is None:
+    snapshot = store.get_compaction_snapshot(chat_id)
+    if snapshot is None:
         return _result(store, chat_id, updated=False, reason="chat_not_found")
     dialogue = [
-        message for message in chat["messages"] if message.get("role") in {"user", "assistant"}
+        message
+        for message in snapshot["messages"]
+        if message.get("role") in {"user", "assistant"}
     ]
     if len(dialogue) < MIN_COMPACTION_MESSAGES:
         return _result(store, chat_id, updated=False, reason="insufficient_messages")
 
-    manager, provider, allowed = _deps(context_deps)
+    manager, provider, allowed, pin = _deps(context_deps)
+    provider_status = (
+        context_deps.get("provider_status") if isinstance(context_deps, dict) else None
+    )
     if not allowed:
         return _result(store, chat_id, updated=False, reason="compaction_disabled")
-    previous = store.get_active_summary(chat_id)
+    previous = snapshot["summary"]
+    expected_version = int(snapshot["transcript_version"])
+    expected_summary_id = int(previous["id"]) if previous else None
     eligible = dialogue[:-RECENT_TAIL_MESSAGES]
     covered_through = int(previous["last_message_id"]) if previous else -1
     candidates = [message for message in eligible if int(message["id"]) > covered_through]
@@ -168,7 +183,7 @@ def compact_chat(
         return _result(store, chat_id, updated=False, reason="nothing_to_compact")
     if not force and len(candidates) < MIN_NEW_MESSAGES_FOR_COMPACTION:
         return _result(store, chat_id, updated=False, reason="below_threshold")
-    if not _loaded(manager):
+    if not _loaded(manager, provider_status):
         return _result(store, chat_id, updated=False, reason="model_not_loaded")
 
     first_id = int(previous["first_message_id"]) if previous else int(candidates[0]["id"])
@@ -185,15 +200,20 @@ def compact_chat(
     update: CompactionUpdate | None = None
     for _attempt in range(2):
         try:
+            complete_kwargs: dict[str, Any] = {
+                "parameters": {"max_tokens": 700},
+                "adapters": None,
+                "tools": None,
+                "tool_choice": "none",
+            }
+            if pin is not None:
+                complete_kwargs["pin"] = pin
             response = manager.complete(
                 [
                     {"role": "system", "content": _SUMMARY_INSTRUCTION},
                     {"role": "user", "content": stage_one},
                 ],
-                parameters={"max_tokens": 700},
-                adapters=None,
-                tools=None,
-                tool_choice="none",
+                **complete_kwargs,
             )
             message = response.get("message") or {}
             update = _parse_update(str(message.get("content") or ""))
@@ -203,14 +223,19 @@ def compact_chat(
 
     if update is None:
         content = _fallback_summary(covered, previous)
-        summary = store.save_summary(
-            chat_id,
-            first_id,
-            last_id,
-            content,
-            count_tokens(content, provider),
-            _source_hash(covered),
-        )
+        try:
+            summary = store.save_summary(
+                chat_id,
+                first_id,
+                last_id,
+                content,
+                count_tokens(content, provider),
+                _source_hash(covered),
+                expected_version=expected_version,
+                expected_summary_id=expected_summary_id,
+            )
+        except SummaryConflictError:
+            return _result(store, chat_id, updated=False, reason="stale_summary")
         return _result(
             store,
             chat_id,
@@ -228,18 +253,23 @@ def compact_chat(
     state_output = bool(
         (set(update.model_fields_set) - {"summary"}) or update.task_state.model_fields_set
     )
-    if store.chat_state_exists(chat_id) or (
+    should_update_state = store.chat_state_exists(chat_id) or (
         state_output and any(merged.model_dump().values())
-    ):
-        store.upsert_chat_state(chat_id, merged.model_dump())
-    summary = store.save_summary(
-        chat_id,
-        first_id,
-        last_id,
-        content,
-        count_tokens(content, provider),
-        _source_hash(covered),
     )
+    try:
+        summary = store.save_summary(
+            chat_id,
+            first_id,
+            last_id,
+            content,
+            count_tokens(content, provider),
+            _source_hash(covered),
+            expected_version=expected_version,
+            expected_summary_id=expected_summary_id,
+            state_fields=merged.model_dump() if should_update_state else None,
+        )
+    except SummaryConflictError:
+        return _result(store, chat_id, updated=False, reason="stale_summary")
     return _result(
         store, chat_id, updated=True, rejections=rejections
     ) | {"summary": summary, "state": store.get_chat_state(chat_id), "tokens": summary["tokens"]}

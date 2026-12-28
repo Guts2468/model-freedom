@@ -1,13 +1,7 @@
-"""Provider lifecycle and chat-scoped provider pins.
+"""Provider lifecycle and request-scoped provider leases.
 
-Remaining gaps outside the single /api/chat/stream request scope:
-- /api/evals/bench and /api/evals/refusals stream multiple prompts without a
-  pin; each individual stream call is reserved, but a load between iterations
-  can switch providers mid-eval.
-- /api/context/{chat_id}/compact snapshots status then calls compact_chat
-  without a pin (compaction invoked inside /api/chat/stream is pinned).
-- Pin lifetime is one HTTP stream; multi-request client flows are not pinned
-  across request boundaries.
+Chat streams, evaluations and manual compaction reserve their provider for
+one request. A separate HTTP request may use a different provider.
 """
 
 from __future__ import annotations
@@ -312,10 +306,10 @@ class InferenceBusyError(RuntimeError):
 
 
 class ProviderLease:
-    """Pinned provider identity for the lifetime of one chat request.
+    """Pinned provider identity for the lifetime of one request.
 
-    A lease holds a reservation (and therefore blocks replacement/unload) from
-    chat validation until the response stream is closed. Calls made with this
+    A lease holds a reservation (and therefore blocks replacement/unload) until
+    the caller releases it. Calls made with this
     lease always target the captured provider, never a later replacement.
     """
 
