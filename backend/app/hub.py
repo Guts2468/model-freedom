@@ -1,6 +1,7 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -22,6 +23,7 @@ from app.resources import device_status, disk_free_bytes
 
 REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
 SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+DOWNLOAD_BATCH_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
 CATALOG_PATH = Path(__file__).resolve().parent / "data" / "recommended_models.json"
 
@@ -386,6 +388,29 @@ class DownloadManager:
         with self._lock:
             self._threads.clear()
 
+    def _download_batches(self, job_id: str, response: Any, total: int | None) -> Iterator[bytes]:
+        """Check every network read but reserve, flush and report in bounded batches."""
+        pending = bytearray()
+        received = 0
+        for frame in response.iter_bytes(chunk_size=None):
+            if self._is_cancelled(job_id):
+                raise InterruptedError("cancelled")
+            received += len(frame)
+            if received > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("Download exceeds the maximum allowed size")
+            if total is not None and received > total:
+                raise RuntimeError("Download size does not match Content-Length")
+            view = memoryview(frame)
+            while view:
+                count = min(DOWNLOAD_BATCH_BYTES - len(pending), len(view))
+                pending.extend(view[:count])
+                view = view[count:]
+                if len(pending) == DOWNLOAD_BATCH_BYTES:
+                    yield bytes(pending)
+                    pending.clear()
+        if pending:
+            yield bytes(pending)
+
     def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -450,17 +475,8 @@ class DownloadManager:
                 if self._is_cancelled(job_id):
                     raise InterruptedError("cancelled")
                 with part.open("wb") as handle:
-                    # Observe cancellation on each network read, even for trickling responses.
-                    for chunk in response.iter_bytes(chunk_size=None):
-                        if self._is_cancelled(job_id):
-                            raise InterruptedError("cancelled")
+                    for chunk in self._download_batches(job_id, response, total_bytes):
                         chunk_len = len(chunk)
-                        if chunk_len == 0:
-                            continue
-                        if written + chunk_len > MAX_DOWNLOAD_BYTES:
-                            raise RuntimeError("Download exceeds the maximum allowed size")
-                        if total_bytes is not None and written + chunk_len > total_bytes:
-                            raise RuntimeError("Download size does not match Content-Length")
                         if total_bytes is None:
                             self._reserve(job_id, target.parent, chunk_len)
                         self._write_chunk(job_id, handle, chunk)

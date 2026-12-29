@@ -1,9 +1,11 @@
 """Exercise isolated database sessions through the same API and FTS paths as the desktop."""
+import os
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import struct
 from threading import Barrier
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -57,6 +59,7 @@ def test_memory_chat_concurrent_requests_and_search(tmp_path, monkeypatch):
         assert {hit["content"] for hit in hits} == {f"memorymarker entry {i}" for i in range(6)}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX symlinks")
 def test_memory_scan_skips_unusable_roots_and_symlink_loops(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     header = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
@@ -102,6 +105,7 @@ def test_memory_scan_dedupes_overlapping_roots(tmp_path, monkeypatch):
         ]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX symlinks")
 def test_memory_scan_scans_explicit_symlinked_root(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     header = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
