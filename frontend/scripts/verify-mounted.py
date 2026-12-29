@@ -984,7 +984,7 @@ def run_checks(app_url):
             route.fulfill(status=404, json={"detail": "Download job not found"})
         page.wait_for_timeout(650)
         report("missing job releases controls without restarting or loading",
-               "Download status unavailable" in job_panel.inner_text() and download_button(1).is_enabled()
+               "Status: unavailable" in job_panel.inner_text() and download_button(1).is_enabled()
                and len(held) == 1 and load_paths == before_loads
                and sum(url.endswith("/hub/download/verified") for url in hub_requests) == starts + 1,
                job_panel.inner_text()[:150])
@@ -1012,6 +1012,16 @@ def run_checks(app_url):
         job_panel.get_by_text("Download status unavailable", exact=False).wait_for(timeout=3000)
         report("missing job during cancellation releases controls",
                download_button(1).is_enabled() and load_paths == before_loads, "no automatic load")
+
+        start_running("denied")
+        page.route("**/api/hub/downloads/denied", lambda route: route.fulfill(
+            status=403, json={"detail": "Forbidden"}))
+        with page.expect_response("**/api/hub/downloads/denied"):
+            download_button(1).click()
+        job_panel.get_by_text("HTTP 403", exact=False).wait_for(timeout=3000)
+        report("permanent status failure releases controls without claiming transfer failure",
+               "Status: unavailable" in job_panel.inner_text() and not cancel.count()
+               and download_button(1).is_enabled() and load_paths == before_loads, job_panel.inner_text()[:150])
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})

@@ -18,8 +18,9 @@ function fire(delay) {
 
 const original = { setTimeout, clearTimeout };
 globalThis.setTimeout = (fn, ms) => {
-  timers.set(fn, ms);
-  return fn;
+  const handle = () => fn();
+  timers.set(handle, ms);
+  return handle;
 };
 globalThis.clearTimeout = fn => timers.delete(fn);
 try {
@@ -66,6 +67,26 @@ try {
     await fire(500);
     assert.equal(observed.at(-1), status);
     assert.equal(timers.size, 0);
+  }
+  for (const fail of [false, true]) {
+    const dispose = pollDownload('a', async job_id => {
+      if (fail) throw new Error('offline');
+      return { job_id, status: 'running' };
+    }, () => dispose(), () => dispose(), assert.fail);
+    await fire(500);
+    assert.equal(timers.size, 0, 'callback disposal must prevent rescheduling');
+  }
+
+  for (const status of [400, 401, 403, 404, 410, 501, 408, 425, 429, 500, 502, 503, 504]) {
+    const events = [];
+    const dispose = pollDownload('a', async () => {
+      throw Object.assign(new Error(), { status });
+    }, assert.fail, () => events.push('retry'), code => events.push(code));
+    await fire(500);
+    const retry = [408, 425, 429, 500, 502, 503, 504].includes(status);
+    assert.deepEqual(events, [retry ? 'retry' : status]);
+    assert.equal(timers.size, Number(retry));
+    dispose();
   }
   console.log('PASS download polling backoff, recovery, timeout, disposal and terminal states');
 } finally {

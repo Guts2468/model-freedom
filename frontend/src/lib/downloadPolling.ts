@@ -1,11 +1,19 @@
 import type { DownloadJob } from '../types';
 
-export function isActiveDownload(job: DownloadJob | null): job is DownloadJob & { status: 'queued' | 'running' } {
+export type DownloadView = DownloadJob | (Omit<DownloadJob, 'status'> & {
+  status: 'unavailable';
+  httpStatus: number;
+});
+
+export function isActiveDownload(job: DownloadView | null): job is DownloadJob & { status: 'queued' | 'running' } {
   return job?.status === 'queued' || job?.status === 'running';
 }
 
-export function isMissingJob(error: unknown): boolean {
-  return error instanceof Error && 'status' in error && error.status === 404;
+export function httpStatus(error: unknown): number | undefined {
+  if (error && typeof error === 'object' && 'status' in error &&
+      typeof error.status === 'number' && error.status >= 400 && error.status <= 599) {
+    return error.status;
+  }
 }
 
 /** A status request never starts, cancels or resumes a transfer. */
@@ -14,7 +22,7 @@ export function pollDownload(
   fetchStatus: (id: string, signal: AbortSignal) => Promise<DownloadJob>,
   onStatus: (job: DownloadJob) => void,
   onRetry: (seconds: number) => void,
-  onMissing: () => void,
+  onUnavailable: (status: number) => void,
 ) {
   let stopped = false;
   let retrySeconds = 1;
@@ -37,11 +45,13 @@ export function pollDownload(
       }
     } catch (error) {
       if (stopped) return;
-      if (isMissingJob(error)) {
-        onMissing();
+      const status = httpStatus(error);
+      if (status && ![408, 425, 429, 500, 502, 503, 504].includes(status)) {
+        onUnavailable(status);
         return;
       }
       onRetry(retrySeconds);
+      if (stopped) return;
       timer = setTimeout(poll, retrySeconds * 1000);
       retrySeconds = Math.min(8, retrySeconds * 2);
       return;
@@ -50,7 +60,7 @@ export function pollDownload(
     }
     retrySeconds = 1;
     onStatus(next);
-    if (isActiveDownload(next)) timer = setTimeout(poll, 500);
+    if (!stopped && isActiveDownload(next)) timer = setTimeout(poll, 500);
   }
 
   return () => {
