@@ -1142,6 +1142,25 @@ def run_checks(app_url):
         report("late File Tools response cannot restore revoked Hub consent",
                opt_in.is_visible() and not search.count(), "stale POST")
 
+        toggle = page.locator(".sidebar-tools-toggle")
+        assert "On" in toggle.inner_text()
+        pending_health = []
+        page.route("**/api/health", pending_health.append, times=1)
+        page.route("**/api/settings", lambda route: route.fulfill(status=503, json={"detail": "Read unavailable"})
+                   if route.request.method == "GET" else route.continue_(), times=2)
+        with page.expect_request("**/api/health"):
+            toggle.click()
+        report("successful File Tools write survives a failed settings read",
+               "Off" in toggle.inner_text() and not api("/api/settings")["file_tools_enabled"], toggle.inner_text())
+        with page.expect_response("**/api/health"):
+            toggle.click()
+        with page.expect_response("**/api/health"):
+            pending_health[0].fulfill(status=503, json={"detail": "Obsolete health failure"})
+        page.wait_for_timeout(150)
+        report("newer toggle wins over stale health errors",
+               "On" in toggle.inner_text() and api("/api/settings")["file_tools_enabled"]
+               and not page.get_by_text("Obsolete health failure", exact=False).count(), toggle.inner_text())
+
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})
         calculations = []

@@ -312,10 +312,14 @@ export default function App() {
         setError(e instanceof Error ? e.message : 'Failed to load settings');
       }
     }
+    if (revision !== settingsRevision.current) return;
     try {
-      setHealth(await api.health());
+      const nextHealth = await api.health();
+      if (revision === settingsRevision.current) setHealth(nextHealth);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load runtime status');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to load runtime status');
+      }
     }
   };
 
@@ -524,13 +528,19 @@ export default function App() {
   };
 
   const toggleFileTools = async () => {
-    const next = !(settings?.file_tools_enabled ?? false);
+    const revision = settingsRevision.current;
+    const next = !settings?.file_tools_enabled;
     try {
-      await api.updateSettings({ file_tools_enabled: next });
-      // A delayed mutation response may predate a newer Hub consent change.
+      const saved = await api.updateSettings({ file_tools_enabled: next });
+      // Preserve the confirmed switch if refresh fails. Never replay unrelated consent.
+      if (revision === settingsRevision.current) {
+        setSettings(current => current ? { ...current, file_tools_enabled: saved.file_tools_enabled } : saved);
+      }
       await refreshRuntime();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to update access mode');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to update access mode');
+      }
     }
   };
 
