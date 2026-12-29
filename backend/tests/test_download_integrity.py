@@ -213,6 +213,7 @@ def test_rejects_bad_content_length_and_empty_downloads(
 
 
 def test_cap_is_checked_before_writes(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(hub, "DOWNLOAD_BATCH_BYTES", 5)
     monkeypatch.setattr(hub, "MAX_DOWNLOAD_BYTES", 8)
     manager = DownloadManager()
     target = tmp_path / "tiny.gguf"
@@ -431,6 +432,7 @@ def test_index_failure_never_signals_completion(tmp_path):
 
 
 def test_unknown_length_rechecks_disk_before_each_chunk(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub, "DOWNLOAD_BATCH_BYTES", 4)
     manager = DownloadManager()
     target = tmp_path / "tiny.gguf"
     target.write_bytes(b"OLD")
@@ -442,3 +444,52 @@ def test_unknown_length_rechecks_disk_before_each_chunk(tmp_path, monkeypatch):
     assert final["status"] == "error" and "disk space" in final["error"]
     assert final["bytes_downloaded"] == 4
     assert target.read_bytes() == b"OLD" and not list(tmp_path.glob("*.part"))
+
+
+def test_cancel_observed_between_small_http_reads(tmp_path: Path) -> None:
+    from contextlib import closing, contextmanager
+
+    manager = DownloadManager()
+    ready = threading.Event()
+    overread = threading.Event()
+
+    def trickle():
+        assert ready.wait(3)
+        manager.cancel(job["job_id"])
+        yield b"x"
+        overread.set()
+        yield b"y"
+
+    @contextmanager
+    def stream(*args, **kwargs):
+        with closing(hub.httpx.Response(200, content=trickle())) as response:
+            yield response
+
+    job = manager.start(repo_id="org/model", filename="tiny.gguf",
+                        target=tmp_path / "tiny.gguf", stream_factory=stream)
+    worker = manager._threads[job["job_id"]]
+    ready.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    assert manager.snapshot(job["job_id"])["status"] == "cancelled"
+    assert not overread.is_set()
+    assert not list(tmp_path.glob("tiny.gguf*"))
+
+
+def test_small_frames_are_batched_and_large_frames_split(tmp_path, monkeypatch):
+    manager = DownloadManager()
+    target = tmp_path / "tiny.gguf"
+    writes = []
+    write = manager._write_chunk
+
+    def record(job_id, handle, chunk):
+        writes.append(len(chunk))
+        write(job_id, handle, chunk)
+
+    monkeypatch.setattr(manager, "_write_chunk", record)
+    frames = [b"x" * 1024] * 1024 + [b"y" * (1024 * 1024 + 3)]
+    job = manager.start(repo_id="org/model", filename=target.name, target=target,
+                        stream_factory=stream_factory(FakeResponse(frames)))
+    assert wait_job(manager, job["job_id"])["status"] == "complete"
+    assert writes == [1024 * 1024, 1024 * 1024, 3]
+    assert target.read_bytes() == b"".join(frames)

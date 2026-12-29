@@ -1,6 +1,8 @@
 import json
 import sqlite3
-from collections.abc import Iterable
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,14 +55,53 @@ def empty_chat_state() -> dict[str, Any]:
 class Store:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        self._memory: sqlite3.Connection | None = None
+        self._memory_lock = threading.RLock() if self.path == Path(":memory:") else None
+        if self._memory_lock is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self._memory = sqlite3.connect(":memory:", check_same_thread=False)
+        try:
+            if self._memory is not None:
+                self._configure(self._memory)
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+    @staticmethod
+    def _configure(connection: sqlite3.Connection) -> None:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Keep a memory database alive and serialize through commit or rollback."""
+        if self._memory_lock is None:
+            with closing(sqlite3.connect(self.path)) as connection, connection:
+                self._configure(connection)
+                yield connection
+            return
+        with self._memory_lock:
+            if self._memory is None:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._memory.in_transaction:
+                raise sqlite3.ProgrammingError("Nested store transactions are unsupported")
+            with self._memory as connection:
+                yield connection
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+
+    def close(self) -> None:
+        if self._memory_lock is not None:
+            with self._memory_lock:
+                if self._memory is not None:
+                    self._memory.close()
+                    self._memory = None
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -449,9 +490,7 @@ class Store:
         return profiles
 
     def update_profile(self, profile_id: int, config: dict[str, Any]) -> dict[str, Any] | None:
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._write_transaction() as connection:
             row = connection.execute(
                 "SELECT id, config_json FROM profiles WHERE id = ?", (profile_id,)
             ).fetchone()
@@ -465,14 +504,8 @@ class Store:
                 "UPDATE profiles SET name = ?, config_json = ? WHERE id = ?",
                 (merged.get("name", existing.get("name", "")), json.dumps(merged), profile_id),
             )
-            connection.commit()
             merged["id"] = profile_id
             return merged
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def delete_profile(self, profile_id: int) -> None:
         with self._connect() as connection:
@@ -678,9 +711,7 @@ class Store:
         Returns (assistant_message_id, transcript_version). Raises
         TranscriptConflictError when the transcript changed while generation ran.
         """
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._write_transaction() as connection:
             version_row = connection.execute(
                 "SELECT transcript_version FROM chats WHERE id = ?", (chat_id,)
             ).fetchone()
@@ -734,14 +765,7 @@ class Store:
                 )
             self._sync_tool_result_fts(connection, chat_id)
             self._bump_transcript_version(connection, chat_id)
-            new_version = current_version + 1
-            connection.commit()
-            return assistant_message_id, new_version
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+            return assistant_message_id, current_version + 1
 
     def get_run_for_assistant_message(self, chat_id: int, assistant_message_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -921,9 +945,7 @@ class Store:
         expected_state_exists: bool | object = _UNSET,
         state_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._write_transaction() as connection:
             if expected_version is not _UNSET:
                 version_row = connection.execute(
                     "SELECT transcript_version FROM chats WHERE id = ?", (chat_id,)
@@ -988,14 +1010,7 @@ class Store:
             ).fetchone()
             if row is None:
                 raise RuntimeError("Summary could not be read")
-            summary = dict(row)
-            connection.commit()
-            return summary
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+            return dict(row)
 
     def list_summary_ranges(self, chat_id: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
