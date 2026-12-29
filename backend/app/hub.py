@@ -10,6 +10,7 @@ import stat
 import tempfile
 import threading
 import uuid
+from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import Any, Callable
 
@@ -145,6 +146,8 @@ class DownloadManager:
         self._verified_loads: set[str] = set()
         # Monotonic per-device revision bumped on reservation/write changes.
         self._revisions: dict[int, int] = {}
+        self._threads: WeakValueDictionary[str, threading.Thread] = WeakValueDictionary()
+        self._shutting_down = False
 
     def _revision_locked(self, dev: int) -> int:
         return self._revisions.get(dev, 0)
@@ -312,6 +315,8 @@ class DownloadManager:
         expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("Download manager is shutting down")
             if resolved_target in self._verified_loads:
                 raise RuntimeError("Model file is reserved by an active verified load")
             for existing in self._jobs.values():
@@ -332,32 +337,54 @@ class DownloadManager:
                 "checksum_verified": False,
             }
             self._jobs[job_id] = job
-        thread = threading.Thread(
-            target=self._run,
-            args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
-            daemon=True,
-        )
-        initial = dict(job)
-        try:
-            thread.start()
-        except RuntimeError:
-            with self._lock:
+            thread = threading.Thread(
+                target=self._run,
+                args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
+                daemon=True,
+            )
+            self._threads[job_id] = thread
+            initial = dict(job)
+            try:
+                thread.start()
+            except RuntimeError:
                 self._jobs.pop(job_id, None)
-            raise
+                self._threads.pop(job_id, None)
+                raise
         return initial
+
+    def _cancel_locked(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
+            return dict(job)
+        if job_id not in self._writing:
+            self._release_reservation_locked(job_id)
+        job["cancel_requested"] = True
+        job["status"] = "cancelled"
+        return dict(job)
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return None
-            if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
-                return dict(job)
-            if job_id not in self._writing:
-                self._release_reservation_locked(job_id)
-            job["cancel_requested"] = True
-            job["status"] = "cancelled"
-            return dict(job)
+            return self._cancel_locked(job_id)
+
+    def shutdown(self) -> None:
+        """Reject new downloads, cancel active jobs, and join workers outside the lock."""
+        with self._lock:
+            self._shutting_down = True
+            for job_id, job in self._jobs.items():
+                if job["status"] in {"queued", "running"}:
+                    self._cancel_locked(job_id)
+            threads = [
+                thread
+                for thread in self._threads.values()
+                if thread is not threading.current_thread()
+            ]
+        # Workers acquire self._lock while unwinding; never hold it across join.
+        for thread in threads:
+            thread.join()
+        with self._lock:
+            self._threads.clear()
 
     def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:

@@ -10,8 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_module
+from app import resources
 from app.main import create_app
-from app.resources import DB_FILENAME, repo_data_dir
+from app.resources import DB_FILENAME
 
 
 @pytest.fixture(autouse=True)
@@ -154,7 +155,7 @@ def test_memory_discovery_uses_only_managed_models_dir(tmp_path: Path) -> None:
     hf_hub = home / ".cache" / "huggingface" / "hub"
     hf_hub.mkdir(parents=True, exist_ok=True)
     write_gguf(hf_hub / "hub-model.gguf")
-    repo_models = repo_data_dir() / "models"
+    repo_models = resources.repo_data_dir() / "models"
     repo_models.mkdir(parents=True, exist_ok=True)
     write_gguf(repo_models / "repo-model.gguf")
 
@@ -233,17 +234,28 @@ def test_memory_cleanup_runs_when_inference_shutdown_fails(
 
         monkeypatch.setattr(store, "close", tracked_close)
 
-    class BrokenInference:
-        def shutdown(self) -> None:
-            raise RuntimeError("shutdown boom")
+    downloads = app.state.downloads
+    shutdown_downloads = downloads.shutdown
 
-    app.state.inference = BrokenInference()
+    def drain_downloads():
+        assert root.is_dir() and not close_calls
+        shutdown_downloads()
+
+    monkeypatch.setattr(downloads, "shutdown", drain_downloads)
+
+    def broken_shutdown(timeout: float | None = None) -> None:
+        raise RuntimeError("shutdown boom")
+
     with pytest.raises(RuntimeError, match="shutdown boom"):
         with TestClient(app) as client:
             assert client.get("/api/health").status_code == 200
             assert root.is_dir()
+            monkeypatch.setattr(app.state.inference, "shutdown", broken_shutdown)
 
     assert not root.exists()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        downloads.start(repo_id="org/model", filename="test.gguf", target=root / "test.gguf",
+                        stream_factory=lambda *args, **kwargs: pytest.fail("unexpected download"))
     if callable(original_close):
         assert close_calls == [1]
 

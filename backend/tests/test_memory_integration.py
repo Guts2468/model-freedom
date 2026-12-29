@@ -13,7 +13,7 @@ from app.retrieval import _search_messages, ensure_indexed
 def test_memory_scan_never_reintroduces_host_roots(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     host = Path.home() / "models"
-    host.mkdir()
+    host.mkdir(exist_ok=True)
     header = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
     (host / "outside.gguf").write_bytes(header)
     app = create_app(":memory:", serve_frontend=False)
@@ -24,7 +24,9 @@ def test_memory_scan_never_reintroduces_host_roots(tmp_path, monkeypatch):
         assert managed.parent != tmp_path
         assert app.state.store.list_models() == []
         (managed / "inside.gguf").write_bytes(header)
-        assert client.post("/api/scan").json()["total"] == 1
+        app.state.store.add_scan_root(str(managed / ".." / managed.name))
+        result = client.post("/api/scan").json()
+        assert result["total"] == result["found"] == 1
         assert app.state.store.get_setting("auto_model_dirs") == [str(managed.resolve())]
         assert [item["name"] for item in app.state.store.list_models()] == ["inside.gguf"]
     assert not managed.exists()
@@ -53,3 +55,18 @@ def test_memory_chat_concurrent_requests_and_search(tmp_path, monkeypatch):
         ensure_indexed(app.state.store, chat_id)
         hits = _search_messages(app.state.store, chat_id, "memorymarker", 10, [])
         assert {hit["content"] for hit in hits} == {f"memorymarker entry {i}" for i in range(6)}
+
+
+def test_memory_startup_indexes_managed_models(monkeypatch):
+    from app import main
+
+    original = main.managed_models_dir
+
+    def populated(path):
+        folder = original(path)
+        (folder / "ready.gguf").write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+        return folder
+
+    monkeypatch.setattr(main, "managed_models_dir", populated)
+    with TestClient(create_app(":memory:", serve_frontend=False)) as client:
+        assert [row["name"] for row in client.get("/api/models").json()] == ["ready.gguf"]

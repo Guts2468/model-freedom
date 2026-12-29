@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.discovery import prepare_auto_discovery
+from app.discovery import prepare_auto_discovery, scan_roots
 from app.hub import DownloadManager
 from app.inference import InferenceManager
 from app.resources import (
@@ -65,6 +65,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resources = getattr(app.state, "_memory_resources", None)
         if resources is not None:
             cleanup.callback(resources.close)
+            cleanup.callback(app.state.downloads.shutdown)
         try:
             yield
         finally:
@@ -123,7 +124,9 @@ def _build_app(database_path: Path, store: Store, serve_frontend: bool | None) -
     app.state.last_refusals = None
     app.state.downloads = DownloadManager()
     if store.path == Path(":memory:"):
-        store.set_setting("auto_model_dirs", [str(managed_models_dir(database_path).resolve())])
+        roots = [str(managed_models_dir(database_path).resolve())]
+        store.set_setting("auto_model_dirs", roots)
+        scan_roots(roots, store)
     else:
         prepare_auto_discovery(store, database_path)
 

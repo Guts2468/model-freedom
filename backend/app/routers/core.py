@@ -373,7 +373,9 @@ def create_core_router(store: Store) -> APIRouter:
     def scan(request: Request) -> dict[str, Any]:
         if store.path == Path(":memory:"):
             managed = str(managed_models_dir(request.app.state.database_path).resolve())
-            roots = list(dict.fromkeys([managed, *store.list_scan_roots()]))
+            roots = list(dict.fromkeys(
+                str(Path(root).expanduser().resolve()) for root in [managed, *store.list_scan_roots()]
+            ))
         else:
             prepare_auto_discovery(store, request.app.state.database_path)
             roots = store.list_scan_roots()
