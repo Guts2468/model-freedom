@@ -329,7 +329,9 @@ const UNSET_SETTINGS = {
 };
 
 await check('MiB fields convert to exact bytes and distinguish blank from zero', () => {
-  assert.deepEqual([...ADVISORY_CACHE_TYPES], ['f16', 'bf16', 'f32', 'q8_0', 'q4_0']);
+  assert.deepEqual([...ADVISORY_CACHE_TYPES], [
+'f16', 'fp16', 'f32', 'fp32', 'bf16', 'q8_0', 'q4_0', 'q4_1', 'q5_0', 'q5_1',
+]);
   assert.equal(MIB_BYTES, 1048576);
   assert.equal(formatBytesAsMib(null), '');
   assert.equal(formatBytesAsMib(undefined), '');
@@ -386,13 +388,52 @@ await check('dirty-only patch preserves untouched byte precision and clears expl
   });
 
   const invalid = buildAdvisoryPatch(
-    { ...drafts, memory_estimate_cache_type_v: 'q4_1', memory_estimate_reserve_bytes: '-5' },
+    { ...drafts, memory_estimate_cache_type_v: 'q9_9', memory_estimate_reserve_bytes: '-5' },
     { memory_estimate_cache_type_v: true, memory_estimate_reserve_bytes: true },
   );
   assert.equal(invalid.patch.memory_estimate_cache_type_v, undefined);
   assert.equal(invalid.patch.memory_estimate_reserve_bytes, undefined);
-  assert.match(invalid.errors.memory_estimate_cache_type_v, /f16, bf16, f32, q8_0, q4_0/);
+  assert.match(invalid.errors.memory_estimate_cache_type_v, /f16, fp16, f32, fp32, bf16, q8_0, q4_0, q4_1, q5_0, q5_1/);
   assert.match(invalid.errors.memory_estimate_reserve_bytes, /nonnegative decimal/i);
+});
+
+await check('all estimator formats patch exactly for K and V and preserve server aliases', () => {
+  const supported = ['f16', 'fp16', 'f32', 'fp32', 'bf16', 'q8_0', 'q4_0', 'q4_1', 'q5_0', 'q5_1'];
+  for (const format of supported) {
+    for (const key of ['memory_estimate_cache_type_k', 'memory_estimate_cache_type_v']) {
+      const drafts = { ...draftsFromSettings(null), [key]: format };
+      const { patch, errors } = buildAdvisoryPatch(drafts, { [key]: true });
+      assert.deepEqual(errors, {}, `${format} should be accepted for ${key}`);
+      assert.deepEqual(patch, { [key]: format }, `${format} must stay exact for ${key}`);
+    }
+  }
+
+  const stored = {
+    ...UNSET_SETTINGS,
+    memory_estimate_cache_type_k: 'fp16',
+    memory_estimate_cache_type_v: 'vision_alias',
+  };
+  const drafts = draftsFromSettings(stored);
+  assert.equal(drafts.memory_estimate_cache_type_k, 'fp16', 'stored alias kept exact');
+  assert.equal(drafts.memory_estimate_cache_type_v, 'vision_alias', 'unknown server value kept for fallback');
+  assert.deepEqual(buildAdvisoryPatch(drafts, {}), { patch: {}, errors: {} }, 'untouched fields omitted');
+
+  const untouchedInvalid = buildAdvisoryPatch(
+    { ...drafts, memory_estimate_cache_type_k: 'q9_9', memory_estimate_cache_type_v: 'q5_1' },
+    { memory_estimate_cache_type_v: true },
+  );
+  assert.deepEqual(untouchedInvalid.errors, {}, 'untouched invalid draft is not validated');
+  assert.deepEqual(untouchedInvalid.patch, { memory_estimate_cache_type_v: 'q5_1' });
+
+  const cleared = buildAdvisoryPatch(
+    { ...drafts, memory_estimate_cache_type_k: UNSET, memory_estimate_cache_type_v: '' },
+    { memory_estimate_cache_type_k: true, memory_estimate_cache_type_v: true },
+  );
+  assert.deepEqual(cleared.errors, {});
+  assert.deepEqual(cleared.patch, {
+    memory_estimate_cache_type_k: null,
+    memory_estimate_cache_type_v: null,
+  });
 });
 
 // Hook harness: a minimal React hooks runtime so useMemoryEstimate can be

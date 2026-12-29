@@ -160,17 +160,25 @@ def _trace_runtime(
         )
         runtime["adapter_bytes"] = None
 
+    settings = store.get_settings(
+        (
+            SETTING_CACHE_TYPE_K,
+            SETTING_CACHE_TYPE_V,
+            SETTING_RUNTIME_OVERHEAD,
+            SETTING_RESERVE,
+        )
+    )
     cache_k = _flag_value(loaded.get("launch_flags") or [], _CACHE_K_FLAGS)
     cache_v = _flag_value(loaded.get("launch_flags") or [], _CACHE_V_FLAGS)
     if cache_k is None:
-        cache_k = store.get_setting(SETTING_CACHE_TYPE_K)
+        cache_k = settings.get(SETTING_CACHE_TYPE_K)
         if cache_k is None:
             reasons.append(
                 "cache_type_k is unavailable: loaded launch flags have no "
                 "--cache-type-k/-ctk and memory_estimate_cache_type_k is unset"
             )
     if cache_v is None:
-        cache_v = store.get_setting(SETTING_CACHE_TYPE_V)
+        cache_v = settings.get(SETTING_CACHE_TYPE_V)
         if cache_v is None:
             reasons.append(
                 "cache_type_v is unavailable: loaded launch flags have no "
@@ -181,7 +189,7 @@ def _trace_runtime(
     if cache_v is not None:
         runtime["cache_type_v"] = cache_v
 
-    overhead = store.get_setting(SETTING_RUNTIME_OVERHEAD)
+    overhead = settings.get(SETTING_RUNTIME_OVERHEAD)
     if overhead is None:
         reasons.append(
             "runtime_overhead_bytes is unavailable: "
@@ -190,7 +198,7 @@ def _trace_runtime(
     else:
         runtime["runtime_overhead_bytes"] = overhead
 
-    reserve = store.get_setting(SETTING_RESERVE)
+    reserve = settings.get(SETTING_RESERVE)
     if reserve is None:
         reasons.append(
             "reserve_bytes is unavailable: memory_estimate_reserve_bytes is unset"

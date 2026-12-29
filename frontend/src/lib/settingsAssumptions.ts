@@ -1,7 +1,18 @@
 import type { Settings, SettingsUpdate } from '../types';
 
 /** Advisory KV cache format choices exposed in Settings. Unset means no assumption. */
-export const ADVISORY_CACHE_TYPES = ['f16', 'bf16', 'f32', 'q8_0', 'q4_0'] as const;
+export const ADVISORY_CACHE_TYPES = [
+  'f16',
+  'fp16',
+  'f32',
+  'fp32',
+  'bf16',
+  'q8_0',
+  'q4_0',
+  'q4_1',
+  'q5_0',
+  'q5_1',
+] as const;
 export type AdvisoryCacheType = (typeof ADVISORY_CACHE_TYPES)[number];
 export const UNSET = 'unset';
 export const MIB_BYTES = 1024 * 1024;

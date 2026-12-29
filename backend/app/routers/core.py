@@ -63,6 +63,23 @@ _ADVISORY_SETTING_KEYS = (
     "memory_estimate_runtime_overhead_bytes",
     "memory_estimate_reserve_bytes",
 )
+_BOOLEAN_SETTING_DEFAULTS = {
+    "hf_opt_in": False,
+    "file_tools_enabled": False,
+    "vllm_opt_in": False,
+    "setup_complete": False,
+    "skill_router_enabled": True,
+}
+_SETTING_KEYS = (*_BOOLEAN_SETTING_DEFAULTS, *_ADVISORY_SETTING_KEYS)
+
+
+def _settings_response(values: dict[str, Any]) -> dict[str, Any]:
+    response: dict[str, Any] = {}
+    for key, default in _BOOLEAN_SETTING_DEFAULTS.items():
+        response[key] = bool(values.get(key, default))
+    for key in _ADVISORY_SETTING_KEYS:
+        response[key] = values.get(key)
+    return response
 
 
 class SettingsUpdate(BaseModel):
@@ -333,42 +350,23 @@ def create_core_router(store: Store) -> APIRouter:
 
     @router.get("/settings")
     def get_settings() -> dict[str, Any]:
-        return {
-            "hf_opt_in": bool(store.get_setting("hf_opt_in", False)),
-            "file_tools_enabled": bool(store.get_setting("file_tools_enabled", False)),
-            "vllm_opt_in": bool(store.get_setting("vllm_opt_in", False)),
-            "setup_complete": bool(store.get_setting("setup_complete", False)),
-            "skill_router_enabled": bool(store.get_setting("skill_router_enabled", True)),
-            "memory_estimate_cache_type_k": store.get_setting("memory_estimate_cache_type_k"),
-            "memory_estimate_cache_type_v": store.get_setting("memory_estimate_cache_type_v"),
-            "memory_estimate_runtime_overhead_bytes": store.get_setting(
-                "memory_estimate_runtime_overhead_bytes"
-            ),
-            "memory_estimate_reserve_bytes": store.get_setting("memory_estimate_reserve_bytes"),
-        }
+        return _settings_response(store.get_settings(_SETTING_KEYS))
 
     @router.post("/settings")
     def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
-        provided = payload.model_fields_set
-        if "hf_opt_in" in provided and payload.hf_opt_in is not None:
-            store.set_setting("hf_opt_in", payload.hf_opt_in)
-        if "file_tools_enabled" in provided and payload.file_tools_enabled is not None:
-            store.set_setting("file_tools_enabled", payload.file_tools_enabled)
-        if "vllm_opt_in" in provided and payload.vllm_opt_in is not None:
-            store.set_setting("vllm_opt_in", payload.vllm_opt_in)
-        if "setup_complete" in provided and payload.setup_complete is not None:
-            store.set_setting("setup_complete", payload.setup_complete)
-        if "skill_router_enabled" in provided and payload.skill_router_enabled is not None:
-            store.set_setting("skill_router_enabled", payload.skill_router_enabled)
-        for key in _ADVISORY_SETTING_KEYS:
-            if key not in provided:
-                continue
-            value = getattr(payload, key)
-            if value is None:
-                store.delete_setting(key)
-            else:
-                store.set_setting(key, value)
-        return get_settings()
+        updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+        deletes = [
+            key for key in _ADVISORY_SETTING_KEYS
+            if key in payload.model_fields_set and getattr(payload, key) is None
+        ]
+        if not updates and not deletes:
+            return get_settings()
+        snapshot = store.update_settings(
+            updates,
+            deletes=deletes,
+            snapshot_keys=_SETTING_KEYS,
+        )
+        return _settings_response(snapshot)
 
     @router.get("/scan-roots")
     def list_scan_roots() -> dict[str, Any]:

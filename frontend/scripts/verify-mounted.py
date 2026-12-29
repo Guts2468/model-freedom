@@ -625,6 +625,8 @@ def run_checks(app_url):
         page.keyboard.press("Tab")
         tab_in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
         report("tab keeps focus inside settings", tab_in_settings, f"in_settings={tab_in_settings}")
+        page.select_option("#advisory-cache-k", "q5_1")
+        page.select_option("#advisory-cache-v", "q4_1")
         page.fill("#advisory-overhead", "12")
         api("/__harness/config", {"settings_fail": True})
         page.click("button:has-text('Save Settings')")
@@ -633,6 +635,23 @@ def run_checks(app_url):
         err = page.locator(".settings-panel .error").inner_text()
         report("failed save keeps draft and shows error", kept == "12" and "fail" in err.lower(), f"draft={kept!r} err={err!r}")
         api("/__harness/config", {"settings_fail": False})
+        # A different client changes an untouched switch while this draft is open.
+        api("/api/settings", {"vllm_opt_in": True})
+        save = page.get_by_role("button", name="Save Settings")
+        vllm = page.get_by_role("checkbox", name="Enable optional vLLM HTTP backend", exact=False)
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
+            save.click()
+        page.wait_for_selector("#advisory-cache-k:not([disabled])")
+        saved = api("/api/settings")
+        report("retry saves both cache formats and preserves external changes",
+               saved["memory_estimate_cache_type_k"] == "q5_1"
+               and saved["memory_estimate_cache_type_v"] == "q4_1"
+               and saved["vllm_opt_in"] and vllm.is_checked(), str(saved))
+        vllm.uncheck()
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
+            save.click()
+        page.wait_for_selector("#advisory-cache-k:not([disabled])")
+        report("explicit switch change persists", not api("/api/settings")["vllm_opt_in"], "vLLM disabled")
 
         page.locator(".settings-panel").focus()
         page.keyboard.press("Shift+Tab")

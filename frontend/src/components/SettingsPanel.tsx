@@ -43,7 +43,7 @@ const NAV_OPTIONS: Array<{ id: NavTab; label: string }> = [
 ];
 
 export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChanged }: SettingsPanelProps) {
-  const [, setSettings] = useState<Settings | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState<string>('');
   const [hfOptIn, setHfOptIn] = useState(false);
@@ -132,17 +132,21 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     };
   }, []);
 
+  const applySettings = (data: Settings) => {
+    setSettings(data);
+    setHfOptIn(!!data.hf_opt_in);
+    setFileToolsEnabled(!!data.file_tools_enabled);
+    setVllmOptIn(!!data.vllm_opt_in);
+    setAdvisoryDrafts(draftsFromSettings(data));
+    setAdvisoryDirty({});
+    setAdvisoryErrors({});
+  };
+
   const fetchSettings = async (active: () => boolean) => {
     try {
       const data = await api.settings();
       if (!active()) return;
-      setSettings(data);
-      setHfOptIn(!!data.hf_opt_in);
-      setFileToolsEnabled(!!data.file_tools_enabled);
-      setVllmOptIn(!!data.vllm_opt_in);
-      setAdvisoryDrafts(draftsFromSettings(data));
-      setAdvisoryDirty({});
-      setAdvisoryErrors({});
+      applySettings(data);
     } catch (e) {
       if (active()) setError(e instanceof Error ? e.message : 'Failed to fetch settings');
     } finally {
@@ -195,15 +199,11 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     setError(null);
     setAdvisoryErrors({});
     try {
-      const updated = await api.updateSettings({
-        hf_opt_in: hfOptIn,
-        file_tools_enabled: fileToolsEnabled,
-        vllm_opt_in: vllmOptIn,
-        ...patch,
-      });
-      setSettings(updated);
-      setAdvisoryDrafts(draftsFromSettings(updated));
-      setAdvisoryDirty({});
+      if (settings && hfOptIn !== !!settings.hf_opt_in) patch.hf_opt_in = hfOptIn;
+      if (settings && fileToolsEnabled !== !!settings.file_tools_enabled) patch.file_tools_enabled = fileToolsEnabled;
+      if (settings && vllmOptIn !== !!settings.vllm_opt_in) patch.vllm_opt_in = vllmOptIn;
+      const updated = await api.updateSettings(patch);
+      applySettings(updated);
       await onSettingsChanged?.();
     } catch (e) {
       // Keep dirty drafts and errors intact so a failed save never discards edits.
@@ -268,6 +268,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
+            disabled={loading || !settings}
             checked={hfOptIn}
             onChange={e => setHfOptIn(e.target.checked)}
           />
@@ -294,6 +295,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
+            disabled={loading || !settings}
             checked={vllmOptIn}
             onChange={e => setVllmOptIn(e.target.checked)}
           />
@@ -306,6 +308,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
+            disabled={loading || !settings}
             checked={fileToolsEnabled}
             onChange={e => setFileToolsEnabled(e.target.checked)}
           />
