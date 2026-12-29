@@ -1,0 +1,121 @@
+# OpenRouter PR review bot
+
+## Status and scope
+
+The bot reviews **only issues introduced or worsened by a pull request**. It examines the approved PR file records, immutable base/head content, and directly affected callers, tests, and contracts. It is not a whole-repository or legacy-code audit.
+
+It uses `mistralai/mistral-5-flash` through OpenRouter and posts an **advisory** review. It never approves, merges, closes, or edits a PR, and a clean review does not prove merge safety.
+
+**Deployment is currently blocked.** The GitHub API reported `main.protected=false` on 2026-12-28. The CLI fails closed unless the PR targets the same repository's currently protected `main`. Do not add the provider key or enable the privileged workflows until the preconditions below are met.
+
+The implementation branch was created from `07e5f34` and contains the design commit `891d500`. It is behind newer `main`; integrate that newer base only through a separately authorized review/rebase.
+
+## Trust boundary
+
+- Initial reviews use `pull_request_target` for `opened`, `reopened`, and `synchronize`, restricted to same-repository PRs targeting `main`.
+- The workflow and CLI both verify repository, base ref, current branch protection, and immutable base/head state. Fork PRs are rejected.
+- Initial jobs check out `pull_request.base.sha`; CI refreshes check out the trusted default-branch `github.sha`. Checkout credentials are not persisted.
+- PR content and artifacts are never checked out or executed in a privileged job. Event data arrives as JSON in `REVIEW_EVENT_JSON`, never as shell source.
+- Actions are pinned to full commit SHAs:
+  - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
+  - `actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0`
+- Privileged permissions are limited to `contents: read`, `actions: read`, `checks: read`, and `pull-requests: write`.
+
+## Required deployment preconditions
+
+Complete these only with separate deployment authorization:
+
+1. Protect `main`, including the required `backend`, `frontend`, and `security-checks` jobs and restrictions appropriate for the repository's threat model.
+2. Create a dedicated GitHub Actions environment named `openrouter-review`.
+   - Restrict deployments to the selected `main` branch.
+   - Require reviewers as well when branch authors are not fully trusted. This prevents branch-YAML edits from obtaining the provider key.
+   - Store `OPENROUTER_API_KEY` only in this environment, not as a repository-wide secret.
+3. Use a dedicated OpenRouter key with an explicit credit/spending limit and, where supported, a model guardrail limited to `mistralai/mistral-5-flash`.
+4. Review and integrate the bot branch into `main` through the normal protected-branch process. The privileged workflows do not become trusted until their definitions are on the protected base.
+5. Verify the environment and key controls with fake values before using a real key.
+
+No secret setup is part of offline implementation or verification.
+
+## Evidence and privacy
+
+Before prompt assembly, the bot:
+
+- Paginates approved file records and compares the fetched count with `changed_files`.
+- Builds diffs from those records rather than downloading an untrusted raw diff.
+- Sanitizes PR metadata, labels, old/new rename paths, deleted paths, patches, base/head excerpts, integration excerpts, and CI text.
+- Fetches source through fixed GitHub API URLs at immutable SHAs, including base-side deletion evidence and both sides of renames.
+- Omits binaries, credential files, and unsupported modes; redacts credential-like values in ordinary files.
+- Selects integration context deterministically and records requested, fetched, omitted, and truncated inputs.
+
+Any redaction, omission, missing patch, failed fetch, stale SHA, unsupported mode, truncated tree/content, or budget exhaustion makes the evidence incomplete and prevents `NO BLOCKERS FOUND`.
+
+Limits are 400,000 prompt characters, 12 integration files, and 20,000 characters per integration file. Model output and cache envelopes are also size-bounded.
+
+**Privacy:** accepted PR evidence is sent to OpenRouter and its upstream provider. Redaction is defense-in-depth, not a guarantee that all sensitive data is detected. Review the provider's current retention policy before deployment. Raw prompts and responses are not logged by the bot.
+
+## CI selection
+
+Check names alone are not authoritative because `push` and `pull_request` can produce duplicate names. The bot resolves active workflow IDs by exact path:
+
+| Workflow | Required jobs |
+|---|---|
+| `.github/workflows/ci.yml` | `backend`, `frontend` |
+| `.github/workflows/security.yml` | `security-checks` |
+
+It matches the `pull_request` event, PR association, current run head SHA/branch, latest run attempt, and latest-attempt jobs. A newer pending run supersedes older success. Third-party check runs are supporting evidence only.
+
+Only completed/success jobs clear CI. Failure, timeout, action-required, or cancellation produces `NOT READY`; missing, pending, skipped, neutral, duplicate, or inconsistent jobs produce `NEEDS HUMAN REVIEW`.
+
+## Findings and verdicts
+
+Every finding must have a severity and a `{path, side, line}` location validated against parsed diff hunks and immutable source text. Duplicate JSON keys, extra properties, invalid severities, oversized output, fabricated locations, and unrelated legacy findings fail closed.
+
+Model values and filenames are rendered as escaped plain text. Mentions, links, remote images, raw HTML, hidden markers, slash commands, and active Markdown are blocked.
+
+- **NOT READY:** matching required CI failed/was cancelled, or a validated high/critical finding applies to the PR.
+- **NEEDS HUMAN REVIEW:** evidence or CI is incomplete, output/cache validation failed, a provider error made results stale, or the model requests human assessment.
+- **NO BLOCKERS FOUND:** complete sanitized evidence, matching successful CI, valid output, and no blocking findings. Human approval is still required.
+
+The script, not the model, has final authority over the verdict.
+
+## Comments, caching, and CI refreshes
+
+The bot edits only comments authored by `github-actions[bot]` with its exact script-owned marker. Forged user/other-bot markers are ignored. Writers are serialized by head branch, re-list after conflicts, and re-fetch PR head/base and CI attempts immediately before writing.
+
+The comment contains a size-bounded structured-review cache and separate code, CI, and overall fingerprints:
+
+- Unchanged overall input: skip inference and writes, except that a `STALE` marker forces revalidation/inference on the next run rather than leaving the warning stuck.
+- CI-only change: reuse validated code findings and update the deterministic CI verdict without another OpenRouter call.
+- Code/model/prompt/schema/reviewer change: request a new review.
+- Provider failure/timeout: mark a same-input previous green review `STALE — NEEDS HUMAN REVIEW` without overwriting newer state.
+
+Completed `CI` and `Security` runs trigger a tightly scoped `workflow_run` refresh. It uses trusted default-branch code, no artifacts, and fresh API identity checks.
+
+If automatic refresh is unavailable, an authorized operator can choose **Re-run jobs** on the trusted `OpenRouter Review` workflow. The same fingerprint and cache rules apply, so a CI-only manual rerun does not require another model call.
+
+## Offline verification
+
+From the isolated bot worktree:
+
+```bash
+backend/.venv/bin/python -m unittest discover -s .github/tests -v
+backend/.venv/bin/python -m py_compile .github/scripts/openrouter_review.py .github/tests/test_openrouter_review.py
+backend/.venv/bin/python -c "from pathlib import Path; import yaml; [yaml.load(p.read_text(), Loader=yaml.BaseLoader) for p in Path('.github/workflows').glob('*.yml')]; print('workflow YAML OK')"
+```
+
+Tests use fake transports, clocks, and credentials. They do not configure secrets, post comments, access the network, or perform paid inference. Dependency installation is setup only; if PyPI is unavailable, stop and report the blocker rather than claiming verification.
+
+CLI return codes: `0` success/skip, `2` configuration/preflight failure, `3` stale write avoided, `4` provider failure, and `5` invalid structured output.
+
+## Post-deployment verification — separate authorization required
+
+Use a disposable same-repository PR, never an existing feature PR:
+
+- Verify the initial review and a second commit.
+- Rerun a required check; confirm the same trusted comment updates without a second inference.
+- Add a forged marker as a non-bot user; confirm it is ignored and exactly one trusted bot review comment exists.
+- Use a fake credential canary; never use a real secret.
+- Simulate provider unavailability and verify stale-green handling.
+- Inspect actual OpenRouter usage/cost, strict-schema compatibility, provider retention behavior, and key-limit enforcement.
+
+Local mocks do not prove live API compatibility, billing, retention, or deployment safety.
