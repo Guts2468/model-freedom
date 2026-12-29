@@ -43,12 +43,14 @@ const NAV_OPTIONS: Array<{ id: NavTab; label: string }> = [
 ];
 
 export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChanged }: SettingsPanelProps) {
-  const [, setSettings] = useState<Settings | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState<string>('');
-  const [hfOptIn, setHfOptIn] = useState(false);
-  const [fileToolsEnabled, setFileToolsEnabled] = useState(false);
-  const [vllmOptIn, setVllmOptIn] = useState(false);
+  type SwitchKey = 'hf_opt_in' | 'file_tools_enabled' | 'vllm_opt_in';
+  const [switchEdits, setSwitchEdits] = useState<Partial<Record<SwitchKey, boolean>>>({});
+  const editSwitch = (key: SwitchKey, value: boolean) =>
+    setSwitchEdits(prev => ({ ...prev, [key]: value }));
+  const hfOptIn = switchEdits.hf_opt_in ?? !!settings?.hf_opt_in;
   const [advisoryDrafts, setAdvisoryDrafts] = useState<AdvisoryDrafts>(() => draftsFromSettings(null));
   const [advisoryDirty, setAdvisoryDirty] = useState<AdvisoryDirty>({});
   const [advisoryErrors, setAdvisoryErrors] = useState<AdvisoryErrors>({});
@@ -132,17 +134,19 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     };
   }, []);
 
+  const applySettings = (data: Settings) => {
+    setSettings(data);
+    setSwitchEdits({});
+    setAdvisoryDrafts(draftsFromSettings(data));
+    setAdvisoryDirty({});
+    setAdvisoryErrors({});
+  };
+
   const fetchSettings = async (active: () => boolean) => {
     try {
       const data = await api.settings();
       if (!active()) return;
-      setSettings(data);
-      setHfOptIn(!!data.hf_opt_in);
-      setFileToolsEnabled(!!data.file_tools_enabled);
-      setVllmOptIn(!!data.vllm_opt_in);
-      setAdvisoryDrafts(draftsFromSettings(data));
-      setAdvisoryDirty({});
-      setAdvisoryErrors({});
+      applySettings(data);
     } catch (e) {
       if (active()) setError(e instanceof Error ? e.message : 'Failed to fetch settings');
     } finally {
@@ -195,15 +199,8 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     setError(null);
     setAdvisoryErrors({});
     try {
-      const updated = await api.updateSettings({
-        hf_opt_in: hfOptIn,
-        file_tools_enabled: fileToolsEnabled,
-        vllm_opt_in: vllmOptIn,
-        ...patch,
-      });
-      setSettings(updated);
-      setAdvisoryDrafts(draftsFromSettings(updated));
-      setAdvisoryDirty({});
+      const updated = await api.updateSettings({ ...patch, ...switchEdits });
+      applySettings(updated);
       await onSettingsChanged?.();
     } catch (e) {
       // Keep dirty drafts and errors intact so a failed save never discards edits.
@@ -268,8 +265,9 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
+            disabled={loading || !settings}
             checked={hfOptIn}
-            onChange={e => setHfOptIn(e.target.checked)}
+            onChange={e => editSwitch('hf_opt_in', e.target.checked)}
           />
           Enable Hugging Face Hub access (opt-in)
         </label>
@@ -294,8 +292,9 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
-            checked={vllmOptIn}
-            onChange={e => setVllmOptIn(e.target.checked)}
+            disabled={loading || !settings}
+            checked={switchEdits.vllm_opt_in ?? !!settings?.vllm_opt_in}
+            onChange={e => editSwitch('vllm_opt_in', e.target.checked)}
           />
           Enable optional vLLM HTTP backend (requires quantized weights on 16 GB VRAM)
         </label>
@@ -306,8 +305,9 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
         <label>
           <input
             type="checkbox"
-            checked={fileToolsEnabled}
-            onChange={e => setFileToolsEnabled(e.target.checked)}
+            disabled={loading || !settings}
+            checked={switchEdits.file_tools_enabled ?? !!settings?.file_tools_enabled}
+            onChange={e => editSwitch('file_tools_enabled', e.target.checked)}
           />
           Enable file read/write access
         </label>

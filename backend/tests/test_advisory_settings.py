@@ -21,6 +21,14 @@ ADVISORY_KEYS = (
     "memory_estimate_runtime_overhead_bytes",
     "memory_estimate_reserve_bytes",
 )
+PUBLIC_SETTINGS_KEYS = (
+    "hf_opt_in",
+    "file_tools_enabled",
+    "vllm_opt_in",
+    "setup_complete",
+    "skill_router_enabled",
+    *ADVISORY_KEYS,
+)
 
 
 def _encode_string(value: str) -> bytes:
@@ -336,3 +344,126 @@ def test_public_settings_feed_memory_estimate_for_discovered_gguf(
     assert any("resident" in reason.lower() for reason in resident_payload["reasons"])
     encoded = json.dumps(resident_payload)
     assert "tokenizer" not in encoded
+
+
+def test_post_settings_update_and_clear_returns_committed_snapshot(tmp_path: Path) -> None:
+    client = TestClient(make_app(tmp_path))
+    initial = client.post(
+        "/api/settings",
+        json={
+            "hf_opt_in": True,
+            "memory_estimate_cache_type_k": "f16",
+            "memory_estimate_cache_type_v": "q8_0",
+            "memory_estimate_runtime_overhead_bytes": 1024,
+            "memory_estimate_reserve_bytes": 2048,
+        },
+    )
+    assert initial.status_code == 200, initial.text
+
+    response = client.post(
+        "/api/settings",
+        json={
+            "memory_estimate_cache_type_k": "f32",
+            "memory_estimate_cache_type_v": None,
+            "memory_estimate_runtime_overhead_bytes": 4096,
+            "memory_estimate_reserve_bytes": None,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    settings = response.json()
+    assert settings["memory_estimate_cache_type_k"] == "f32"
+    assert settings["memory_estimate_cache_type_v"] is None
+    assert settings["memory_estimate_runtime_overhead_bytes"] == 4096
+    assert settings["memory_estimate_reserve_bytes"] is None
+    assert settings["hf_opt_in"] is True
+    assert client.get("/api/settings").json() == settings
+
+
+def test_get_settings_reads_one_coherent_snapshot(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    app = make_app(tmp_path)
+    client = TestClient(app)
+    store = app.state.store
+    client.post(
+        "/api/settings",
+        json={
+            "hf_opt_in": True,
+            "skill_router_enabled": False,
+            "memory_estimate_cache_type_k": "f16",
+            "memory_estimate_runtime_overhead_bytes": 1024,
+            "memory_estimate_reserve_bytes": 2048,
+        },
+    )
+    original_snapshot = store.get_settings
+    snapshots: list[list[str]] = []
+
+    def spy_snapshot(keys: Any) -> dict[str, Any]:
+        snapshots.append(list(keys))
+        return original_snapshot(keys)
+
+    def reject_single_key_read(key: str, default: Any = None) -> Any:
+        raise AssertionError(f"GET /settings must not read key individually: {key}")
+
+    monkeypatch.setattr(store, "get_settings", spy_snapshot)
+    monkeypatch.setattr(store, "get_setting", reject_single_key_read)
+
+    settings = client.get("/api/settings").json()
+
+    assert len(snapshots) == 1
+    assert sorted(snapshots[0]) == sorted(PUBLIC_SETTINGS_KEYS)
+    assert settings["hf_opt_in"] is True
+    assert settings["memory_estimate_cache_type_k"] == "f16"
+    assert settings["memory_estimate_runtime_overhead_bytes"] == 1024
+    assert settings["memory_estimate_reserve_bytes"] == 2048
+    assert settings["skill_router_enabled"] is False
+
+
+def test_memory_estimate_reads_one_advisory_settings_snapshot(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    app = make_app(tmp_path)
+    client = TestClient(app)
+    store = app.state.store
+    model = tmp_path / "tiny.gguf"
+    write_gguf_kv(model, _dense_llama_items())
+    registered = client.post("/api/models/register", json={"path": str(model)})
+    assert registered.status_code == 200, registered.text
+    for key, value in {
+        "memory_estimate_cache_type_k": "f16",
+        "memory_estimate_cache_type_v": "f16",
+        "memory_estimate_runtime_overhead_bytes": 1024,
+        "memory_estimate_reserve_bytes": 2048,
+    }.items():
+        store.set_setting(key, value)
+    stub_vram(monkeypatch)
+
+    original_snapshot = store.get_settings
+    original_get = store.get_setting
+    snapshots: list[list[str]] = []
+    single_reads: list[str] = []
+
+    def spy_snapshot(keys: Any) -> dict[str, Any]:
+        snapshots.append(list(keys))
+        return original_snapshot(keys)
+
+    def spy_get(key: str, default: Any = None) -> Any:
+        single_reads.append(key)
+        return original_get(key, default)
+
+    monkeypatch.setattr(store, "get_settings", spy_snapshot)
+    monkeypatch.setattr(store, "get_setting", spy_get)
+
+    response = client.post(
+        "/api/models/memory-estimate",
+        json={"model_path": str(model.resolve()), "n_ctx": 8, "n_gpu_layers": -1},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "advisory_within_reported_budget"
+    advisory_snapshots = [
+        keys for keys in snapshots if set(keys) == set(ADVISORY_KEYS)
+    ]
+    assert len(advisory_snapshots) == 1
+    assert not any(key in ADVISORY_KEYS for key in single_reads)

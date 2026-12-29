@@ -396,18 +396,10 @@ class Store:
         ]
 
     def set_setting(self, key: str, value: Any) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO settings (key, value_json) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
-                """,
-                (key, json.dumps(value)),
-            )
+        self.update_settings({key: value})
 
     def delete_setting(self, key: str) -> None:
-        with self._connect() as connection:
-            connection.execute("DELETE FROM settings WHERE key = ?", (key,))
+        self.update_settings({}, deletes=(key,))
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._connect() as connection:
@@ -415,6 +407,44 @@ class Store:
                 "SELECT value_json FROM settings WHERE key = ?", (key,)
             ).fetchone()
         return json.loads(row["value_json"]) if row else default
+
+    @staticmethod
+    def _read_settings(
+        connection: sqlite3.Connection, keys: Iterable[str]
+    ) -> dict[str, Any]:
+        key_list = list(dict.fromkeys(keys))
+        if not key_list:
+            return {}
+        placeholders = ",".join("?" for _ in key_list)
+        rows = connection.execute(
+            f"SELECT key, value_json FROM settings WHERE key IN ({placeholders})",
+            key_list,
+        ).fetchall()
+        return {row["key"]: json.loads(row["value_json"]) for row in rows}
+
+    def get_settings(self, keys: Iterable[str]) -> dict[str, Any]:
+        with self._connect() as connection:
+            return self._read_settings(connection, keys)
+
+    def update_settings(
+        self,
+        updates: dict[str, Any],
+        *,
+        deletes: Iterable[str] = (),
+        snapshot_keys: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        with self._write_transaction() as connection:
+            for key, value in updates.items():
+                connection.execute(
+                    """
+                    INSERT INTO settings (key, value_json) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                    """,
+                    (key, json.dumps(value)),
+                )
+            for key in deletes:
+                connection.execute("DELETE FROM settings WHERE key = ?", (key,))
+            return self._read_settings(connection, snapshot_keys)
 
     def add_scan_root(self, path: str) -> None:
         with self._connect() as connection:
