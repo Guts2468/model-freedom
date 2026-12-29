@@ -965,6 +965,54 @@ def run_checks(app_url):
         report("late refresh cannot restore cancelled reservation",
                download_button(1).is_enabled() and load_paths == before_loads, "cancelled")
 
+        # Hold a real browser request past two polling intervals.
+        held = []
+        def start_running(job_id):
+            running = dict(status="running", job_id=job_id, filename="test-1.gguf",
+                           bytes_downloaded=1, total_bytes=42)
+            page.route("**/api/hub/download/verified", lambda route: route.fulfill(json=running), times=1)
+            return running
+
+        starts = sum(url.endswith("/hub/download/verified") for url in hub_requests)
+        start_running("lost-job")
+        page.route("**/api/hub/downloads/lost-job", held.append)
+        with page.expect_request("**/api/hub/downloads/lost-job"):
+            download_button(1).click()
+        page.wait_for_timeout(1150)
+        report("slow status requests do not overlap", len(held) == 1, f"requests={len(held)}")
+        for route in held[:]:
+            route.fulfill(status=404, json={"detail": "Download job not found"})
+        page.wait_for_timeout(650)
+        report("missing job releases controls without restarting or loading",
+               "Download status unavailable" in job_panel.inner_text() and download_button(1).is_enabled()
+               and len(held) == 1 and load_paths == before_loads
+               and sum(url.endswith("/hub/download/verified") for url in hub_requests) == starts + 1,
+               job_panel.inner_text()[:150])
+
+        running = start_running("retry-job")
+        page.route("**/api/hub/downloads/retry-job", lambda route: route.fulfill(
+            json={**running, "status": "cancelled"}))
+        page.route("**/api/hub/downloads/retry-job", lambda route: route.fulfill(
+            status=503, json={"detail": "Temporary failure"}), times=1)
+        download_button(1).click()
+        job_panel.get_by_text("Retrying", exact=False).wait_for(timeout=3000)
+        report("transient status failure keeps transfer reserved",
+               download_button(1).is_disabled() and cancel.is_enabled(), "retry pending")
+        job_panel.get_by_text("Status: cancelled").wait_for(timeout=5000)
+        report("recovered status clears retry notice without loading",
+               "Retrying" not in job_panel.inner_text() and download_button(1).is_enabled()
+               and load_paths == before_loads, job_panel.inner_text()[:150])
+
+        running = start_running("gone-at-cancel")
+        page.route("**/api/hub/downloads/gone-at-cancel", lambda route: route.fulfill(json=running))
+        page.route("**/api/hub/downloads/gone-at-cancel/cancel", lambda route: route.fulfill(
+            status=404, json={"detail": "Download job not found"}))
+        download_button(1).click()
+        cancel.click()
+        job_panel.get_by_text("Download status unavailable", exact=False).wait_for(timeout=3000)
+        report("missing job during cancellation releases controls",
+               download_button(1).is_enabled() and load_paths == before_loads, "no automatic load")
+
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})
         calculations = []

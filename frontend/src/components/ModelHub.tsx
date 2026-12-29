@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isActiveDownload, isMissingJob, pollDownload } from '../lib/downloadPolling';
 import { api } from '../api/client';
 import { formatBinaryBytes } from '../lib/advisory';
 import {
@@ -55,6 +56,8 @@ export function ModelHub({
   const [loadAfterDownload, setLoadAfterDownload] = useState(true);
   const [submittedLoadAfterDownload, setSubmittedLoadAfterDownload] = useState(true);
   const [job, setJob] = useState<DownloadJob | null>(null);
+  const [retrySeconds, setRetrySeconds] = useState(0);
+  const activeJobId = isActiveDownload(job) ? job.job_id : null;
   const [expectedChecksums, setExpectedChecksums] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -119,24 +122,22 @@ export function ModelHub({
     });
   }, []);
 
+  function missingJob(id: string) {
+    setJob(current => current?.job_id === id && isActiveDownload(current) ? {
+      ...current,
+      status: 'error',
+      error: 'Download status unavailable. Check Models for the file before starting another download.',
+    } : current);
+  }
+
   useEffect(() => {
-    if (!job || job.status === 'complete' || job.status === 'error' || job.status === 'cancelled') {
-      return;
-    }
-    let active = true;
-    const timer = window.setInterval(() => {
-      void api.hf.downloadStatus(job.job_id).then(next => {
-        if (active) setJob(next);
-      }).catch(e => {
-        if (!active) return;
-        setError(e instanceof Error ? e.message : 'Failed to poll download');
-      });
-    }, 500);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [job]);
+    setRetrySeconds(0);
+    if (!activeJobId) return;
+    return pollDownload(activeJobId, api.hf.downloadStatus, next => {
+      setRetrySeconds(0);
+      setJob(current => current?.job_id === activeJobId && isActiveDownload(current) ? next : current);
+    }, setRetrySeconds, () => missingJob(activeJobId));
+  }, [activeJobId]);
 
   useEffect(() => {
     if (job?.status !== 'complete' || job.error || handledJobId.current === job.job_id) {
@@ -266,7 +267,7 @@ export function ModelHub({
     if (!activeRepo) {
       return;
     }
-    if (job && (job.status === 'queued' || job.status === 'running')) {
+    if (isActiveDownload(job)) {
       return;
     }
     const variant = variants.find(item => item.filename === filename);
@@ -297,14 +298,13 @@ export function ModelHub({
   };
 
   const cancel = async () => {
-    if (!job) {
-      return;
-    }
+    if (!isActiveDownload(job)) return;
     try {
       const cancelled = await api.hf.cancelDownload(job.job_id);
-      setJob(current => current?.job_id === cancelled.job_id ? cancelled : current);
+      setJob(current => current?.job_id === job.job_id && cancelled.job_id === job.job_id && isActiveDownload(current) ? cancelled : current);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Cancel failed');
+      if (isMissingJob(e)) missingJob(job.job_id);
+      else setError(e instanceof Error ? e.message : 'Cancel failed');
     }
   };
 
@@ -483,7 +483,7 @@ export function ModelHub({
                     type="button"
                     className="primary"
                     onClick={() => void download(variant.filename)}
-                    disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload || !!checksumError}
+                    disabled={busy || spaceLoading || isActiveDownload(job) || !projection.canDownload || !!checksumError}
                     aria-describedby={startupProjection ? `${spaceHintId} ${startupHintId}` : spaceHintId}
                     title={shortageTitle}
                   >
@@ -517,7 +517,10 @@ export function ModelHub({
               </p>
             </div>
           )}
-          {(job.status === 'queued' || job.status === 'running') && (
+          {isActiveDownload(job) && retrySeconds > 0 && (
+            <p role="status">Could not check progress. Retrying in {retrySeconds} s.</p>
+          )}
+          {isActiveDownload(job) && (
             <button className="danger" onClick={() => void cancel()}>Cancel</button>
           )}
           {job.status === 'complete' && job.indexed === false && (

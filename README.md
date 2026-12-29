@@ -220,6 +220,13 @@ automatic loading enabled, the Hub attempts to load the indexed replacement.
 Local benchmark exports include the running model’s identity and size.
 Refusal reports include its identity.
 
+The Hub checks one download status request at a time. A stalled check times
+out after 10 seconds. Temporary failures retry after 1, 2, 4, then 8 seconds
+until the server responds. If the backend no longer recognizes the job,
+the Hub stops checking and enables manual downloads again. Check **Models**
+for a saved file first. Losing the job record does not confirm cancellation
+or trigger another download or model load.
+
 **Refresh space** checks the managed folder. The variants API reports
 filesystem free space in `managed_free_bytes`. `managed_available_bytes`
 subtracts bytes this app has reserved but has yet to write on the same
