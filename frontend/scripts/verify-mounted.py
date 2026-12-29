@@ -1097,6 +1097,19 @@ def run_checks(app_url):
         report("picker selection opens the chosen Hub repository", opened, "org/remote-result")
         if opened:
             hub.get_by_text("Variant lookup failed", exact=False).wait_for()
+        # Hold an older settings refresh and a committed File Tools response.
+        page.click("button.gear-btn")
+        panel.get_by_label("Search Hugging Face models").wait_for()
+        old_reads = []
+        page.route("**/api/settings", old_reads.append, times=1)
+        with page.expect_request("**/api/settings"):
+            page.keyboard.press("Escape")
+        old_writes = []
+        page.route("**/api/settings", old_writes.append, times=1)
+        with page.expect_request("**/api/settings"):
+            page.locator(".sidebar-tools-toggle").click()
+        old_snapshot = old_writes[0].fetch()
+        assert old_snapshot.json()["hf_opt_in"] is True
         pending_search = []
         page.route("**/api/hub/search?*", pending_search.append, times=1)
         search.fill("late")
@@ -1108,9 +1121,6 @@ def run_checks(app_url):
         panel.get_by_label("Search Hugging Face models").wait_for()
         assert hf.is_checked()
         hf.uncheck()
-        delayed_settings = []
-        page.route("**/api/settings", lambda route: delayed_settings.append(route)
-                   if route.request.method == "GET" else route.continue_())
         with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST") as revoked:
             save.click()
         assert revoked.value.request.post_data_json == {"hf_opt_in": False}
@@ -1119,6 +1129,18 @@ def run_checks(app_url):
         opt_in.wait_for(state="attached")
         report("saved opt-out hides Hub matches before settings refresh",
                not search.count() and not hub.get_by_text("org/stale-result").count(), "revoked")
+
+        with page.expect_response("**/api/settings"):
+            page.keyboard.press("Escape")
+        with page.expect_response("**/api/settings"):
+            old_reads[0].fulfill(status=503, json={"detail": "Superseded settings failure"})
+        with page.expect_response("**/api/settings"):
+            old_writes[0].fulfill(response=old_snapshot)
+        page.wait_for_timeout(250)
+        report("late settings failure stays hidden after newer save",
+               not page.get_by_text("Superseded settings failure", exact=False).count(), "stale GET")
+        report("late File Tools response cannot restore revoked Hub consent",
+               opt_in.is_visible() and not search.count(), "stale POST")
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})

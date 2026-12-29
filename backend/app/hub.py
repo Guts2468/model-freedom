@@ -22,7 +22,7 @@ from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
 # Optional namespace and a 1–96 character name, with no edge dots or hyphens.
-REPO_ID_RE = re.compile(r"(?:\b[\w.-]+\b/)?\b[\w.-]{1,96}\b", re.ASCII)
+REPO_ID_RE = re.compile(r"(?:\b[\w.-]{1,96}\b/)?\b[\w.-]{1,96}\b", re.ASCII)
 SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 DOWNLOAD_BATCH_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap

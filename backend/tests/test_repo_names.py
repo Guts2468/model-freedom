@@ -15,6 +15,7 @@ from app.hub import validate_repo_id
         "namespace/model",
         "org_1/model-2.v3",
         "a" * 96,
+        "a" * 96 + "/model",
     ],
 )
 def test_validate_repo_id_accepts_canonical_ids(repo_id):
@@ -37,6 +38,7 @@ def test_validate_repo_id_accepts_canonical_ids(repo_id):
         "gpt2.git",
         "org/model.git",
         "a" * 97,
+        "a" * 97 + "/model",
         "-model",
         "model-",
         ".model",

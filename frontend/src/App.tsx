@@ -308,7 +308,9 @@ export default function App() {
       const next = saved ?? await api.settings();
       if (revision === settingsRevision.current) setSettings(next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load settings');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to load settings');
+      }
     }
     try {
       setHealth(await api.health());
@@ -524,8 +526,9 @@ export default function App() {
   const toggleFileTools = async () => {
     const next = !(settings?.file_tools_enabled ?? false);
     try {
-      const updated = await api.updateSettings({ file_tools_enabled: next });
-      await refreshRuntime(updated);
+      await api.updateSettings({ file_tools_enabled: next });
+      // A delayed mutation response may predate a newer Hub consent change.
+      await refreshRuntime();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to update access mode');
     }
