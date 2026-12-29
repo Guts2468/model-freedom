@@ -221,7 +221,9 @@ The K and V selectors accept `f16`, `fp16`, `f32`, `fp32`, `bf16`, `q8_0`, `q4_0
 
 Each Settings save commits all submitted changes together. If storage fails, the previous values remain in place and the panel keeps the draft for retry. Blank overhead or reserve inputs clear the assumption. Zero is an explicit value.
 
-The panel omits untouched switches so a memory-only save preserves changes made elsewhere. If two clients edit the same field, the last successful save wins. Each estimate reads its four assumptions together.
+The panel omits untouched switches so a memory-only save preserves changes made elsewhere. A switch changed and then switched back still counts as edited. If two clients edit the same field, the last successful save wins. Each estimate reads its four assumptions together.
+
+When sending all three panel switches (`hf_opt_in`, `file_tools_enabled`, `vllm_opt_in`) together with memory assumptions to `POST /api/settings`, include `X-Settings-Fields` with the comma-separated names of the fields in the request body. Older panels included all switches automatically. The server rejects these mixed forms without the header with HTTP 409 before writing. Reload an old tab and reapply your edits. Switch-only and partial requests still work without the header.
 
 ## Reading context cost in the picker
 

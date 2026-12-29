@@ -353,7 +353,18 @@ def create_core_router(store: Store) -> APIRouter:
         return _settings_response(store.get_settings(_SETTING_KEYS))
 
     @router.post("/settings")
-    def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
+    def update_settings(payload: SettingsUpdate, request: Request) -> dict[str, Any]:
+        # Older panels always sent three switches, even for memory-only edits.
+        fields = payload.model_fields_set
+        declared = request.headers.get("X-Settings-Fields")
+        legacy_form = {"hf_opt_in", "file_tools_enabled", "vllm_opt_in"} <= fields and bool(
+            fields.intersection(_ADVISORY_SETTING_KEYS)
+        )
+        if declared is not None:
+            if {key.strip() for key in declared.split(",") if key.strip()} != fields:
+                raise HTTPException(status_code=409, detail="Settings fields changed. Please reload and retry.")
+        elif legacy_form:
+            raise HTTPException(status_code=409, detail="Please reload the app before saving these settings.")
         updates = payload.model_dump(exclude_unset=True, exclude_none=True)
         deletes = [
             key for key in _ADVISORY_SETTING_KEYS

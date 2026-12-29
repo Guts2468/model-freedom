@@ -46,9 +46,11 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [settings, setSettings] = useState<Settings | null>(null);
   const [scanRoots, setScanRoots] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState<string>('');
-  const [hfOptIn, setHfOptIn] = useState(false);
-  const [fileToolsEnabled, setFileToolsEnabled] = useState(false);
-  const [vllmOptIn, setVllmOptIn] = useState(false);
+  type SwitchKey = 'hf_opt_in' | 'file_tools_enabled' | 'vllm_opt_in';
+  const [switchEdits, setSwitchEdits] = useState<Partial<Record<SwitchKey, boolean>>>({});
+  const editSwitch = (key: SwitchKey, value: boolean) =>
+    setSwitchEdits(prev => ({ ...prev, [key]: value }));
+  const hfOptIn = switchEdits.hf_opt_in ?? !!settings?.hf_opt_in;
   const [advisoryDrafts, setAdvisoryDrafts] = useState<AdvisoryDrafts>(() => draftsFromSettings(null));
   const [advisoryDirty, setAdvisoryDirty] = useState<AdvisoryDirty>({});
   const [advisoryErrors, setAdvisoryErrors] = useState<AdvisoryErrors>({});
@@ -134,9 +136,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
 
   const applySettings = (data: Settings) => {
     setSettings(data);
-    setHfOptIn(!!data.hf_opt_in);
-    setFileToolsEnabled(!!data.file_tools_enabled);
-    setVllmOptIn(!!data.vllm_opt_in);
+    setSwitchEdits({});
     setAdvisoryDrafts(draftsFromSettings(data));
     setAdvisoryDirty({});
     setAdvisoryErrors({});
@@ -199,10 +199,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     setError(null);
     setAdvisoryErrors({});
     try {
-      if (settings && hfOptIn !== !!settings.hf_opt_in) patch.hf_opt_in = hfOptIn;
-      if (settings && fileToolsEnabled !== !!settings.file_tools_enabled) patch.file_tools_enabled = fileToolsEnabled;
-      if (settings && vllmOptIn !== !!settings.vllm_opt_in) patch.vllm_opt_in = vllmOptIn;
-      const updated = await api.updateSettings(patch);
+      const updated = await api.updateSettings({ ...patch, ...switchEdits });
       applySettings(updated);
       await onSettingsChanged?.();
     } catch (e) {
@@ -270,7 +267,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
             type="checkbox"
             disabled={loading || !settings}
             checked={hfOptIn}
-            onChange={e => setHfOptIn(e.target.checked)}
+            onChange={e => editSwitch('hf_opt_in', e.target.checked)}
           />
           Enable Hugging Face Hub access (opt-in)
         </label>
@@ -296,8 +293,8 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           <input
             type="checkbox"
             disabled={loading || !settings}
-            checked={vllmOptIn}
-            onChange={e => setVllmOptIn(e.target.checked)}
+            checked={switchEdits.vllm_opt_in ?? !!settings?.vllm_opt_in}
+            onChange={e => editSwitch('vllm_opt_in', e.target.checked)}
           />
           Enable optional vLLM HTTP backend (requires quantized weights on 16 GB VRAM)
         </label>
@@ -309,8 +306,8 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           <input
             type="checkbox"
             disabled={loading || !settings}
-            checked={fileToolsEnabled}
-            onChange={e => setFileToolsEnabled(e.target.checked)}
+            checked={switchEdits.file_tools_enabled ?? !!settings?.file_tools_enabled}
+            onChange={e => editSwitch('file_tools_enabled', e.target.checked)}
           />
           Enable file read/write access
         </label>

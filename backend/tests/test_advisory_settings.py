@@ -21,6 +21,14 @@ ADVISORY_KEYS = (
     "memory_estimate_runtime_overhead_bytes",
     "memory_estimate_reserve_bytes",
 )
+PUBLIC_SETTINGS_KEYS = (
+    "hf_opt_in",
+    "file_tools_enabled",
+    "vllm_opt_in",
+    "setup_complete",
+    "skill_router_enabled",
+    *ADVISORY_KEYS,
+)
 
 
 def _encode_string(value: str) -> bytes:
@@ -382,8 +390,10 @@ def test_get_settings_reads_one_coherent_snapshot(
         "/api/settings",
         json={
             "hf_opt_in": True,
+            "skill_router_enabled": False,
             "memory_estimate_cache_type_k": "f16",
             "memory_estimate_runtime_overhead_bytes": 1024,
+            "memory_estimate_reserve_bytes": 2048,
         },
     )
     original_snapshot = store.get_settings
@@ -402,11 +412,12 @@ def test_get_settings_reads_one_coherent_snapshot(
     settings = client.get("/api/settings").json()
 
     assert len(snapshots) == 1
+    assert sorted(snapshots[0]) == sorted(PUBLIC_SETTINGS_KEYS)
     assert settings["hf_opt_in"] is True
     assert settings["memory_estimate_cache_type_k"] == "f16"
     assert settings["memory_estimate_runtime_overhead_bytes"] == 1024
-    assert settings["memory_estimate_reserve_bytes"] is None
-    assert settings["skill_router_enabled"] is True
+    assert settings["memory_estimate_reserve_bytes"] == 2048
+    assert settings["skill_router_enabled"] is False
 
 
 def test_memory_estimate_reads_one_advisory_settings_snapshot(
