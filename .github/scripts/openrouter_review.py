@@ -288,7 +288,7 @@ def _parse_hunks(patch: str) -> tuple[DiffHunk, ...]:
 
 def _module_variants(path: str) -> set[str]:
     no_suffix = re.sub(r"\.[A-Za-z0-9]+$", "", path)
-    variants = {no_suffix, no_suffix.replace("/", ".")}
+    variants = {no_suffix, no_suffix.replace("/", "."), "./" + no_suffix.rsplit("/", 1)[-1]}
     for prefix in ("backend/", "frontend/src/", "frontend/"):
         if no_suffix.startswith(prefix):
             stripped = no_suffix[len(prefix) :]
@@ -536,6 +536,12 @@ def build_evidence(
         for entry in tree.get("entries", []):
             path = str(entry.get("path", ""))
             if not path or path in changed_paths:
+                continue
+            if entry.get("type") == "tree" or entry.get("mode") == "040000":
+                continue
+            safe_path = sanitize_text(path, "paths", report, path=True)
+            if safe_path.omitted or safe_path.redacted or not safe_path.text:
+                limit("sensitive_path_omitted")
                 continue
             if str(entry.get("mode", "100644")) not in SUPPORTED_MODES:
                 limit(f"unsupported_file_mode:{path}")
@@ -932,9 +938,8 @@ def render_comment(
     """Render escaped plain text plus a script-owned metadata envelope."""
 
     metadata = metadata or {}
-    encoded_metadata = base64.urlsafe_b64encode(
-        json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    raw_metadata = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded_metadata = base64.urlsafe_b64encode(raw_metadata).decode("ascii")
     lines = [
         f"<!-- mf-openrouter-review:v1:{encoded_metadata} -->",
         "# OpenRouter change review",
@@ -975,7 +980,20 @@ def render_comment(
             "Advisory only; human approval is still required. This review does not prove merge safety.",
         ]
     )
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if len(raw_metadata) > MAX_CACHE_BYTES or len(body.encode()) > 65_536:
+        # Preserve the editable marker without caching an unusable review.
+        fallback = "NOT READY" if verdict.status == "NOT READY" else "NEEDS HUMAN REVIEW"
+        compact = {**metadata, "review": None, "verdict": fallback}
+        marker = base64.urlsafe_b64encode(json.dumps(compact, separators=(",", ":")).encode()).decode()
+        return "\n".join([
+            f"<!-- mf-openrouter-review:v1:{marker} -->",
+            "# OpenRouter change review",
+            f"**Verdict:** {fallback}",
+            f"**CI:** {_render_text(ci.status)}",
+            "Review exceeded the comment or cache limit. Manual review required.",
+        ])
+    return body
 
 
 OPENROUTER_MODEL = "mistralai/mistral-5-flash"
@@ -1438,6 +1456,8 @@ def select_ci_evidence(client: Any, pr: dict[str, Any]) -> CiEvidence:
             "run_id": run_id,
             "run_number": _integer(run.get("run_number")),
             "run_attempt": attempt,
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
             "head_sha": run.get("head_sha"),
             "jobs": [],
         }
@@ -1464,7 +1484,7 @@ def select_ci_evidence(client: Any, pr: dict[str, Any]) -> CiEvidence:
                 if isinstance(job, dict)
                 and job.get("name") == expected_name
                 and job.get("head_sha") == run.get("head_sha")
-                and _integer(job.get("run_attempt")) == attempt
+                and 0 < _integer(job.get("run_attempt")) <= attempt
             ]
             if len(matching_jobs) != 1:
                 workflow_status = _stronger_status(
@@ -1647,6 +1667,7 @@ def load_trusted_cache(
     bot_login: str,
     diff_index: DiffIndex | None = None,
     source_index: SourceIndex | None = None,
+    *, current_code: str | None = None,
 ) -> CommentCache | None:
     """Read only exact markers owned by the trusted bot identity."""
 
@@ -1691,7 +1712,8 @@ def load_trusted_cache(
     if review_payload is not None and not isinstance(review_payload, dict):
         raise ReviewValidationError("invalid_cache_review")
     review = None
-    if review_payload is not None and diff_index is not None and source_index is not None:
+    same_code = current_code is None or metadata["code_fingerprint"] == current_code
+    if same_code and review_payload is not None and diff_index is not None and source_index is not None:
         review = validate_review(review_payload, diff_index, source_index)
     comment_id = comment.get("id")
     if type(comment_id) is not int:
@@ -1990,10 +2012,10 @@ def run_review(client: Any, provider: Any, event: dict[str, Any]) -> int:
     evidence = build_evidence(pr, files, client.get_content, client.get_tree)
     ci = wait_for_ci(client, pr)
     comments = client.list_comments(pr["number"])
-    cache = load_trusted_cache(
-        comments, BOT_LOGIN, evidence.diff_index, evidence.source_index
-    )
     code_value = code_fingerprint(evidence, pr["base"]["sha"], pr["head"]["sha"])
+    cache = load_trusted_cache(
+        comments, BOT_LOGIN, evidence.diff_index, evidence.source_index, current_code=code_value
+    )
     ci_value = ci_fingerprint(ci, pr["base"]["sha"], pr["head"]["sha"])
     overall_value = overall_fingerprint(code_value, ci_value)
     action = plan_publish(cache, code_value, ci_value, overall_value)
@@ -2015,7 +2037,7 @@ def run_review(client: Any, provider: Any, event: dict[str, Any]) -> int:
         review = None
         evidence.complete = False
         evidence.limitations.append("invalid_review_output")
-        verdict = Verdict("NEEDS HUMAN REVIEW", ("Invalid structured reviewer output",))
+        verdict = determine_verdict(None, ci, False)
         metadata = make_cache_metadata(
             pr["base"]["sha"],
             pr["head"]["sha"],

@@ -62,7 +62,7 @@ Check names alone are not authoritative because `push` and `pull_request` can pr
 | `.github/workflows/ci.yml` | `backend`, `frontend` |
 | `.github/workflows/security.yml` | `security-checks` |
 
-It matches the `pull_request` event, PR association, current run head SHA/branch, latest run attempt, and latest-attempt jobs. A newer pending run supersedes older success. Third-party check runs are supporting evidence only.
+It matches the `pull_request` event, PR association, current run head SHA/branch, latest run attempt, and GitHub’s latest jobs for that run (including earlier passing jobs retained on partial reruns). A newer pending run supersedes older success. Third-party check runs are supporting evidence only.
 
 Only completed/success jobs clear CI. Failure, timeout, action-required, or cancellation produces `NOT READY`; missing, pending, skipped, neutral, duplicate, or inconsistent jobs produce `NEEDS HUMAN REVIEW`.
 

@@ -710,6 +710,20 @@ class CITests(ReviewModuleTestCase):
         self.assertNotEqual(evidence.status, "success")
         self.assertIn("101", evidence.prompt_text)
 
+    def test_partial_rerun_and_status_fingerprint(self):
+        m = self.require_module()
+        client = self.successful_client()
+        client.runs[11] = [ci_run(101, 11, attempt=2)]
+        client.jobs[101] = [ci_job(1, "backend"), ci_job(2, "frontend", attempt=2)]
+        self.assertEqual(m.select_ci_evidence(client, pr_metadata()).status, "success")
+        run = client.runs[11][0]
+        run.update(status="in_progress", conclusion=None)
+        pending = m.select_ci_evidence(client, pr_metadata())
+        run.update(status="completed", conclusion="failure")
+        failed = m.select_ci_evidence(client, pr_metadata())
+        self.assertNotEqual(m.ci_fingerprint(pending, BASE, HEAD), m.ci_fingerprint(failed, BASE, HEAD))
+        self.assertEqual(m.determine_verdict(None, failed, False).status, "NOT READY")
+
     def test_newer_pending_attempt_supersedes_old_success(self):
         m = self.require_module()
         client = self.successful_client()
@@ -835,7 +849,7 @@ class OrchestrationTests(ReviewModuleTestCase):
         self.assertFalse(missing, f"missing Task 4 orchestration: {missing}")
         return module
 
-    def bundle(self, m):
+    def bundle(self, m, entries=()):
         record = file_record(self.path)
         mapping = {
             (self.path, BASE): content("old_value", BASE),
@@ -845,8 +859,42 @@ class OrchestrationTests(ReviewModuleTestCase):
             pr_metadata(1),
             [record],
             lambda path, sha: mapping[(path, sha)],
-            lambda sha: {"entries": [], "truncated": False},
+            lambda sha: {"entries": entries, "truncated": False},
         )
+
+    def test_relative_import_and_bounded_comment(self):
+        m = self.require_module()
+        modules = m._module_variants("frontend/src/lib/advisory.ts")
+        self.assertTrue(m._referenced("import { f } from './advisory'", set(), modules))
+        metadata = self.metadata(m)
+        metadata["review"]["summary"] = "x" * 40000
+        ci = m.select_ci_evidence(successful_ci_client(), pr_metadata())
+        body = m.render_comment(None, m.Verdict("NOT READY", ()), ci, [], metadata)
+        self.assertLess(len(body.encode()), 65536)
+        cache = m.load_trusted_cache([self.comment(m, metadata, body=body)], "github-actions[bot]")
+        self.assertIsNone(cache.metadata["review"])
+        self.assertEqual(cache.metadata["verdict"], "NOT READY")
+
+    def test_tree_directories_do_not_limit_evidence(self):
+        bundle = self.bundle(self.require_module(), [{"path": "src", "type": "tree", "mode": "040000"}])
+        self.assertTrue(bundle.complete, bundle.limitations)
+
+    def test_sensitive_integration_file_is_omitted(self):
+        bundle = self.bundle(self.require_module(), [{"path": "credentials.json", "content": "new_value PRIVATE_CANARY"}])
+        self.assertIn("sensitive_path_omitted", bundle.limitations)
+        self.assertNotIn("PRIVATE_CANARY", bundle.prompt_text)
+        self.assertNotIn("credentials.json", bundle.prompt_text)
+
+    def test_changed_code_keeps_comment_without_reusing_old_locations(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        metadata = self.metadata(m)
+        metadata["review"]["findings"][0]["location"]["path"] = "removed.py"
+        cache = m.load_trusted_cache([self.comment(m, metadata)], "github-actions[bot]",
+                                     bundle.diff_index, bundle.source_index, current_code="new")
+        self.assertEqual(cache.comment_id, 1)
+        self.assertIsNone(cache.review)
+        self.assertEqual(m.plan_publish(cache, "new", "ci", "new-overall").action, "infer")
 
     def payload(self):
         return {
