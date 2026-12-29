@@ -1,3 +1,4 @@
+import { HubSearch } from './HubSearch';
 import { useEffect, useRef, useState } from 'react';
 import { httpStatus, isActiveDownload, pollDownload, type DownloadView } from '../lib/downloadPolling';
 import { api } from '../api/client';
@@ -8,7 +9,7 @@ import {
   variantSpaceProjection,
   verifiedStartupSpaceProjection,
 } from '../lib/downloadSpace';
-import type { HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
+import type { HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
 import { isValidSha256Hex } from '../lib/modelLibrary';
 
 const EXPECTED_SHA256_ERROR = 'Expected SHA-256 must be exactly 64 hexadecimal characters (0-9, a-f).';
@@ -47,8 +48,6 @@ export function ModelHub({
   onSelectPath,
 }: ModelHubProps) {
   const [recommended, setRecommended] = useState<RecommendedModel[]>([]);
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<HFModel[]>([]);
   const [activeRepo, setActiveRepo] = useState<string | null>(null);
   const [variants, setVariants] = useState<HubVariant[]>([]);
   const [spaceSnapshot, setSpaceSnapshot] = useState(() => managedSpaceSnapshot(undefined));
@@ -183,22 +182,6 @@ export function ModelHub({
       await onSettingsChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to enable Hugging Face access');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const search = async () => {
-    if (!query.trim()) {
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const data = await api.hf.search(query.trim());
-      setResults(data.models || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Search failed');
     } finally {
       setBusy(false);
     }
@@ -339,15 +322,7 @@ export function ModelHub({
       {settings?.hf_opt_in && (
         <section>
           <h3>Hugging Face search</h3>
-          <div className="picker-search">
-            <input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search models" />
-            <button onClick={() => void search()} disabled={busy || !query.trim()}>Search</button>
-          </div>
-          {results.map(item => (
-            <button key={item.id} className="picker-row" onClick={() => void openRepo(item.id)}>
-              {item.id}
-            </button>
-          ))}
+          <HubSearch placeholder="Search models" disabled={busy} onSelect={openRepo} />
         </section>
       )}
 

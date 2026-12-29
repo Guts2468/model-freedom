@@ -622,26 +622,53 @@ def create_core_router(store: Store) -> APIRouter:
     @router.get("/hub/search")
     def hub_search(query: str, limit: int = 20) -> dict[str, Any]:
         require_hf_opt_in()
-        response = httpx.get(
-            "https://huggingface.co/api/models",
-            params={"search": query, "limit": max(1, min(limit, 100))},
-            timeout=15.0,
-        )
+        query = query.strip()
+        if not query:
+            raise HTTPException(status_code=422, detail="Enter a model name")
+        limit = max(1, min(limit, 100))
+        try:
+            response = httpx.get(
+                "https://huggingface.co/api/models",
+                params={"search": query, "limit": limit},
+                timeout=15.0,
+            )
+        except httpx.TimeoutException:
+            raise HTTPException(status_code=504, detail="Hugging Face search timed out. Try again.") from None
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Could not reach Hugging Face. Try again.") from None
+        require_hf_opt_in()
+        if response.status_code == 429:
+            raise HTTPException(status_code=429, detail="Hugging Face search limit reached. Try again later.")
         if response.status_code != 200:
             raise HTTPException(status_code=502, detail="Hugging Face search failed")
-        payload = response.json()
+        try:
+            payload = response.json()
+        except (ValueError, RecursionError):
+            raise HTTPException(status_code=502, detail="Invalid Hugging Face response") from None
         if not isinstance(payload, list):
             raise HTTPException(status_code=502, detail="Unexpected Hugging Face response")
-        models = [
-            {
-                "id": item.get("id", ""),
-                "downloads": item.get("downloads", 0),
-                "lastModified": item.get("lastModified", ""),
-                "pipeline_tag": item.get("pipeline_tag", ""),
-            }
-            for item in payload
-            if isinstance(item, dict) and item.get("id")
-        ]
+        models = []
+        seen: set[str] = set()
+        for item in payload:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            repo_id = item["id"].strip()
+            if repo_id in seen:
+                continue
+            try:
+                validate_repo_id(repo_id)
+            except ValueError:
+                continue
+            seen.add(repo_id)
+            count = item.get("downloads")
+            models.append({
+                "id": repo_id,
+                "downloads": count if type(count) is int and count >= 0 else 0,
+                "lastModified": item.get("lastModified") if isinstance(item.get("lastModified"), str) else "",
+                "pipeline_tag": item.get("pipeline_tag") if isinstance(item.get("pipeline_tag"), str) else "",
+            })
+            if len(models) == limit:
+                break
         return {"models": models}
 
     @router.get("/hub/repo/{repo_id:path}/variants")

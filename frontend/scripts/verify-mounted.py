@@ -629,6 +629,8 @@ def run_checks(app_url):
         page.select_option("#advisory-cache-v", "q4_1")
         hf = page.get_by_role("checkbox", name="Enable Hugging Face Hub access", exact=False)
         hf.check()
+        report("draft opt-in cannot search before save",
+               page.locator(".settings-panel .hf-search input:enabled").count() == 0, "unsaved consent")
         hf.uncheck()
         page.fill("#advisory-overhead", "12")
         api("/__harness/config", {"settings_fail": True})
@@ -754,7 +756,35 @@ def run_checks(app_url):
         if opt_in.is_visible():
             opt_in.click()
             opt_in.wait_for(state="hidden", timeout=3000)
-        hub.get_by_role("button", name="Test model").click()
+        search = hub.get_by_placeholder("Search models")
+        submit = hub.get_by_role("button", name="Search", exact=True)
+        held_search = []
+        page.route("**/api/hub/search?*", held_search.append, times=1)
+        search.fill("old")
+        report("typing alone does not search", not any("/hub/search?" in url for url in hub_requests), "local edit")
+        with page.expect_request("**/api/hub/search?*"):
+            submit.click()
+        search.fill("new")
+        report("editing the search releases the previous request", submit.is_enabled(), "new query")
+        held_search[0].fulfill(json={"models": [{"id": "old/stale"}]})
+        page.wait_for_timeout(150)
+        report("late matches stay out of the edited search",
+               not hub.get_by_text("old/stale").count(), "old/stale")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            status=429, json={"detail": "Search limit reached"}), times=1)
+        search.press("Enter")
+        hub.get_by_text("Search limit reached").wait_for(timeout=3000)
+        report("search error preserves query and allows retry",
+               search.input_value() == "new" and submit.is_enabled(), "429")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(json={"models": []}), times=1)
+        submit.click()
+        hub.get_by_text("No matching models found.").wait_for(timeout=3000)
+        report("empty result replaces the previous error", not hub.get_by_text("Search limit reached").count(), "empty")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            json={"models": [{"id": "org/test"}]}), times=1)
+        search.fill("test")
+        submit.click()
+        hub.get_by_role("button", name="org/test", exact=True).click()
         refresh_space = hub.get_by_role("button", name="Refresh space")
         refresh_space.wait_for(timeout=3000)
         hub.locator(".variant-row").nth(2).wait_for(timeout=3000)
@@ -1022,6 +1052,37 @@ def run_checks(app_url):
         report("permanent status failure releases controls without claiming transfer failure",
                "Status: unavailable" in job_panel.inner_text() and not cancel.count()
                and download_button(1).is_enabled() and load_paths == before_loads, job_panel.inner_text()[:150])
+
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            json={"models": [{"id": "org/remote-result"}]}))
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.get_by_title("Toggle sidebar", exact=True).click()
+        page.set_default_timeout(5000)
+        page.click("button.gear-btn")
+        panel = page.locator(".settings-panel")
+        remote = panel.get_by_label("Search Hugging Face models")
+        remote.fill("remote")
+        remote.press("Enter")
+        panel.get_by_text("org/remote-result").wait_for(timeout=3000)
+        hf.uncheck()
+        hf.check()
+        report("turning access off clears settings search",
+               remote.input_value() == "" and not panel.get_by_text("org/remote-result").count(), "settings")
+        page.keyboard.press("Escape")
+        page.locator(".recent-item").first.click()
+        page.click("button.model-picker-toggle")
+        picker = page.locator(".model-picker-panel")
+        local = picker.get_by_placeholder("Search local models")
+        local.fill("tiny")
+        remote = picker.get_by_label("Search Hugging Face models")
+        remote.fill("remote")
+        remote.press("Enter")
+        picker.get_by_text("org/remote-result").wait_for(timeout=3000)
+        page.keyboard.press("Escape")
+        page.click("button.model-picker-toggle")
+        report("picker closes remote search independently of local filter",
+               local.input_value() == "tiny" and remote.input_value() == ""
+               and not picker.get_by_text("org/remote-result").count(), "picker")
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})
