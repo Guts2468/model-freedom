@@ -986,4 +986,19 @@ await check('changes, close and unmount clear debounce and expiry timers', async
   }
 });
 
+await check('settings field header matches serialized edits and includes explicit clears', async () => {
+  const client = await build({
+    entryPoints: ['src/api/client.ts'], bundle: true, format: 'esm', platform: 'node', write: false,
+  });
+  const { api } = await import(
+    `data:text/javascript;base64,${Buffer.from(client.outputFiles[0].text).toString('base64')}`
+  );
+  const calls = installFetch(() => response(200, {}));
+  const edits = { hf_opt_in: false, memory_estimate_cache_type_k: null, memory_estimate_reserve_bytes: 0 };
+  await api.updateSettings({ ...edits, file_tools_enabled: undefined });
+  const { body, headers } = calls[0].options;
+  assert.deepEqual(JSON.parse(body), edits);
+  assert.deepEqual(headers['X-Settings-Fields'].split(',').sort(), Object.keys(edits).sort());
+});
+
 console.log(`\n${passed} mocked-state checks passed`);

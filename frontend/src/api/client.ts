@@ -23,7 +23,7 @@ export const api = {
   settings: () => request<import('../types').Settings>('/settings'),
   updateSettings: (s: SettingsUpdate) => request<import('../types').Settings>('/settings', {
     method: 'POST',
-    headers: { 'X-Settings-Fields': Object.keys(s).join(',') },
+    headers: { 'X-Settings-Fields': Object.entries(s).filter(([, value]) => value !== undefined).map(([key]) => key).join(',') },
     body: JSON.stringify(s),
   }),
 
