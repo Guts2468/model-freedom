@@ -6,9 +6,9 @@ The bot reviews **only issues introduced or worsened by a pull request**. It exa
 
 It uses `mistralai/mistral-5-flash` through OpenRouter and posts an **advisory** review. It never approves, merges, closes, or edits a PR, and a clean review does not prove merge safety.
 
-**Deployment is currently blocked.** The GitHub API reported `main.protected=false` on 2026-12-28. The CLI fails closed unless the PR targets the same repository's currently protected `main`. Do not add the provider key or enable the privileged workflows until the preconditions below are met.
+**Paid reviews are off by default.** Protected `main` requires the PR checks `backend`, `frontend` and `security-checks`. Push builds use distinct names. The `openrouter-review` environment allows only the `main` branch.
 
-The implementation branch was created from `07e5f34` and contains the design commit `891d500`. It is behind newer `main`; integrate that newer base only through a separately authorized review/rebase.
+After verifying the prerequisites below and installing a dedicated budget-capped environment key, set the GitHub **repository variable** `OPENROUTER_REVIEW_ENABLED` to `true` for the controlled smoke test. Remove the variable to skip future review jobs. Cancel active jobs separately. Offline tests run independently.
 
 ## Trust boundary
 

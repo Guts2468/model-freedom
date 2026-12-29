@@ -1,8 +1,8 @@
 # OpenRouter PR Review Bot Design
 
-**Date:** 2026-12-28  
-**Status:** Revised after the eight-item design review; change-only advisory scope preserved  
-**Implementation isolation:** `feat/openrouter-review-bot` in `/data/Projects_local/model-freedom-openrouter-review`, based on `origin/main` at `07e5f344c1c9cb840a0b3d9711c9b0ba40035d61`; PR #9 is excluded  
+**Date:** 2026-12-28\
+**Status:** Revised after the eight-item design review; change-only advisory scope preserved\
+**Implementation isolation:** `feat/openrouter-review-bot` in `/data/Projects_local/model-freedom-openrouter-review`, based on `origin/main` at `07e5f344c1c9cb840a0b3d9711c9b0ba40035d61`; PR #9 is excluded\
 **Deployment gate:** BLOCKED until `main` is protected and the environment/key controls below are verified. The GitHub API reported `main.protected=false` on 2026-12-28.
 
 ## Intent

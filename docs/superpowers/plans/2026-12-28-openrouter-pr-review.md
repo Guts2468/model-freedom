@@ -69,7 +69,7 @@ Add `test_binary_and_credential_redaction_mark_incomplete`, `test_pagination_and
 
 - [ ] **Step 2: Run the new tests and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because the script does not exist.
 
 - [ ] **Step 3: Implement sanitization, diff/source indexes, and evidence construction**
@@ -78,7 +78,7 @@ Implement `sanitize_text(...) -> SanitizedText`, approved-record diff constructi
 
 - [ ] **Step 4: Run Task 1 tests**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: Task 1 tests PASS; no network or real credentials are used.
 
 ### Task 2: Strict structured findings, deterministic verdicts, and plain-text rendering
@@ -97,7 +97,7 @@ Add `test_finding_locations_must_match_diff_and_source`, `test_duplicate_keys_ex
 
 - [ ] **Step 2: Run the new tests and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because strict validation and verdict functions are missing.
 
 - [ ] **Step 3: Implement schema and local validation**
@@ -110,7 +110,7 @@ Implement `determine_verdict(...)`: failed/cancelled required CI or validated hi
 
 - [ ] **Step 5: Run Tasks 1–2 tests**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: all Task 1–2 tests PASS.
 
 ### Task 3: Paginated GitHub/OpenRouter adapters and Actions-aware CI selection
@@ -131,7 +131,7 @@ Add `test_openrouter_request_uses_mistral_5_flash_and_strict_schema`, `test_open
 
 - [ ] **Step 2: Run adapter tests and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because HTTP adapters are missing.
 
 - [ ] **Step 3: Implement fixed-host paginated adapters**
@@ -144,7 +144,7 @@ Add `test_green_push_and_failed_pull_request_fixture`, `test_newer_pending_attem
 
 - [ ] **Step 5: Run CI fixtures and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because Actions selection is missing.
 
 - [ ] **Step 6: Implement CI selection and waiting**
@@ -153,7 +153,7 @@ Resolve active workflow IDs by exact path; filter runs by resolved ID, pull_requ
 
 - [ ] **Step 7: Run Tasks 1–3 tests**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: all tests PASS offline.
 
 ### Task 4: Trusted comment cache, freshness, and review orchestration
@@ -173,7 +173,7 @@ Add `test_only_trusted_bot_exact_marker_is_editable`, `test_head_base_and_attemp
 
 - [ ] **Step 2: Run orchestration tests and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because cache/publish orchestration is missing.
 
 - [ ] **Step 3: Implement trusted cache and fingerprints**
@@ -186,7 +186,7 @@ Implement protected-main/same-repo preflight, evidence/CI loading, overall-finge
 
 - [ ] **Step 5: Run the complete offline unit suite**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: all tests PASS with fake transports/clocks and no secret or paid inference.
 
 ### Task 5: Trusted workflows, unprivileged CI, and operator documentation
@@ -208,7 +208,7 @@ Add `test_workflow_uses_immutable_trusted_sha_pinned_actions_and_json_env`, `tes
 
 - [ ] **Step 2: Run workflow tests and verify they fail**
 
-Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`  
+Run: `backend/.venv/bin/python -m unittest discover -s .github/tests -v`\
 Expected: FAIL because workflow files do not exist.
 
 - [ ] **Step 3: Implement the two privileged workflows**

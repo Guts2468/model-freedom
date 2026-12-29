@@ -1199,6 +1199,16 @@ class WorkflowTests(ReviewModuleTestCase):
             self.fail(f"missing workflow: {name}")
         return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
 
+    def test_paid_reviews_require_opt_in(self):
+        for name in ("openrouter-review.yml", "openrouter-review-refresh.yml"):
+            condition = self.workflow(name)["jobs"]["review"]["if"]
+            self.assertTrue(condition.startswith("vars.OPENROUTER_REVIEW_ENABLED == 'true' &&"))
+
+    def test_push_checks_have_distinct_names(self):
+        jobs = self.workflow("ci.yml")["jobs"]
+        for job in ("backend", "frontend"):
+            self.assertEqual(jobs[job]["name"], "${{ github.event_name == 'push' && '%s-push' || '%s' }}" % (job, job))
+
     def steps(self, workflow):
         return workflow["jobs"]["review"]["steps"]
 
