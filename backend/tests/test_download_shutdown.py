@@ -114,14 +114,26 @@ def test_start_racing_with_shutdown_is_cancelled_and_joined(
     manager = DownloadManager()
     target = tmp_path / "model.gguf"
     stream = GatedStream(threading.Event(), threading.Event())
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+    real_run = manager._run
+
+    def gated_run(*args, **kwargs):
+        worker_entered.set()
+        assert release_worker.wait(timeout=TIMEOUT), "worker gate was never released"
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_run", gated_run)
     start_entered = threading.Event()
     release_start = threading.Event()
     real_start = threading.Thread.start
 
     def gated_start(thread: threading.Thread) -> None:
         if getattr(thread, "_target", None) == manager._run:
+            real_start(thread)
             start_entered.set()
             assert release_start.wait(timeout=TIMEOUT), "thread start gate was never released"
+            return
         return real_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", gated_start)
@@ -148,6 +160,7 @@ def test_start_racing_with_shutdown_is_cancelled_and_joined(
     starter = threading.Thread(target=_start)
     starter.start()
     assert start_entered.wait(timeout=TIMEOUT)
+    assert worker_entered.wait(timeout=TIMEOUT)
 
     closer = threading.Thread(target=_shutdown)
     closer.start()
@@ -157,16 +170,20 @@ def test_start_racing_with_shutdown_is_cancelled_and_joined(
 
     starter.join(timeout=TIMEOUT)
     assert not start_errors and start_result
+    job_id = start_result[0]["job_id"]
     try:
-        _wait_status(manager, start_result[0]["job_id"], "cancelled")
+        cancelled = _wait_status(manager, job_id, "cancelled")
+        assert cancelled["cancel_requested"] is True
+        worker = manager._threads[job_id]
+        assert worker.is_alive()
+        assert not shutdown_done.is_set()
     finally:
-        stream.release.set()
+        release_worker.set()
     assert shutdown_done.wait(timeout=TIMEOUT)
     closer.join(timeout=TIMEOUT)
     assert not start_errors
     assert not shutdown_errors
     assert len(start_result) == 1
-    job_id = start_result[0]["job_id"]
     job = manager.snapshot(job_id)
     assert job is not None
     assert job["status"] == "cancelled"

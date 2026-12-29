@@ -442,3 +442,33 @@ def test_unknown_length_rechecks_disk_before_each_chunk(tmp_path, monkeypatch):
     assert final["status"] == "error" and "disk space" in final["error"]
     assert final["bytes_downloaded"] == 4
     assert target.read_bytes() == b"OLD" and not list(tmp_path.glob("*.part"))
+
+
+def test_cancel_observed_between_small_http_reads(tmp_path: Path) -> None:
+    from contextlib import closing, contextmanager
+
+    manager = DownloadManager()
+    ready = threading.Event()
+    overread = threading.Event()
+
+    def trickle():
+        assert ready.wait(3)
+        manager.cancel(job["job_id"])
+        yield b"x"
+        overread.set()
+        yield b"y"
+
+    @contextmanager
+    def stream(*args, **kwargs):
+        with closing(hub.httpx.Response(200, content=trickle())) as response:
+            yield response
+
+    job = manager.start(repo_id="org/model", filename="tiny.gguf",
+                        target=tmp_path / "tiny.gguf", stream_factory=stream)
+    worker = manager._threads[job["job_id"]]
+    ready.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    assert manager.snapshot(job["job_id"])["status"] == "cancelled"
+    assert not overread.is_set()
+    assert not list(tmp_path.glob("tiny.gguf*"))

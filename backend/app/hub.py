@@ -450,7 +450,8 @@ class DownloadManager:
                 if self._is_cancelled(job_id):
                     raise InterruptedError("cancelled")
                 with part.open("wb") as handle:
-                    for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                    # Observe cancellation on each network read, even for trickling responses.
+                    for chunk in response.iter_bytes(chunk_size=None):
                         if self._is_cancelled(job_id):
                             raise InterruptedError("cancelled")
                         chunk_len = len(chunk)

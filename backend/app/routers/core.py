@@ -266,6 +266,19 @@ class VerifiedHubDownloadRequest(HubDownloadRequest):
     expected_sha256: str
 
 
+def _distinct_scan_roots(paths: list[str]) -> list[str]:
+    """Resolve aliases before removing directories covered by a recursive parent."""
+    roots: dict[Path, None] = {}
+    for path in paths:
+        try:
+            root = Path(path).expanduser().resolve(strict=True)
+            if root.is_dir():
+                roots[root] = None
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return [str(root) for root in roots if not any(parent in roots for parent in root.parents)]
+
+
 def create_core_router(store: Store) -> APIRouter:
     router = APIRouter(prefix="/api")
     device_cache = DeviceStatusCache()
@@ -373,9 +386,7 @@ def create_core_router(store: Store) -> APIRouter:
     def scan(request: Request) -> dict[str, Any]:
         if store.path == Path(":memory:"):
             managed = str(managed_models_dir(request.app.state.database_path).resolve())
-            roots = list(dict.fromkeys(
-                str(Path(root).expanduser().resolve()) for root in [managed, *store.list_scan_roots()]
-            ))
+            roots = _distinct_scan_roots([managed, *store.list_scan_roots()])
         else:
             prepare_auto_discovery(store, request.app.state.database_path)
             roots = store.list_scan_roots()
