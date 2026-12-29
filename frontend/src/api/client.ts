@@ -164,7 +164,7 @@ export const api = {
         }),
       });
     },
-    downloadStatus: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`),
+    downloadStatus: (jobId: string, signal?: AbortSignal) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`, { signal }),
     cancelDownload: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}/cancel`, { method: 'POST' }),
   },
 };

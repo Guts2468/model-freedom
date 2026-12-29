@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { httpStatus, isActiveDownload, pollDownload, type DownloadView } from '../lib/downloadPolling';
 import { api } from '../api/client';
 import { formatBinaryBytes } from '../lib/advisory';
 import {
@@ -7,7 +8,7 @@ import {
   variantSpaceProjection,
   verifiedStartupSpaceProjection,
 } from '../lib/downloadSpace';
-import type { DownloadJob, HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
+import type { HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
 import { isValidSha256Hex } from '../lib/modelLibrary';
 
 const EXPECTED_SHA256_ERROR = 'Expected SHA-256 must be exactly 64 hexadecimal characters (0-9, a-f).';
@@ -54,7 +55,9 @@ export function ModelHub({
   const [spaceLoading, setSpaceLoading] = useState(false);
   const [loadAfterDownload, setLoadAfterDownload] = useState(true);
   const [submittedLoadAfterDownload, setSubmittedLoadAfterDownload] = useState(true);
-  const [job, setJob] = useState<DownloadJob | null>(null);
+  const [job, setJob] = useState<DownloadView | null>(null);
+  const [retrySeconds, setRetrySeconds] = useState(0);
+  const activeJobId = isActiveDownload(job) ? job.job_id : null;
   const [expectedChecksums, setExpectedChecksums] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -107,7 +110,7 @@ export function ModelHub({
   }, []);
 
   useEffect(() => {
-    if (!job || (job.status !== 'complete' && job.status !== 'error' && job.status !== 'cancelled')) {
+    if (!job || isActiveDownload(job)) {
       return;
     }
     refreshLocalSpace();
@@ -119,24 +122,22 @@ export function ModelHub({
     });
   }, []);
 
+  function unavailableJob(id: string, status: number) {
+    setJob(current => current?.job_id === id && isActiveDownload(current) ? {
+      ...current,
+      status: 'unavailable',
+      httpStatus: status,
+    } : current);
+  }
+
   useEffect(() => {
-    if (!job || job.status === 'complete' || job.status === 'error' || job.status === 'cancelled') {
-      return;
-    }
-    let active = true;
-    const timer = window.setInterval(() => {
-      void api.hf.downloadStatus(job.job_id).then(next => {
-        if (active) setJob(next);
-      }).catch(e => {
-        if (!active) return;
-        setError(e instanceof Error ? e.message : 'Failed to poll download');
-      });
-    }, 500);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [job]);
+    setRetrySeconds(0);
+    if (!activeJobId) return;
+    return pollDownload(activeJobId, api.hf.downloadStatus, next => {
+      setRetrySeconds(0);
+      setJob(current => current?.job_id === activeJobId && isActiveDownload(current) ? next : current);
+    }, setRetrySeconds, status => unavailableJob(activeJobId, status));
+  }, [activeJobId]);
 
   useEffect(() => {
     if (job?.status !== 'complete' || job.error || handledJobId.current === job.job_id) {
@@ -266,7 +267,7 @@ export function ModelHub({
     if (!activeRepo) {
       return;
     }
-    if (job && (job.status === 'queued' || job.status === 'running')) {
+    if (isActiveDownload(job)) {
       return;
     }
     const variant = variants.find(item => item.filename === filename);
@@ -297,14 +298,13 @@ export function ModelHub({
   };
 
   const cancel = async () => {
-    if (!job) {
-      return;
-    }
+    if (!isActiveDownload(job)) return;
     try {
       const cancelled = await api.hf.cancelDownload(job.job_id);
-      setJob(current => current?.job_id === cancelled.job_id ? cancelled : current);
+      setJob(current => current?.job_id === job.job_id && cancelled.job_id === job.job_id && isActiveDownload(current) ? cancelled : current);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Cancel failed');
+      if (httpStatus(e) === 404) unavailableJob(job.job_id, 404);
+      else setError(e instanceof Error ? e.message : 'Cancel failed');
     }
   };
 
@@ -483,7 +483,7 @@ export function ModelHub({
                     type="button"
                     className="primary"
                     onClick={() => void download(variant.filename)}
-                    disabled={busy || spaceLoading || job?.status === 'queued' || job?.status === 'running' || !projection.canDownload || !!checksumError}
+                    disabled={busy || spaceLoading || isActiveDownload(job) || !projection.canDownload || !!checksumError}
                     aria-describedby={startupProjection ? `${spaceHintId} ${startupHintId}` : spaceHintId}
                     title={shortageTitle}
                   >
@@ -500,6 +500,9 @@ export function ModelHub({
         <section className="download-job">
           <h3>Download {job.filename}</h3>
           <p>Status: {job.status}</p>
+          {job.status === 'unavailable' && (
+            <p role="alert">Download status unavailable (HTTP {job.httpStatus}). Check Models for the file before starting another download.</p>
+          )}
           {!submittedLoadAfterDownload && <p className="muted">Download only. This job will not load a model.</p>}
           <div className="progress-bar"><div style={{ width: `${progress}%` }} /></div>
           <p className="muted">{job.bytes_downloaded} / {job.total_bytes ?? '?'} bytes</p>
@@ -517,7 +520,10 @@ export function ModelHub({
               </p>
             </div>
           )}
-          {(job.status === 'queued' || job.status === 'running') && (
+          {isActiveDownload(job) && retrySeconds > 0 && (
+            <p role="status">Could not check progress. Retrying in {retrySeconds} s.</p>
+          )}
+          {isActiveDownload(job) && (
             <button className="danger" onClick={() => void cancel()}>Cancel</button>
           )}
           {job.status === 'complete' && job.indexed === false && (
