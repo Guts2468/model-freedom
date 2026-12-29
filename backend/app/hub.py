@@ -1,6 +1,7 @@
 """Hugging Face hub helpers: catalog, variants, fit hints, and download jobs."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -10,6 +11,7 @@ import stat
 import tempfile
 import threading
 import uuid
+from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,14 +21,21 @@ from app.discovery import parse_gguf_metadata, parse_quantization_from_name
 from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
-REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
+# Optional namespace and a 1–96 character name, with no edge dots or hyphens.
+REPO_ID_RE = re.compile(r"(?:\b[\w.-]{1,96}\b/)?\b[\w.-]{1,96}\b", re.ASCII)
 SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+DOWNLOAD_BATCH_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
 CATALOG_PATH = Path(__file__).resolve().parent / "data" / "recommended_models.json"
 
 
 def validate_repo_id(repo_id: str) -> str:
-    if not REPO_ID_RE.fullmatch(repo_id):
+    if (
+        not REPO_ID_RE.fullmatch(repo_id)
+        or ".." in repo_id
+        or "--" in repo_id
+        or repo_id.endswith(".git")
+    ):
         raise ValueError("Invalid repository id")
     return repo_id
 
@@ -145,6 +154,8 @@ class DownloadManager:
         self._verified_loads: set[str] = set()
         # Monotonic per-device revision bumped on reservation/write changes.
         self._revisions: dict[int, int] = {}
+        self._threads: WeakValueDictionary[str, threading.Thread] = WeakValueDictionary()
+        self._shutting_down = False
 
     def _revision_locked(self, dev: int) -> int:
         return self._revisions.get(dev, 0)
@@ -312,6 +323,8 @@ class DownloadManager:
         expected_sha256 = validate_expected_sha256(expected_sha256)
         resolved_target = str(target)
         with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("Download manager is shutting down")
             if resolved_target in self._verified_loads:
                 raise RuntimeError("Model file is reserved by an active verified load")
             for existing in self._jobs.values():
@@ -332,32 +345,77 @@ class DownloadManager:
                 "checksum_verified": False,
             }
             self._jobs[job_id] = job
-        thread = threading.Thread(
-            target=self._run,
-            args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
-            daemon=True,
-        )
-        initial = dict(job)
-        try:
-            thread.start()
-        except RuntimeError:
-            with self._lock:
+            thread = threading.Thread(
+                target=self._run,
+                args=(job_id, repo_id, filename, target, stream_factory, on_complete, expected_sha256),
+                daemon=True,
+            )
+            self._threads[job_id] = thread
+            initial = dict(job)
+            try:
+                thread.start()
+            except RuntimeError:
                 self._jobs.pop(job_id, None)
-            raise
+                self._threads.pop(job_id, None)
+                raise
         return initial
+
+    def _cancel_locked(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
+            return dict(job)
+        if job_id not in self._writing:
+            self._release_reservation_locked(job_id)
+        job["cancel_requested"] = True
+        job["status"] = "cancelled"
+        return dict(job)
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return None
-            if job_id in self._indexing or job["status"] in {"complete", "error", "cancelled"}:
-                return dict(job)
-            if job_id not in self._writing:
-                self._release_reservation_locked(job_id)
-            job["cancel_requested"] = True
-            job["status"] = "cancelled"
-            return dict(job)
+            return self._cancel_locked(job_id)
+
+    def shutdown(self) -> None:
+        """Reject new downloads, cancel active jobs, and join workers outside the lock."""
+        with self._lock:
+            self._shutting_down = True
+            for job_id, job in self._jobs.items():
+                if job["status"] in {"queued", "running"}:
+                    self._cancel_locked(job_id)
+            threads = [
+                thread
+                for thread in self._threads.values()
+                if thread is not threading.current_thread()
+            ]
+        # Workers acquire self._lock while unwinding; never hold it across join.
+        for thread in threads:
+            thread.join()
+        with self._lock:
+            self._threads.clear()
+
+    def _download_batches(self, job_id: str, response: Any, total: int | None) -> Iterator[bytes]:
+        """Check every network read but reserve, flush and report in bounded batches."""
+        pending = bytearray()
+        received = 0
+        for frame in response.iter_bytes(chunk_size=None):
+            if self._is_cancelled(job_id):
+                raise InterruptedError("cancelled")
+            received += len(frame)
+            if received > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("Download exceeds the maximum allowed size")
+            if total is not None and received > total:
+                raise RuntimeError("Download size does not match Content-Length")
+            view = memoryview(frame)
+            while view:
+                count = min(DOWNLOAD_BATCH_BYTES - len(pending), len(view))
+                pending.extend(view[:count])
+                view = view[count:]
+                if len(pending) == DOWNLOAD_BATCH_BYTES:
+                    yield bytes(pending)
+                    pending.clear()
+        if pending:
+            yield bytes(pending)
 
     def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:
@@ -423,16 +481,8 @@ class DownloadManager:
                 if self._is_cancelled(job_id):
                     raise InterruptedError("cancelled")
                 with part.open("wb") as handle:
-                    for chunk in response.iter_bytes(chunk_size=1024 * 1024):
-                        if self._is_cancelled(job_id):
-                            raise InterruptedError("cancelled")
+                    for chunk in self._download_batches(job_id, response, total_bytes):
                         chunk_len = len(chunk)
-                        if chunk_len == 0:
-                            continue
-                        if written + chunk_len > MAX_DOWNLOAD_BYTES:
-                            raise RuntimeError("Download exceeds the maximum allowed size")
-                        if total_bytes is not None and written + chunk_len > total_bytes:
-                            raise RuntimeError("Download size does not match Content-Length")
                         if total_bytes is None:
                             self._reserve(job_id, target.parent, chunk_len)
                         self._write_chunk(job_id, handle, chunk)

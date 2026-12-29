@@ -625,6 +625,13 @@ def run_checks(app_url):
         page.keyboard.press("Tab")
         tab_in_settings = page.evaluate("() => !!(document.activeElement && document.activeElement.closest('.settings-panel'))")
         report("tab keeps focus inside settings", tab_in_settings, f"in_settings={tab_in_settings}")
+        page.select_option("#advisory-cache-k", "q5_1")
+        page.select_option("#advisory-cache-v", "q4_1")
+        hf = page.get_by_role("checkbox", name="Enable Hugging Face Hub access", exact=False)
+        hf.check()
+        report("draft opt-in cannot search before save",
+               page.locator(".settings-panel .hf-search input:enabled").count() == 0, "unsaved consent")
+        hf.uncheck()
         page.fill("#advisory-overhead", "12")
         api("/__harness/config", {"settings_fail": True})
         page.click("button:has-text('Save Settings')")
@@ -633,6 +640,32 @@ def run_checks(app_url):
         err = page.locator(".settings-panel .error").inner_text()
         report("failed save keeps draft and shows error", kept == "12" and "fail" in err.lower(), f"draft={kept!r} err={err!r}")
         api("/__harness/config", {"settings_fail": False})
+        # A different client changes an untouched switch while this draft is open.
+        api("/api/settings", {"vllm_opt_in": True, "hf_opt_in": True})
+        save = page.get_by_role("button", name="Save Settings")
+        vllm = page.get_by_role("checkbox", name="Enable optional vLLM HTTP backend", exact=False)
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST") as retry:
+            save.click()
+        page.wait_for_selector("#advisory-cache-k:not([disabled])")
+        saved = api("/api/settings")
+        sent = retry.value.request
+        report("retry retains a switch explicitly toggled back and omits untouched switches",
+               not saved["hf_opt_in"] and not hf.is_checked()
+               and set(sent.post_data_json) == {"hf_opt_in", "memory_estimate_cache_type_k",
+                                                "memory_estimate_cache_type_v", "memory_estimate_runtime_overhead_bytes"}
+               and set(sent.headers.get("x-settings-fields", "").split(",")) == set(sent.post_data_json),
+               str(sent.post_data_json))
+        report("retry saves both cache formats and preserves external changes",
+               saved["memory_estimate_cache_type_k"] == "q5_1"
+               and saved["memory_estimate_cache_type_v"] == "q4_1"
+               and saved["vllm_opt_in"] and vllm.is_checked(), str(saved))
+        vllm.uncheck()
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST") as second_save:
+            save.click()
+        page.wait_for_selector("#advisory-cache-k:not([disabled])")
+        report("successful retry clears previous edits",
+               second_save.value.request.post_data_json == {"vllm_opt_in": False}
+               and not api("/api/settings")["vllm_opt_in"], str(second_save.value.request.post_data_json))
 
         page.locator(".settings-panel").focus()
         page.keyboard.press("Shift+Tab")
@@ -723,7 +756,35 @@ def run_checks(app_url):
         if opt_in.is_visible():
             opt_in.click()
             opt_in.wait_for(state="hidden", timeout=3000)
-        hub.get_by_role("button", name="Test model").click()
+        search = hub.get_by_placeholder("Search models")
+        submit = hub.get_by_role("button", name="Search", exact=True)
+        held_search = []
+        page.route("**/api/hub/search?*", held_search.append, times=1)
+        search.fill("old")
+        report("typing alone does not search", not any("/hub/search?" in url for url in hub_requests), "local edit")
+        with page.expect_request("**/api/hub/search?*"):
+            submit.click()
+        search.fill("new")
+        report("editing the search releases the previous request", submit.is_enabled(), "new query")
+        held_search[0].fulfill(json={"models": [{"id": "old/stale"}]})
+        page.wait_for_timeout(150)
+        report("late matches stay out of the edited search",
+               not hub.get_by_text("old/stale").count(), "old/stale")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            status=429, json={"detail": "Search limit reached"}), times=1)
+        search.press("Enter")
+        hub.get_by_text("Search limit reached").wait_for(timeout=3000)
+        report("search error preserves query and allows retry",
+               search.input_value() == "new" and submit.is_enabled(), "429")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(json={"models": []}), times=1)
+        submit.click()
+        hub.get_by_text("No matching models found.").wait_for(timeout=3000)
+        report("empty result replaces the previous error", not hub.get_by_text("Search limit reached").count(), "empty")
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            json={"models": [{"id": "org/test"}]}), times=1)
+        search.fill("test")
+        submit.click()
+        hub.get_by_role("button", name="org/test", exact=True).click()
         refresh_space = hub.get_by_role("button", name="Refresh space")
         refresh_space.wait_for(timeout=3000)
         hub.locator(".variant-row").nth(2).wait_for(timeout=3000)
@@ -933,6 +994,172 @@ def run_checks(app_url):
         hub.locator(".hub-space-available").filter(has_text="3.00 GiB").wait_for(timeout=3000)
         report("late refresh cannot restore cancelled reservation",
                download_button(1).is_enabled() and load_paths == before_loads, "cancelled")
+
+        # Hold a real browser request past two polling intervals.
+        held = []
+        def start_running(job_id):
+            running = dict(status="running", job_id=job_id, filename="test-1.gguf",
+                           bytes_downloaded=1, total_bytes=42)
+            page.route("**/api/hub/download/verified", lambda route: route.fulfill(json=running), times=1)
+            return running
+
+        starts = sum(url.endswith("/hub/download/verified") for url in hub_requests)
+        start_running("lost-job")
+        page.route("**/api/hub/downloads/lost-job", held.append)
+        with page.expect_request("**/api/hub/downloads/lost-job"):
+            download_button(1).click()
+        page.wait_for_timeout(1150)
+        report("slow status requests do not overlap", len(held) == 1, f"requests={len(held)}")
+        for route in held[:]:
+            route.fulfill(status=404, json={"detail": "Download job not found"})
+        page.wait_for_timeout(650)
+        report("missing job releases controls without restarting or loading",
+               "Status: unavailable" in job_panel.inner_text() and download_button(1).is_enabled()
+               and len(held) == 1 and load_paths == before_loads
+               and sum(url.endswith("/hub/download/verified") for url in hub_requests) == starts + 1,
+               job_panel.inner_text()[:150])
+
+        running = start_running("retry-job")
+        page.route("**/api/hub/downloads/retry-job", lambda route: route.fulfill(
+            json={**running, "status": "cancelled"}))
+        page.route("**/api/hub/downloads/retry-job", lambda route: route.fulfill(
+            status=503, json={"detail": "Temporary failure"}), times=1)
+        download_button(1).click()
+        job_panel.get_by_text("Retrying", exact=False).wait_for(timeout=3000)
+        report("transient status failure keeps transfer reserved",
+               download_button(1).is_disabled() and cancel.is_enabled(), "retry pending")
+        job_panel.get_by_text("Status: cancelled").wait_for(timeout=5000)
+        report("recovered status clears retry notice without loading",
+               "Retrying" not in job_panel.inner_text() and download_button(1).is_enabled()
+               and load_paths == before_loads, job_panel.inner_text()[:150])
+
+        running = start_running("gone-at-cancel")
+        page.route("**/api/hub/downloads/gone-at-cancel", lambda route: route.fulfill(json=running))
+        page.route("**/api/hub/downloads/gone-at-cancel/cancel", lambda route: route.fulfill(
+            status=404, json={"detail": "Download job not found"}))
+        download_button(1).click()
+        cancel.click()
+        job_panel.get_by_text("Download status unavailable", exact=False).wait_for(timeout=3000)
+        report("missing job during cancellation releases controls",
+               download_button(1).is_enabled() and load_paths == before_loads, "no automatic load")
+
+        start_running("denied")
+        page.route("**/api/hub/downloads/denied", lambda route: route.fulfill(
+            status=403, json={"detail": "Forbidden"}))
+        with page.expect_response("**/api/hub/downloads/denied"):
+            download_button(1).click()
+        job_panel.get_by_text("HTTP 403", exact=False).wait_for(timeout=3000)
+        report("permanent status failure releases controls without claiming transfer failure",
+               "Status: unavailable" in job_panel.inner_text() and not cancel.count()
+               and download_button(1).is_enabled() and load_paths == before_loads, job_panel.inner_text()[:150])
+
+        page.route("**/api/hub/search?*", lambda route: route.fulfill(
+            json={"models": [{"id": "org/remote-result"}]}))
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.get_by_title("Toggle sidebar", exact=True).click()
+        page.set_default_timeout(5000)
+        page.click("button.gear-btn")
+        panel = page.locator(".settings-panel")
+        remote = panel.get_by_label("Search Hugging Face models")
+        pending_search = []
+        page.route("**/api/hub/search?*", pending_search.append, times=1)
+        remote.fill("remote")
+        with page.expect_request("**/api/hub/search?*"):
+            remote.press("Enter")
+        hf.uncheck()
+        pending_search[0].fulfill(json={"models": [{"id": "org/remote-result"}]})
+        hf.check()
+        report("turning access off discards a pending settings search",
+               remote.input_value() == "" and not panel.get_by_text("org/remote-result").count(), "settings")
+        page.keyboard.press("Escape")
+        page.locator(".recent-item").first.click()
+        page.click("button.model-picker-toggle")
+        picker = page.locator(".model-picker-panel")
+        local = picker.get_by_placeholder("Search local models")
+        local.fill("tiny")
+        remote = picker.get_by_label("Search Hugging Face models")
+        remote.fill("remote")
+        remote.press("Enter")
+        picker.get_by_text("org/remote-result").wait_for(timeout=3000)
+        page.keyboard.press("Escape")
+        page.click("button.model-picker-toggle")
+        report("picker closes remote search independently of local filter",
+               local.input_value() == "tiny" and remote.input_value() == ""
+               and not picker.get_by_text("org/remote-result").count(), "picker")
+
+        page.route("**/api/hub/repo/org/remote-result/variants", lambda route: route.fulfill(
+            status=502, json={"detail": "Variant lookup failed"}))
+        remote.fill("remote")
+        remote.press("Enter")
+        picker.get_by_text("org/remote-result").click()
+        hub.wait_for(state="visible")
+        opened = hub.get_by_text("Variants for org/remote-result").count() == 1
+        report("picker selection opens the chosen Hub repository", opened, "org/remote-result")
+        if opened:
+            hub.get_by_text("Variant lookup failed", exact=False).wait_for()
+        # Hold an older settings refresh and a committed File Tools response.
+        page.click("button.gear-btn")
+        panel.get_by_label("Search Hugging Face models").wait_for()
+        old_reads = []
+        page.route("**/api/settings", old_reads.append, times=1)
+        with page.expect_request("**/api/settings"):
+            page.keyboard.press("Escape")
+        old_writes = []
+        page.route("**/api/settings", old_writes.append, times=1)
+        with page.expect_request("**/api/settings"):
+            page.locator(".sidebar-tools-toggle").click()
+        old_snapshot = old_writes[0].fetch()
+        assert old_snapshot.json()["hf_opt_in"] is True
+        pending_search = []
+        page.route("**/api/hub/search?*", pending_search.append, times=1)
+        search.fill("late")
+        with page.expect_request("**/api/hub/search?*"):
+            search.press("Enter")
+        report("new Hub search clears previous variant error",
+               not hub.get_by_text("Variant lookup failed", exact=False).count(), "new search")
+        page.click("button.gear-btn")
+        panel.get_by_label("Search Hugging Face models").wait_for()
+        assert hf.is_checked()
+        hf.uncheck()
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST") as revoked:
+            save.click()
+        assert revoked.value.request.post_data_json == {"hf_opt_in": False}
+        assert revoked.value.json()["hf_opt_in"] is False
+        pending_search[0].fulfill(json={"models": [{"id": "org/stale-result"}]})
+        opt_in.wait_for(state="attached")
+        report("saved opt-out hides Hub matches before settings refresh",
+               not search.count() and not hub.get_by_text("org/stale-result").count(), "revoked")
+
+        with page.expect_response("**/api/settings"):
+            page.keyboard.press("Escape")
+        with page.expect_response("**/api/settings"):
+            old_reads[0].fulfill(status=503, json={"detail": "Superseded settings failure"})
+        with page.expect_response("**/api/settings"):
+            old_writes[0].fulfill(response=old_snapshot)
+        page.wait_for_timeout(250)
+        report("late settings failure stays hidden after newer save",
+               not page.get_by_text("Superseded settings failure", exact=False).count(), "stale GET")
+        report("late File Tools response cannot restore revoked Hub consent",
+               opt_in.is_visible() and not search.count(), "stale POST")
+
+        toggle = page.locator(".sidebar-tools-toggle")
+        assert "On" in toggle.inner_text()
+        pending_health = []
+        page.route("**/api/health", pending_health.append, times=1)
+        page.route("**/api/settings", lambda route: route.fulfill(status=503, json={"detail": "Read unavailable"})
+                   if route.request.method == "GET" else route.continue_(), times=2)
+        with page.expect_request("**/api/health"):
+            toggle.click()
+        report("successful File Tools write survives a failed settings read",
+               "Off" in toggle.inner_text() and not api("/api/settings")["file_tools_enabled"], toggle.inner_text())
+        with page.expect_response("**/api/health"):
+            toggle.click()
+        with page.expect_response("**/api/health"):
+            pending_health[0].fulfill(status=503, json={"detail": "Obsolete health failure"})
+        page.wait_for_timeout(150)
+        report("newer toggle wins over stale health errors",
+               "On" in toggle.inner_text() and api("/api/settings")["file_tools_enabled"]
+               and not page.get_by_text("Obsolete health failure", exact=False).count(), toggle.inner_text())
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})

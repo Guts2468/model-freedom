@@ -59,7 +59,7 @@ def test_hub_endpoints_require_opt_in(tmp_path: Path) -> None:
 def test_hub_variants_reject_invalid_repo_id(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     client.post("/api/settings", json={"hf_opt_in": True})
-    response = client.get("/api/hub/repo/not-a-repo/variants")
+    response = client.get("/api/hub/repo/not--a-repo/variants")
     assert response.status_code == 400
 
 

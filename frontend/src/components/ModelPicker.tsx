@@ -1,3 +1,4 @@
+import { HubSearch } from './HubSearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
@@ -13,7 +14,7 @@ import {
   isResidentModelBlocked,
   modelKind,
 } from '../lib/advisory';
-import type { HealthStatus, InferenceStatus, HFModel, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
+import type { HealthStatus, InferenceStatus, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { parseScaleDraft } from './ChatInterface';
 
@@ -37,7 +38,7 @@ interface ModelPickerProps {
   onSelect: (model: ModelRecord) => void;
   onLoad: () => void;
   onRefresh: () => Promise<void> | void;
-  onOpenHub: () => void;
+  onOpenHub: (repoId: string) => void;
   onSettingsChanged: () => Promise<void> | void;
   onToggleAdapter: (adapter: LoRAAdapter) => void;
   onSetAdapterScale: (path: string, scale: number) => void;
@@ -191,8 +192,6 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [hfQuery, setHfQuery] = useState('');
-  const [hfResults, setHfResults] = useState<HFModel[]>([]);
   const [typedPath, setTypedPath] = useState('');
   const [browser, setBrowser] = useState<'gguf' | 'directory' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -393,22 +392,6 @@ export function ModelPicker({
     }
   };
 
-  const searchHub = async () => {
-    if (!hfQuery.trim()) {
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const data = await api.hf.search(hfQuery.trim());
-      setHfResults(data.models || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Hugging Face search failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const panel = open && panelPos ? createPortal(
     <div
       ref={panelRef}
@@ -557,19 +540,7 @@ export function ModelPicker({
             Enable Hugging Face search
           </button>
         ) : (
-          <div className="picker-search">
-            <input
-              value={hfQuery}
-              onChange={event => setHfQuery(event.target.value)}
-              placeholder="Search Hugging Face"
-            />
-            <button onClick={() => void searchHub()} disabled={busy || !hfQuery.trim()}>Search</button>
-            {hfResults.map(item => (
-              <button key={item.id} className="picker-row" onClick={onOpenHub}>
-                {item.id}
-              </button>
-            ))}
-          </div>
+          <HubSearch placeholder="Search Hugging Face" disabled={busy} onSelect={onOpenHub} />
         )}
       </section>
 

@@ -118,6 +118,14 @@ npm run verify:mounted
 
 On Linux, `--with-deps` installs the Chromium OS libraries needed at launch (if Chromium is already installed, run `python3 -m playwright install-deps chromium`). `scripts/verify-mounted.py` starts `ThreadingHTTPServer` mock routes (including SSE rerun streams with HTTP/1.1 framing) and proxies `/api` through Vite on `127.0.0.1`. CI installs Chromium the same way before `npm run verify:mounted`.
 
+## Temporary backend sessions
+
+Set `MODEL_FREEDOM_DB=:memory:` for a single-process test session. Each app instance
+starts with an empty database. Shutdown discards chats and settings and removes
+temporary skills, logs, and managed downloads. Automatic discovery stays inside
+the temporary models folder. Explicit scan roots and file tools can still access
+real files. Keep the default disk database for persistent use.
+
 ## Tests
 
 Install the development dependencies before running tests. Starlette's
@@ -201,6 +209,14 @@ Result: 339 passed.
 - Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.
 
+## Searching Hugging Face
+
+Enable Hub access in Model hub or save the opt-in in Settings. Typing stays
+local until you press Enter or select Search. Editing a query clears its
+matches and stops the browser waiting for the previous response. It cannot
+recall a query already sent to Hugging Face. Closing the picker clears its
+remote search while keeping the local model filter.
+
 ## Download safeguards
 
 **Load after download** is on by default. Turn it off before starting a
@@ -211,6 +227,13 @@ same path leaves the earlier model running. Use **Load** to switch. With
 automatic loading enabled, the Hub attempts to load the indexed replacement.
 Local benchmark exports include the running model’s identity and size.
 Refusal reports include its identity.
+
+The Hub checks one download status request at a time. A stalled check times
+out after 10 seconds. Temporary failures retry after 1, 2, 4, then 8 seconds
+until the server responds. If the job disappears or a permanent HTTP error prevents status checks,
+the Hub shows the status as unavailable and enables manual downloads again. Check **Models**
+for a saved file first. Losing the job record does not confirm cancellation
+or trigger another download or model load.
 
 **Refresh space** checks the managed folder. The variants API reports
 filesystem free space in `managed_free_bytes`. `managed_available_bytes`

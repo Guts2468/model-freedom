@@ -4,8 +4,8 @@ const BASE_URL = '/api';
 
 async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE_URL}${endpoint}`, {
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: response.statusText }));
@@ -21,7 +21,11 @@ export const api = {
   health: () => request<import('../types').HealthStatus>('/health'),
   device: (signal?: AbortSignal) => request<import('../types').DeviceStatus>('/device', signal ? { signal } : undefined),
   settings: () => request<import('../types').Settings>('/settings'),
-  updateSettings: (s: SettingsUpdate) => request<import('../types').Settings>('/settings', { method: 'POST', body: JSON.stringify(s) }),
+  updateSettings: (s: SettingsUpdate) => request<import('../types').Settings>('/settings', {
+    method: 'POST',
+    headers: { 'X-Settings-Fields': Object.entries(s).filter(([, value]) => value !== undefined).map(([key]) => key).join(',') },
+    body: JSON.stringify(s),
+  }),
 
   scanRoots: () => request<{ roots: string[] }>('/scan-roots'),
   addScanRoot: (root: string) => request<{ roots: string[] }>('/scan-roots', { method: 'POST', body: JSON.stringify({ path: root }) }),
@@ -137,7 +141,7 @@ export const api = {
   },
 
   hf: {
-    search: (query: string) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`),
+    search: (query: string, signal?: AbortSignal) => request<{ models: import('../types').HFModel[] }>(`/hub/search?query=${encodeURIComponent(query)}`, { signal }),
     recommended: () => request<{ models: import('../types').RecommendedModel[] }>('/hub/recommended'),
     space: () => request<{ managed_free_bytes: number | null; managed_available_bytes: number | null }>('/hub/space'),
     variants: (repoId: string) => request<{
@@ -160,7 +164,7 @@ export const api = {
         }),
       });
     },
-    downloadStatus: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`),
+    downloadStatus: (jobId: string, signal?: AbortSignal) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}`, { signal }),
     cancelDownload: (jobId: string) => request<import('../types').DownloadJob>(`/hub/downloads/${jobId}/cancel`, { method: 'POST' }),
   },
 };

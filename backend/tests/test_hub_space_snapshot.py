@@ -43,7 +43,8 @@ def wait_job(manager, job_id, timeout=2.0):
     return job
 
 
-def test_space_snapshot_subtracts_partial_reservation(tmp_path: Path):
+def test_space_snapshot_subtracts_partial_reservation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(hub, "DOWNLOAD_BATCH_BYTES", 4)
     started, release = threading.Event(), threading.Event()
     manager = DownloadManager()
     job = manager.start(
@@ -155,6 +156,7 @@ def test_space_snapshot_includes_verified_snapshot_copy(tmp_path: Path, monkeypa
 
 
 def test_variants_endpoint_keeps_raw_and_reports_available(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(hub, "DOWNLOAD_BATCH_BYTES", 4)
     client = TestClient(create_app(tmp_path / "test.db", serve_frontend=False))
     monkeypatch.setattr(
         "app.routers.core.fetch_repo_variants",

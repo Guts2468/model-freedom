@@ -6,7 +6,7 @@ import { FileBrowser } from './components/FileBrowser';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ProfileManager } from './components/ProfileManager';
 import { BenchPanel } from './components/BenchPanel';
-import { ModelHub } from './components/ModelHub';
+import { ModelHub, type ModelHubHandle } from './components/ModelHub';
 import { ModelPicker } from './components/ModelPicker';
 import { StatusBanner } from './components/StatusBanner';
 import { AdapterManager } from './components/AdapterManager';
@@ -223,6 +223,8 @@ export default function App() {
   };
   const [advisoryRefreshKey, setAdvisoryRefreshKey] = useState(0);
   const bumpAdvisory = () => setAdvisoryRefreshKey(key => key + 1);
+  const hubRef = useRef<ModelHubHandle>(null);
+  const settingsRevision = useRef(0);
   const [showSettings, setShowSettings] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -299,17 +301,25 @@ export default function App() {
     }
   };
 
-  const refreshRuntime = async () => {
+  const refreshRuntime = async (saved?: Settings) => {
+    const revision = ++settingsRevision.current;
     bumpAdvisory();
     try {
-      setSettings(await api.settings());
+      const next = saved ?? await api.settings();
+      if (revision === settingsRevision.current) setSettings(next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load settings');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to load settings');
+      }
     }
+    if (revision !== settingsRevision.current) return;
     try {
-      setHealth(await api.health());
+      const nextHealth = await api.health();
+      if (revision === settingsRevision.current) setHealth(nextHealth);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load runtime status');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to load runtime status');
+      }
     }
   };
 
@@ -518,13 +528,19 @@ export default function App() {
   };
 
   const toggleFileTools = async () => {
-    const next = !(settings?.file_tools_enabled ?? false);
+    const revision = settingsRevision.current;
+    const next = !settings?.file_tools_enabled;
     try {
-      const updated = await api.updateSettings({ file_tools_enabled: next });
-      setSettings(updated);
+      const saved = await api.updateSettings({ file_tools_enabled: next });
+      // Preserve the confirmed switch if refresh fails. Never replay unrelated consent.
+      if (revision === settingsRevision.current) {
+        setSettings(current => current ? { ...current, file_tools_enabled: saved.file_tools_enabled } : saved);
+      }
       await refreshRuntime();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to update access mode');
+      if (revision === settingsRevision.current) {
+        setError(e instanceof Error ? e.message : 'Failed to update access mode');
+      }
     }
   };
 
@@ -573,7 +589,10 @@ export default function App() {
         await fetchModels();
         await refreshRuntime();
       }}
-      onOpenHub={() => setActiveTab('hub')}
+      onOpenHub={repoId => {
+        setActiveTab('hub');
+        hubRef.current?.openRepo(repoId);
+      }}
       onSettingsChanged={refreshRuntime}
       onToggleAdapter={toggleAdapterInModel}
       onSetAdapterScale={setAdapterScaleInModel}
@@ -822,6 +841,7 @@ export default function App() {
           {/* ModelHub stays mounted so an in-flight download keeps polling and can auto-load */}
           <div className="panel-scroll" style={{ display: activeTab === 'hub' ? undefined : 'none' }}>
             <ModelHub
+              ref={hubRef}
               settings={settings}
               llamaAvailable={!!health?.llama_server?.available}
               parameters={editorToParams(config)}

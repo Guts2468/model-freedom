@@ -215,6 +215,16 @@ For that input, KV cache is 512 MiB and the advisory total is weight proxy + KV 
 - Output-layer counting was verified against the local llama.cpp sources named above, not against every installed `llama-server` binary.
 - MTP / `n_layer_nextn` extra blocks are not modeled; geometry uses `{arch}.block_count` only.
 
+## Saving memory assumptions
+
+The K and V selectors accept `f16`, `fp16`, `f32`, `fp32`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `q5_0` and `q5_1`. These choices affect estimates only. They do not change model launch flags.
+
+Each Settings save commits all submitted changes together. If storage fails, the previous values remain in place and the panel keeps the draft for retry. Blank overhead or reserve inputs clear the assumption. Zero is an explicit value.
+
+The panel omits untouched switches so a memory-only save preserves changes made elsewhere. A switch changed and then switched back still counts as edited. If two clients edit the same field, the last successful save wins. Each estimate reads its four assumptions together.
+
+When sending all three panel switches (`hf_opt_in`, `file_tools_enabled`, `vllm_opt_in`) together with memory assumptions to `POST /api/settings`, include `X-Settings-Fields` with the comma-separated names of the fields in the request body. Older panels included all switches automatically. The server rejects these mixed forms without the header with HTTP 409 before writing. Reload an old tab and reapply your edits. Switch-only and partial requests still work without the header.
+
 ## Reading context cost in the picker
 
 For supported estimates the picker divides KV cache bytes by allocated KV tokens
