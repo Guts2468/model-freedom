@@ -1061,12 +1061,15 @@ def run_checks(app_url):
         page.click("button.gear-btn")
         panel = page.locator(".settings-panel")
         remote = panel.get_by_label("Search Hugging Face models")
+        pending_search = []
+        page.route("**/api/hub/search?*", pending_search.append, times=1)
         remote.fill("remote")
-        remote.press("Enter")
-        panel.get_by_text("org/remote-result").wait_for(timeout=3000)
+        with page.expect_request("**/api/hub/search?*"):
+            remote.press("Enter")
         hf.uncheck()
+        pending_search[0].fulfill(json={"models": [{"id": "org/remote-result"}]})
         hf.check()
-        report("turning access off clears settings search",
+        report("turning access off discards a pending settings search",
                remote.input_value() == "" and not panel.get_by_text("org/remote-result").count(), "settings")
         page.keyboard.press("Escape")
         page.locator(".recent-item").first.click()
@@ -1083,6 +1086,39 @@ def run_checks(app_url):
         report("picker closes remote search independently of local filter",
                local.input_value() == "tiny" and remote.input_value() == ""
                and not picker.get_by_text("org/remote-result").count(), "picker")
+
+        page.route("**/api/hub/repo/org/remote-result/variants", lambda route: route.fulfill(
+            status=502, json={"detail": "Variant lookup failed"}))
+        remote.fill("remote")
+        remote.press("Enter")
+        picker.get_by_text("org/remote-result").click()
+        hub.wait_for(state="visible")
+        opened = hub.get_by_text("Variants for org/remote-result").count() == 1
+        report("picker selection opens the chosen Hub repository", opened, "org/remote-result")
+        if opened:
+            hub.get_by_text("Variant lookup failed", exact=False).wait_for()
+        pending_search = []
+        page.route("**/api/hub/search?*", pending_search.append, times=1)
+        search.fill("late")
+        with page.expect_request("**/api/hub/search?*"):
+            search.press("Enter")
+        report("new Hub search clears previous variant error",
+               not hub.get_by_text("Variant lookup failed", exact=False).count(), "new search")
+        page.click("button.gear-btn")
+        panel.get_by_label("Search Hugging Face models").wait_for()
+        assert hf.is_checked()
+        hf.uncheck()
+        delayed_settings = []
+        page.route("**/api/settings", lambda route: delayed_settings.append(route)
+                   if route.request.method == "GET" else route.continue_())
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST") as revoked:
+            save.click()
+        assert revoked.value.request.post_data_json == {"hf_opt_in": False}
+        assert revoked.value.json()["hf_opt_in"] is False
+        pending_search[0].fulfill(json={"models": [{"id": "org/stale-result"}]})
+        opt_in.wait_for(state="attached")
+        report("saved opt-out hides Hub matches before settings refresh",
+               not search.count() and not hub.get_by_text("org/stale-result").count(), "revoked")
 
         page.close()
         library = browser.new_page(viewport={"width": 1280, "height": 800})

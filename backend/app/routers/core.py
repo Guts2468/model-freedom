@@ -669,6 +669,7 @@ def create_core_router(store: Store) -> APIRouter:
             })
             if len(models) == limit:
                 break
+        require_hf_opt_in()
         return {"models": models}
 
     @router.get("/hub/repo/{repo_id:path}/variants")

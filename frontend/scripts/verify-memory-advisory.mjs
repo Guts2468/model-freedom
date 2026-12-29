@@ -674,7 +674,7 @@ await check('UI wiring matches load path, explains assumptions and resident mode
   assert.ok(/Advisory assumptions only/.test(settingsPanel));
   assert.ok(/never change model launch settings/.test(settingsPanel));
   assert.ok(/resident in VRAM/.test(settingsPanel));
-  assert.ok(/onSettingsChanged\?\.\(\)/.test(settingsPanel), 'successful save refreshes advisory');
+  assert.ok(/onSettingsChanged\?\.\(updated\)/.test(settingsPanel), 'successful save passes the updated settings to refresh the advisory');
   assert.ok(/Keep dirty drafts and errors intact/.test(settingsPanel), 'failed save preserves dirty work');
   assert.ok(/ADVISORY_CACHE_TYPES\.map/.test(settingsPanel));
   assert.ok(/placeholder="Unset \(blank\)"/.test(settingsPanel));

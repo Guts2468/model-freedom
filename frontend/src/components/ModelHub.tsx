@@ -1,5 +1,5 @@
 import { HubSearch } from './HubSearch';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { httpStatus, isActiveDownload, pollDownload, type DownloadView } from '../lib/downloadPolling';
 import { api } from '../api/client';
 import { formatBinaryBytes } from '../lib/advisory';
@@ -28,7 +28,12 @@ function expectedSha256Error(value: string): string | null {
   return isValidSha256Hex(trimmed) ? null : EXPECTED_SHA256_ERROR;
 }
 
+export interface ModelHubHandle {
+  openRepo: (repoId: string) => void;
+}
+
 interface ModelHubProps {
+  ref?: Ref<ModelHubHandle>;
   settings: Settings | null;
   llamaAvailable: boolean;
   parameters: InferenceParameters;
@@ -39,6 +44,7 @@ interface ModelHubProps {
 }
 
 export function ModelHub({
+  ref,
   settings,
   llamaAvailable,
   parameters,
@@ -235,6 +241,8 @@ export function ModelHub({
     await loadVariants(repoId, 'open');
   };
 
+  useImperativeHandle(ref, () => ({ openRepo }));
+
   const refreshSpace = async () => {
     if (!activeRepo) {
       return;
@@ -322,7 +330,7 @@ export function ModelHub({
       {settings?.hf_opt_in && (
         <section>
           <h3>Hugging Face search</h3>
-          <HubSearch placeholder="Search models" disabled={busy} onSelect={openRepo} />
+          <HubSearch placeholder="Search models" disabled={busy} onSearchStart={() => setError(null)} onSelect={openRepo} />
         </section>
       )}
 

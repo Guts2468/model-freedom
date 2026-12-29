@@ -163,3 +163,34 @@ def test_opt_out_during_search_discards_results(client, monkeypatch):
     result = client.get("/api/hub/search", params={"query": "test"})
     assert result.status_code == 403
     assert "org/hidden" not in result.text
+
+
+def test_opt_out_during_response_parsing_discards_matches(client, stub):
+    _opt_in(client)
+
+    class RevokingResponse:
+        status_code = 200
+
+        def json(self):
+            client.app.state.store.set_setting("hf_opt_in", False)
+            return [{"id": "org/hidden"}]
+
+    stub[1]["result"] = RevokingResponse()
+    result = client.get("/api/hub/search", params={"query": "test"})
+    assert result.status_code == 403
+    assert "org/hidden" not in result.text
+
+
+def test_canonical_repo_search_variants_and_download(client, stub, monkeypatch):
+    _opt_in(client)
+    stub[1]["result"] = _response(payload=[
+        {"id": "org/bad..name"}, {"id": "org/" + "a" * 97}, {"id": "gpt2"},
+    ])
+    result = client.get("/api/hub/search", params={"query": "test"})
+    assert [row["id"] for row in result.json()["models"]] == ["gpt2"]
+    stub[1]["result"] = _response(payload={"siblings": []})
+    assert client.get("/api/hub/repo/gpt2/variants").status_code == 200
+    monkeypatch.setattr(client.app.state.downloads, "start", lambda **kw: {"repo_id": kw["repo_id"]})
+    data = {"repo_id": "gpt2", "filename": "tiny.gguf"}
+    assert client.post("/api/hub/download", json=data).json() == {"repo_id": "gpt2"}
+    assert client.post("/api/hub/download", json={**data, "repo_id": "bad..id"}).status_code == 400

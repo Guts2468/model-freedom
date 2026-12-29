@@ -38,7 +38,7 @@ interface ModelPickerProps {
   onSelect: (model: ModelRecord) => void;
   onLoad: () => void;
   onRefresh: () => Promise<void> | void;
-  onOpenHub: () => void;
+  onOpenHub: (repoId: string) => void;
   onSettingsChanged: () => Promise<void> | void;
   onToggleAdapter: (adapter: LoRAAdapter) => void;
   onSetAdapterScale: (path: string, scale: number) => void;
@@ -540,7 +540,7 @@ export function ModelPicker({
             Enable Hugging Face search
           </button>
         ) : (
-          <HubSearch placeholder="Search Hugging Face" disabled={busy} onSelect={() => onOpenHub()} />
+          <HubSearch placeholder="Search Hugging Face" disabled={busy} onSelect={onOpenHub} />
         )}
       </section>
 

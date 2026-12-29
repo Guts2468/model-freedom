@@ -5,10 +5,11 @@ import type { HFModel } from '../types';
 interface HubSearchProps {
   placeholder: string;
   disabled: boolean;
+  onSearchStart?: () => void;
   onSelect?: (repoId: string) => void;
 }
 
-export function HubSearch({ placeholder, disabled, onSelect }: HubSearchProps) {
+export function HubSearch({ placeholder, disabled, onSearchStart, onSelect }: HubSearchProps) {
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<HFModel[] | null>(null);
   const [error, setError] = useState('');
@@ -29,6 +30,7 @@ export function HubSearch({ placeholder, disabled, onSelect }: HubSearchProps) {
   async function search() {
     const term = query.trim();
     if (disabled || active.current || !term) return;
+    onSearchStart?.();
     const request = new AbortController();
     active.current = request;
     setPending(true);

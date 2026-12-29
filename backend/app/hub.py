@@ -21,7 +21,8 @@ from app.discovery import parse_gguf_metadata, parse_quantization_from_name
 from app.model_integrity import file_signature, hash_model_file
 from app.resources import device_status, disk_free_bytes
 
-REPO_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*")
+# Optional namespace and a 1–96 character name, with no edge dots or hyphens.
+REPO_ID_RE = re.compile(r"(?:\b[\w.-]+\b/)?\b[\w.-]{1,96}\b", re.ASCII)
 SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 DOWNLOAD_BATCH_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TiB sanity cap
@@ -29,7 +30,12 @@ CATALOG_PATH = Path(__file__).resolve().parent / "data" / "recommended_models.js
 
 
 def validate_repo_id(repo_id: str) -> str:
-    if not REPO_ID_RE.fullmatch(repo_id):
+    if (
+        not REPO_ID_RE.fullmatch(repo_id)
+        or ".." in repo_id
+        or "--" in repo_id
+        or repo_id.endswith(".git")
+    ):
         raise ValueError("Invalid repository id")
     return repo_id
 

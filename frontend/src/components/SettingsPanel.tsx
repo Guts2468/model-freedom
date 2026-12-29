@@ -27,7 +27,7 @@ interface SettingsPanelProps {
   onClose: () => void;
   layout: LayoutConfig;
   onLayoutChange: (patch: Partial<LayoutConfig>) => void;
-  onSettingsChanged?: () => Promise<void> | void;
+  onSettingsChanged?: (saved: Settings) => Promise<void> | void;
 }
 
 const ADVISORY_EXPLANATION =
@@ -187,7 +187,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     try {
       const updated = await api.updateSettings({ ...patch, ...switchEdits });
       applySettings(updated);
-      await onSettingsChanged?.();
+      await onSettingsChanged?.(updated);
     } catch (e) {
       // Keep dirty drafts and errors intact so a failed save never discards edits.
       setError(e instanceof Error ? e.message : 'Save settings failed');
