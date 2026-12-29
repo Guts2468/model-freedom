@@ -209,6 +209,14 @@ Result: 339 passed.
 - Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.
 
+## Searching Hugging Face
+
+Enable Hub access in Model hub or save the opt-in in Settings. Typing stays
+local until you press Enter or select Search. Editing a query clears its
+matches and stops the browser waiting for the previous response. It cannot
+recall a query already sent to Hugging Face. Closing the picker clears its
+remote search while keeping the local model filter.
+
 ## Download safeguards
 
 **Load after download** is on by default. Turn it off before starting a

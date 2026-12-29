@@ -1,3 +1,4 @@
+import { HubSearch } from './HubSearch';
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import type { LayoutConfig, NavTab, Settings } from '../types';
@@ -26,7 +27,7 @@ interface SettingsPanelProps {
   onClose: () => void;
   layout: LayoutConfig;
   onLayoutChange: (patch: Partial<LayoutConfig>) => void;
-  onSettingsChanged?: () => Promise<void> | void;
+  onSettingsChanged?: (saved: Settings) => Promise<void> | void;
 }
 
 const ADVISORY_EXPLANATION =
@@ -56,8 +57,6 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   const [advisoryErrors, setAdvisoryErrors] = useState<AdvisoryErrors>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [hfQuery, setHfQuery] = useState('');
-  const [hfResults, setHfResults] = useState<Array<{ id: string }>>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const browserLayerRef = useRef<HTMLDivElement | null>(null);
@@ -175,19 +174,6 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
   };
 
 
-  const handleHfSearch = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await api.hf.search(hfQuery.trim());
-      setHfResults(data.models || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Hugging Face search failed');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleSaveSettings = async () => {
     const { patch, errors } = buildAdvisoryPatch(advisoryDrafts, advisoryDirty);
     if (Object.keys(errors).length > 0) {
@@ -201,7 +187,7 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
     try {
       const updated = await api.updateSettings({ ...patch, ...switchEdits });
       applySettings(updated);
-      await onSettingsChanged?.();
+      await onSettingsChanged?.(updated);
     } catch (e) {
       // Keep dirty drafts and errors intact so a failed save never discards edits.
       setError(e instanceof Error ? e.message : 'Save settings failed');
@@ -271,20 +257,11 @@ export function SettingsPanel({ onClose, layout, onLayoutChange, onSettingsChang
           />
           Enable Hugging Face Hub access (opt-in)
         </label>
-        {hfOptIn && (
-          <div className="hf-search">
-            <input
-              type="text"
-              value={hfQuery}
-              onChange={e => setHfQuery(e.target.value)}
-              placeholder="Search models..."
-            />
-            <button onClick={handleHfSearch} disabled={loading || !hfQuery.trim()}>Search</button>
-            {hfResults.map(item => (
-              <div key={item.id}>{item.id}</div>
-            ))}
-          </div>
-        )}
+        {hfOptIn && (settings?.hf_opt_in ? (
+          <HubSearch placeholder="Search models..." disabled={loading} />
+        ) : (
+          <p className="muted">Save Settings to enable Hugging Face search.</p>
+        ))}
       </div>
 
       <div className="settings-section">

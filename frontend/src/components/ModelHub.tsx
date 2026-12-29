@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { HubSearch } from './HubSearch';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { httpStatus, isActiveDownload, pollDownload, type DownloadView } from '../lib/downloadPolling';
 import { api } from '../api/client';
 import { formatBinaryBytes } from '../lib/advisory';
@@ -8,7 +9,7 @@ import {
   variantSpaceProjection,
   verifiedStartupSpaceProjection,
 } from '../lib/downloadSpace';
-import type { HFModel, HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
+import type { HubVariant, InferenceParameters, RecommendedModel, Settings } from '../types';
 import { isValidSha256Hex } from '../lib/modelLibrary';
 
 const EXPECTED_SHA256_ERROR = 'Expected SHA-256 must be exactly 64 hexadecimal characters (0-9, a-f).';
@@ -27,7 +28,12 @@ function expectedSha256Error(value: string): string | null {
   return isValidSha256Hex(trimmed) ? null : EXPECTED_SHA256_ERROR;
 }
 
+export interface ModelHubHandle {
+  openRepo: (repoId: string) => void;
+}
+
 interface ModelHubProps {
+  ref?: Ref<ModelHubHandle>;
   settings: Settings | null;
   llamaAvailable: boolean;
   parameters: InferenceParameters;
@@ -38,6 +44,7 @@ interface ModelHubProps {
 }
 
 export function ModelHub({
+  ref,
   settings,
   llamaAvailable,
   parameters,
@@ -47,8 +54,6 @@ export function ModelHub({
   onSelectPath,
 }: ModelHubProps) {
   const [recommended, setRecommended] = useState<RecommendedModel[]>([]);
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<HFModel[]>([]);
   const [activeRepo, setActiveRepo] = useState<string | null>(null);
   const [variants, setVariants] = useState<HubVariant[]>([]);
   const [spaceSnapshot, setSpaceSnapshot] = useState(() => managedSpaceSnapshot(undefined));
@@ -188,22 +193,6 @@ export function ModelHub({
     }
   };
 
-  const search = async () => {
-    if (!query.trim()) {
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const data = await api.hf.search(query.trim());
-      setResults(data.models || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Search failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const loadVariants = async (repoId: string, mode: 'open' | 'refresh') => {
     if (!optedInRef.current) {
       if (mode === 'open') {
@@ -251,6 +240,8 @@ export function ModelHub({
   const openRepo = async (repoId: string) => {
     await loadVariants(repoId, 'open');
   };
+
+  useImperativeHandle(ref, () => ({ openRepo }));
 
   const refreshSpace = async () => {
     if (!activeRepo) {
@@ -339,15 +330,7 @@ export function ModelHub({
       {settings?.hf_opt_in && (
         <section>
           <h3>Hugging Face search</h3>
-          <div className="picker-search">
-            <input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search models" />
-            <button onClick={() => void search()} disabled={busy || !query.trim()}>Search</button>
-          </div>
-          {results.map(item => (
-            <button key={item.id} className="picker-row" onClick={() => void openRepo(item.id)}>
-              {item.id}
-            </button>
-          ))}
+          <HubSearch placeholder="Search models" disabled={busy} onSearchStart={() => setError(null)} onSelect={openRepo} />
         </section>
       )}
 
