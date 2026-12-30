@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import unittest
+from unittest.mock import Mock
 import urllib.parse
 import yaml
 from pathlib import Path
@@ -872,6 +873,97 @@ class OrchestrationTests(ReviewModuleTestCase):
             with self.subTest(path=path):
                 self.assertTrue(m.sanitize_text(path, "paths", path=True).omitted)
 
+    def test_token_counter_does_not_taint_unrelated_reviews(self):
+        m = self.require_module()
+        for path in ("backend/app/token_count.py", "frontend/src/token-count.ts"):
+            with self.subTest(path=path):
+                bundle = self.bundle(m, [{"path": path, "content": "def count(): pass"}])
+                self.assertTrue(bundle.complete, bundle.limitations)
+        for path in ("token.json", "tokens-prod.yaml", "auth_production.json",
+                     "nested/token_count.py.bak", "token_count.py/config", "tokens.yaml"):
+            self.assertTrue(m.sanitize_text(path, "paths", path=True).omitted, path)
+
+    def test_invalid_then_valid_retries_once_without_echoing_output(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "x" * m.MAX_CONTEXT_CHARS)
+        original = copy.deepcopy(messages)
+        provider = Mock()
+        provider.review.side_effect = [
+            m.ModelResponse("{CANARY_INVALID_OUTPUT"),
+            m.ModelResponse(json.dumps(self.payload())),
+        ]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            review, inferred = m.resolve_review(
+                m.PublishAction("infer"), provider, messages, bundle.diff_index, bundle.source_index
+            )
+        self.assertTrue(inferred)
+        self.assertEqual(review.summary, self.payload()["summary"])
+        self.assertEqual(provider.review.call_count, 2)
+        retry = provider.review.call_args.args[0]
+        self.assertNotIn("CANARY_INVALID_OUTPUT", str(retry) + log.getvalue())
+        self.assertIn("invalid_review_json", log.getvalue())
+        self.assertIn("Return only one JSON object", retry[0]["content"])
+        self.assertLessEqual(sum(len(msg["content"]) for msg in retry), m.MAX_CONTEXT_CHARS)
+        self.assertEqual(messages, original)
+        self.assertEqual(retry[1:], messages[1:])
+
+    def test_bad_content_in_successful_response_retries_once(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        for bad in (None, "", "\ud800", json.dumps(dict(self.payload(), summary="\ud800"))):
+            with self.subTest(bad=repr(bad)):
+                def response(content):
+                    return m.HttpResponse(200, json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+                transport = Mock(side_effect=[response(bad), response(json.dumps(self.payload()))])
+                provider = m.OpenRouterClient("fake-key", transport=transport)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    review, _ = m.resolve_review(m.PublishAction("infer"), provider,
+                                                m.build_prompt(bundle, "ok"), bundle.diff_index, bundle.source_index)
+                self.assertEqual(transport.call_count, 2)
+                self.assertEqual(review.summary, self.payload()["summary"])
+
+    def test_first_security_completion_only_refreshes_a_current_review(self):
+        m = self.require_module()
+        client = self.protect(successful_ci_client())
+        run = dict(ci_run(201, 22), name="Security", head_repository={"full_name": "owner/repo"})
+        event = {"workflow_run": run, "repository": {"full_name": "owner/repo"}}
+        client.get_workflow_run = lambda run_id: run
+        provider = Mock()
+        client.list_comments = lambda number: []
+        self.assertEqual(m.run_review(client, provider, event), 0)
+        bundle = self.bundle(m)
+        code = m.code_fingerprint(bundle, BASE, HEAD)
+        metadata = self.metadata(m, code, "previous", "previous")
+        client.list_comments = lambda number: [self.comment(m, metadata)]
+        client.list_files = lambda number: [file_record(self.path)]
+        client.get_content = lambda path, sha: content("old_value" if sha == BASE else "new_value", sha)
+        client.get_tree = lambda sha: {"entries": []}
+        client.update_comment = Mock()
+        self.assertEqual(m.run_review(client, provider, event), 0)
+        client.update_comment.assert_called_once()
+        provider.review.assert_not_called()
+
+    def test_retry_validates_again_and_never_retries_transport_errors(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "CI: success")
+        invalid = dict(self.payload(), summary="https://bad.example")
+        for responses, error in (
+            ([m.ModelResponse("{"), m.ModelResponse(json.dumps(invalid))], m.ReviewValidationError),
+            ([m.ReviewAPIError("unavailable")], m.ReviewAPIError),
+            ([TimeoutError()], TimeoutError),
+        ):
+            with self.subTest(error=error):
+                provider = Mock()
+                provider.review.side_effect = responses
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(error):
+                    m.resolve_review(m.PublishAction("infer"), provider, messages,
+                                     bundle.diff_index, bundle.source_index)
+                self.assertEqual(provider.review.call_count, len(responses))
+
     def test_url_credentials_and_assembled_prompt_limit(self):
         m = self.require_module()
         bundle = self.bundle(m)
@@ -1271,9 +1363,15 @@ class WorkflowTests(ReviewModuleTestCase):
         return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
 
     def test_paid_reviews_require_opt_in(self):
-        for name in ("openrouter-review.yml", "openrouter-review-refresh.yml"):
-            condition = self.workflow(name)["jobs"]["review"]["if"]
-            self.assertTrue(condition.startswith("vars.OPENROUTER_REVIEW_ENABLED == 'true' &&"))
+        self.assertFalse((ROOT / ".github/workflows/openrouter-review.yml").exists())
+        workflow = self.workflow("openrouter-review-refresh.yml")
+        self.assertEqual(set(workflow["on"]), {"workflow_run"})
+        condition = workflow["jobs"]["review"]["if"]
+        self.assertTrue(condition.startswith("vars.OPENROUTER_REVIEW_ENABLED == 'true' &&"))
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", condition)
+        self.assertIn("github.event.workflow_run.pull_requests[0].base.ref == 'main'", condition)
+        self.assertIn("!github.event.workflow_run.pull_requests[1]", condition)
+        self.assertNotIn("run_attempt", condition)
 
     def test_push_checks_have_distinct_names(self):
         jobs = self.workflow("ci.yml")["jobs"]
@@ -1284,24 +1382,13 @@ class WorkflowTests(ReviewModuleTestCase):
         return workflow["jobs"]["review"]["steps"]
 
     def test_workflow_uses_immutable_trusted_sha_pinned_actions_and_json_env(self):
-        m = self.require_module()
-        workflow = self.workflow("openrouter-review.yml")
-        self.assertEqual(
-            workflow["on"]["pull_request_target"]["types"],
-            ["opened", "reopened", "synchronize"],
-        )
-        self.assertEqual(workflow["permissions"], self.permissions)
-        self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
-        self.assertIn("github.event.pull_request.head.ref", workflow["concurrency"]["group"])
-        job = workflow["jobs"]["review"]
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
-        self.assertIn("github.event.pull_request.base.ref == 'main'", job["if"])
-        self.assertEqual(job["environment"]["name"], "openrouter-review")
-        self.assertEqual(job["timeout-minutes"], "30")
+        workflow = self.workflow("openrouter-review-refresh.yml")
+        self.assertNotIn("concurrency", workflow)
+        queue = workflow["jobs"]["review"]["concurrency"]
+        self.assertEqual(queue["cancel-in-progress"], "false")
+        self.assertIn("github.event.workflow_run.pull_requests[0].number", queue["group"])
+        self.assertIn("github.event.workflow_run.head_sha", queue["group"])
         steps = self.steps(workflow)
-        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
-        self.assertEqual(checkout["uses"], self.checkout)
-        self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.base.sha }}")
         setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
         self.assertEqual(setup["uses"], self.setup_python)
         run = next(step for step in steps if step.get("run"))
@@ -1314,7 +1401,6 @@ class WorkflowTests(ReviewModuleTestCase):
     def test_checkout_persists_no_credentials(self):
         m = self.require_module()
         for name in (
-            "openrouter-review.yml",
             "openrouter-review-refresh.yml",
             "openrouter-review-tests.yml",
         ):
