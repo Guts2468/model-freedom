@@ -23,7 +23,7 @@
 - Use exact model ID `mistralai/mistral-5-flash`; live strict-schema compatibility remains a deployment check.
 - Implementation occurs only in the isolated bot worktree. Do not modify PR #9, its branch, or its files.
 - Eligible PRs are same-repository PRs targeting currently protected `main`; forks and unprotected bases fail closed before inference.
-- Never check out or execute PR content/artifacts. Checkout trusted immutable SHAs with `persist-credentials: false`.
+- Privileged review jobs must never check out or execute PR content/artifacts. Unprivileged offline CI checks out PR code to run tests. Checkout trusted immutable SHAs with `persist-credentials: false`.
 - Pin actions to `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1` and `actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0`.
 - Pass event data through `REVIEW_EVENT_JSON` using `toJSON(github.event)`; never shell-source or interpolate event data into run scripts.
 - Privileged permissions are only `contents: read`, `actions: read`, `checks: read`, and `pull-requests: write`.

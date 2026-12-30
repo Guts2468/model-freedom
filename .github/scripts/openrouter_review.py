@@ -55,7 +55,11 @@ CONTRACT_BASENAMES = {
     "requirements.txt",
 }
 SENSITIVE_PATH_RE = re.compile(
-    r"(?:^|/)\.env(?:\.|$)|\.(?:pem|key)$|"
+    r"(?:^|/)\.env(?:\.|$)|\.(?:pem|key|p12|pfx|jks|keystore|kdbx)$|"
+    r"(?:^|/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.config/gcloud)(?:/|$)|"
+    r"(?:^|/)(?:\.(?:netrc|npmrc|pypirc|git-credentials|htpasswd|pgpass)|"
+    r"id_(?:rsa|ed25519|ecdsa|dsa)|kubeconfig|auth|tokens?|service[_-]?account|"
+    r"application_default_credentials|private[_-]?key)(?:[._-]|$)|"
     r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|credential)",
     re.IGNORECASE,
 )

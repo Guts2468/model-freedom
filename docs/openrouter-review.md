@@ -44,7 +44,7 @@ Before prompt assembly, the bot:
 - Builds diffs from those records rather than downloading an untrusted raw diff.
 - Sanitizes PR metadata, labels, old/new rename paths, deleted paths, patches, base/head excerpts, integration excerpts, and CI text.
 - Fetches source through fixed GitHub API URLs at immutable SHAs, including base-side deletion evidence and both sides of renames.
-- Omits binaries, credential files, and unsupported modes; redacts credential-like values in ordinary files.
+- Omits binaries, recognized credential paths (including SSH, cloud CLI, registry and key store files), and unsupported modes; redacts credential-like values in ordinary files.
 - Selects integration context deterministically and records requested, fetched, omitted, and truncated inputs.
 
 Any redaction, omission, missing patch, failed fetch, stale SHA, unsupported mode, truncated tree/content, or budget exhaustion makes the evidence incomplete and prevents `NO BLOCKERS FOUND`.
@@ -72,7 +72,7 @@ Every finding must have a severity and a `{path, side, line}` location validated
 
 Model values and filenames are rendered as escaped plain text. Mentions, links, remote images, raw HTML, hidden markers, slash commands, and active Markdown are blocked.
 
-- **NOT READY:** matching required CI failed/was cancelled, or a validated high/critical finding applies to the PR.
+- **NOT READY:** matching required CI failed/was cancelled, a validated high/critical finding applies to the PR, or the model returns `blocked` with complete evidence and successful CI.
 - **NEEDS HUMAN REVIEW:** evidence or CI is incomplete, output validation failed, a provider error made results stale, or the model requests human assessment.
 - **NO BLOCKERS FOUND:** complete sanitized evidence, matching successful CI, valid output, and no blocking findings. Human approval is still required.
 

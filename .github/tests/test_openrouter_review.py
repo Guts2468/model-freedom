@@ -864,6 +864,14 @@ class OrchestrationTests(ReviewModuleTestCase):
             lambda sha: {"entries": entries, "truncated": False},
         )
 
+    def test_credential_paths_are_denied_before_fetch(self):
+        m = self.require_module()
+        for path in ("nested/.netrc", ".npmrc", ".aws/config", ".ssh/id_ed25519",
+                     "auth.json", "service-account.json", "client.PFX", ".docker/config.json",
+                     ".kube/config", "private_key.json", "tokens.yaml"):
+            with self.subTest(path=path):
+                self.assertTrue(m.sanitize_text(path, "paths", path=True).omitted)
+
     def test_url_credentials_and_assembled_prompt_limit(self):
         m = self.require_module()
         bundle = self.bundle(m)
