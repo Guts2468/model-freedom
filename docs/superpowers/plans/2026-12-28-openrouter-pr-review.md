@@ -1,5 +1,7 @@
 # OpenRouter PR Review Bot Implementation Plan
 
+> Historical implementation plan. Red-phase expectations apply only to the pre-implementation baseline. Set MAIN_WORKTREE to your primary checkout. For current verification use docs/openrouter-review.md.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a change-scoped, advisory GitHub PR review bot using `mistralai/mistral-5-flash` through OpenRouter, with trusted-base execution, sanitized immutable evidence, Actions-aware CI gating, strict diff-anchored findings, and one cached trusted review comment.
@@ -10,7 +12,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-28-openrouter-pr-review-design.md`
 
-**Isolated workspace:** `/data/Projects_local/model-freedom-openrouter-review` on `feat/openrouter-review-bot`, based on `origin/main` at `07e5f344c1c9cb840a0b3d9711c9b0ba40035d61`.
+**Isolated workspace:** `the bot worktree root` on `feat/openrouter-review-bot`, based on `origin/main` at `07e5f344c1c9cb840a0b3d9711c9b0ba40035d61`.
 
 **Deployment status:** BLOCKED until `main` is protected and all R1 environment/key controls are verified. The API reported `main.protected=false` on 2026-12-28. Offline implementation must fail closed on that state.
 
@@ -225,7 +227,7 @@ Create `docs/openrouter-review.md` covering the current protected-main blocker, 
 
 - [ ] **Step 6: Prepare the isolated test environment**
 
-From `/data/Projects_local/model-freedom-openrouter-review`, run once:
+From `the bot worktree root`, run once:
 
 `python -m venv backend/.venv && backend/.venv/bin/python -m pip install -r requirements.txt 'PyYAML>=6,<7'`
 
@@ -239,7 +241,7 @@ Run from the bot worktree:
 3. `backend/.venv/bin/python -c "from pathlib import Path; import yaml; [yaml.load(p.read_text(), Loader=yaml.BaseLoader) for p in Path('.github/workflows').glob('*.yml')]; print('workflow YAML OK')"` — prints `workflow YAML OK`.
 4. `cd backend && .venv/bin/python -m pytest tests -q` — existing backend suite remains green, or any failure is reproduced against pristine `HEAD` before attribution.
 5. `git diff --check` — no whitespace errors.
-6. `git status --short --branch` and `git -C /data/Projects_local/model-freedom status --short --branch` — bot files exist only in the bot worktree; PR #9 retains only its pre-existing `.gitignore` modification and no bot files.
+6. `git status --short --branch` and `git -C "$MAIN_WORKTREE" status --short --branch` — bot files exist only in the bot worktree; PR #9 retains only its pre-existing `.gitignore` modification and no bot files.
 
 ## Post-Deployment Verification — Separate Explicit Authorization Required
 

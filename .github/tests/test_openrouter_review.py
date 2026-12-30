@@ -41,6 +41,7 @@ class ReviewModuleTestCase(unittest.TestCase):
 def pr_metadata(changed_files=1):
     return {
         "number": 7,
+        "state": "open",
         "title": "Change helper",
         "body": "Update the helper and its callers.",
         "labels": ["backend"],
@@ -274,8 +275,9 @@ class EvidenceTests(ReviewModuleTestCase):
                     [record],
                     self.provider(mapping),
                     self.tree_provider(tree),
-                    max_chars=100 if name == "tree_truncated" else 400_000,
                 )
+                if name == "tree_truncated":
+                    self.assertIn("integration_tree_truncated", bundle.limitations)
                 self.assertFalse(bundle.complete, name)
                 self.assertTrue(bundle.limitations, name)
 
@@ -862,10 +864,19 @@ class OrchestrationTests(ReviewModuleTestCase):
             lambda sha: {"entries": entries, "truncated": False},
         )
 
+    def test_url_credentials_and_assembled_prompt_limit(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "https://user:CANARY@example.org/" + "x" * m.MAX_CONTEXT_CHARS)
+        self.assertNotIn("CANARY", str(messages))
+        self.assertLessEqual(sum(len(msg["content"]) for msg in messages), m.MAX_CONTEXT_CHARS)
+        self.assertIn("assembled_prompt_truncated", bundle.limitations)
+        self.assertFalse(bundle.complete)
+
     def test_relative_import_and_bounded_comment(self):
         m = self.require_module()
         modules = m._module_variants("frontend/src/lib/advisory.ts")
-        self.assertTrue(m._referenced("import { f } from './advisory'", set(), modules))
+        self.assertTrue(m._referenced("import { f } from './advisory'", set(), modules, "frontend/src/lib/other.ts"))
         metadata = self.metadata(m)
         metadata["review"]["summary"] = "x" * 40000
         ci = m.select_ci_evidence(successful_ci_client(), pr_metadata())
@@ -984,8 +995,10 @@ class OrchestrationTests(ReviewModuleTestCase):
             7,
             body=f"<!-- mf-openrouter-review:v1:{encoded} -->",
         )
-        with self.assertRaises(m.ReviewValidationError):
-            m.load_trusted_cache([corrupt], "github-actions[bot]")
+        recovered = m.load_trusted_cache([corrupt], "github-actions[bot]")
+        self.assertEqual(recovered.comment_id, 7)
+        self.assertIsNone(recovered.review)
+        self.assertEqual(m.plan_publish(recovered, "code", "ci", "overall").action, "infer")
 
     def test_fingerprint_skip_and_concurrent_create_retry(self):
         m = self.require_module()
@@ -1038,7 +1051,7 @@ class OrchestrationTests(ReviewModuleTestCase):
 
     def test_head_base_and_attempt_are_revalidated_before_write(self):
         m = self.require_module()
-        for changed in ("head", "base", "protected", "attempt"):
+        for changed in ("head", "base", "protected", "attempt", "closed"):
             with self.subTest(changed=changed):
                 client = self.protect(successful_ci_client())
                 pr = pr_metadata(1)
@@ -1051,6 +1064,8 @@ class OrchestrationTests(ReviewModuleTestCase):
                 elif changed == "base":
                     client.pull = copy.deepcopy(client.pull)
                     client.pull["base"]["sha"] = "f" * 40
+                elif changed == "closed":
+                    client.pull["state"] = "closed"
                 elif changed == "protected":
                     client.branch["protected"] = False
                 elif changed == "attempt":

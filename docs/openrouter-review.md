@@ -13,7 +13,7 @@ After verifying the prerequisites below and installing a dedicated budget-capped
 ## Trust boundary
 
 - Initial reviews use `pull_request_target` for `opened`, `reopened`, and `synchronize`, restricted to same-repository PRs targeting `main`.
-- The workflow and CLI both verify repository, base ref, current branch protection, and immutable base/head state. Fork PRs are rejected.
+- Workflow filters check repository and base ref before attaching the environment. The CLI then verifies the open PR, current branch protection and immutable base/head state. Fork PRs are rejected.
 - Initial jobs check out `pull_request.base.sha`; CI refreshes check out the trusted default-branch `github.sha`. Checkout credentials are not persisted.
 - PR content and artifacts are never checked out or executed in a privileged job. Event data arrives as JSON in `REVIEW_EVENT_JSON`, never as shell source.
 - Actions are pinned to full commit SHAs:
@@ -73,7 +73,7 @@ Every finding must have a severity and a `{path, side, line}` location validated
 Model values and filenames are rendered as escaped plain text. Mentions, links, remote images, raw HTML, hidden markers, slash commands, and active Markdown are blocked.
 
 - **NOT READY:** matching required CI failed/was cancelled, or a validated high/critical finding applies to the PR.
-- **NEEDS HUMAN REVIEW:** evidence or CI is incomplete, output/cache validation failed, a provider error made results stale, or the model requests human assessment.
+- **NEEDS HUMAN REVIEW:** evidence or CI is incomplete, output validation failed, a provider error made results stale, or the model requests human assessment.
 - **NO BLOCKERS FOUND:** complete sanitized evidence, matching successful CI, valid output, and no blocking findings. Human approval is still required.
 
 The script, not the model, has final authority over the verdict.
@@ -81,6 +81,8 @@ The script, not the model, has final authority over the verdict.
 ## Comments, caching, and CI refreshes
 
 The bot edits only comments authored by `github-actions[bot]` with its exact script-owned marker. Forged user/other-bot markers are ignored. Writers are serialized by head branch, re-list after conflicts, and re-fetch PR head/base and CI attempts immediately before writing.
+
+Invalid cache data triggers fresh inference while preserving the trusted comment identity. Exit 6 means GitHub prevented a stale warning from being posted.
 
 The comment contains a size-bounded structured-review cache and separate code, CI, and overall fingerprints:
 

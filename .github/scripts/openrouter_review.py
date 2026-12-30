@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import posixpath
 import time
 import urllib.error
 import urllib.parse
@@ -210,7 +211,8 @@ def sanitize_text(
             report.record("omitted", "paths")
         return SanitizedText("", omitted=True)
 
-    redacted = False
+    text, count = re.subn(r"(?i)([a-z][a-z0-9+.-]{0,31}://)[^/\s?#]*@", r"\1[REDACTED]@", text)
+    redacted = bool(count)
     private_redacted = PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     if private_redacted != text:
         redacted = True
@@ -288,7 +290,7 @@ def _parse_hunks(patch: str) -> tuple[DiffHunk, ...]:
 
 def _module_variants(path: str) -> set[str]:
     no_suffix = re.sub(r"\.[A-Za-z0-9]+$", "", path)
-    variants = {no_suffix, no_suffix.replace("/", "."), "./" + no_suffix.rsplit("/", 1)[-1]}
+    variants = {no_suffix, no_suffix.replace("/", ".")}
     for prefix in ("backend/", "frontend/src/", "frontend/"):
         if no_suffix.startswith(prefix):
             stripped = no_suffix[len(prefix) :]
@@ -309,9 +311,13 @@ def _changed_symbols(patches: Iterable[str]) -> set[str]:
     return symbols
 
 
-def _referenced(text: str, symbols: set[str], modules: set[str]) -> bool:
+def _referenced(text: str, symbols: set[str], modules: set[str], candidate: str = "") -> bool:
     if any(re.search(rf"\b{re.escape(symbol)}\b", text) for symbol in symbols):
         return True
+    for ref in re.findall(r"""["'](\.{1,2}/[^"'\s]+)["']""", text):
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(candidate), ref))
+        if target in modules or posixpath.splitext(target)[0] in modules:
+            return True
     return any(module and module in text for module in modules)
 
 
@@ -561,7 +567,7 @@ def build_evidence(
                 limit(f"integration_fetch_failed:{path}")
                 continue
             report.record("fetched", "integration")
-            if not _referenced(text, symbols, modules):
+            if not _referenced(text, symbols, modules, path):
                 continue
             kind = _integration_kind(path)
             key = (kind, path)
@@ -659,6 +665,11 @@ def build_prompt(
         + "\n=== EVIDENCE LIMITATIONS ===\n"
         + limitation_text
     )
+    budget = MAX_CONTEXT_CHARS - len(system)
+    if len(user) > budget:
+        evidence.complete = False
+        evidence.limitations.append("assembled_prompt_truncated")
+        user = user[:budget]
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
@@ -1691,6 +1702,17 @@ def load_trusted_cache(
     if len(matches) != 1:
         raise ReviewValidationError("duplicate_trusted_comments")
     comment, encoded = matches[0]
+    if type(comment.get("id")) is not int:
+        raise ReviewValidationError("invalid_cache_comment_id")
+    try:
+        return _decode_cache(comment, encoded, diff_index, source_index, current_code)
+    except (ReviewValidationError, RecursionError):
+        # Only the independently verified comment identity survives a corrupt cache.
+        metadata = make_cache_metadata("", "", "", "", "", None, "NEEDS HUMAN REVIEW")
+        return CommentCache(comment["id"], comment["body"], metadata, None)
+
+
+def _decode_cache(comment, encoded, diff_index, source_index, current_code) -> CommentCache:
     try:
         raw = base64.b64decode(encoded, altchars=b"-_", validate=True)
     except (binascii.Error, ValueError):
@@ -1893,6 +1915,8 @@ def _repo_name(value: Any) -> str | None:
 def _normalize_pull(client: Any, pull: Any, repo: str) -> dict[str, Any]:
     if not isinstance(pull, dict) or type(pull.get("number")) is not int:
         raise PreflightError("invalid pull request")
+    if pull.get("state") != "open":
+        raise PreflightError("pull request is not open")
     base = pull.get("base")
     head = pull.get("head")
     if not isinstance(base, dict) or not isinstance(head, dict):
@@ -2031,7 +2055,11 @@ def run_review(client: Any, provider: Any, event: dict[str, Any]) -> int:
             cache, code_value, ci_value, overall_value, provider_failed=True
         )
         if stale.action == "mark_stale" and cache is not None and revalidate_freshness(client, pr, ci_value):
-            publish_comment(client, pr["number"], render_stale_comment(cache, ci))
+            try:
+                publish_comment(client, pr["number"], render_stale_comment(cache, ci))
+            except ReviewAPIError:
+                print("Could not mark previous review stale. Do not rely on its verdict.", file=sys.stderr)
+                return 6
         return 4
     except ReviewValidationError:
         review = None
