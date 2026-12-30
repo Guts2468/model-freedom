@@ -6,6 +6,7 @@ on:
 
 jobs:
   backend:
+    name: ${{ github.event_name == 'push' && 'backend-push' || 'backend' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,6 +25,7 @@ jobs:
         run: cd backend && python -m pytest tests -q
 
   frontend:
+    name: ${{ github.event_name == 'push' && 'frontend-push' || 'frontend' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
