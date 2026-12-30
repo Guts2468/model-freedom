@@ -862,7 +862,10 @@ def validate_review(
     """Validate schema, plain text, and diff/source evidence before use."""
 
     if isinstance(payload, (str, bytes)):
-        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+        try:
+            raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+        except UnicodeEncodeError:
+            _validation_fail("invalid_review_json")
         if len(raw) > MAX_REVIEW_BYTES:
             _validation_fail("oversized_review")
         try:
@@ -875,7 +878,7 @@ def validate_review(
         _validation_fail("invalid_review_type")
     try:
         encoded_size = len(
-            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
     except (TypeError, ValueError):
         _validation_fail("invalid_review_json")
@@ -1159,7 +1162,9 @@ class OpenRouterClient:
             usage = response.get("usage", {})
         except (KeyError, IndexError, TypeError):
             raise ReviewAPIError("OpenRouter returned an invalid response") from None
-        if not isinstance(content, str) or not content or not isinstance(usage, dict):
+        if content is None:
+            content = ""
+        if not isinstance(content, str) or not isinstance(usage, dict):
             raise ReviewAPIError("OpenRouter returned an invalid response")
         return ModelResponse(content, usage)
 
@@ -2064,10 +2069,17 @@ def revalidate_freshness(
 
 def run_review(client: Any, provider: Any, event: dict[str, Any]) -> int:
     pr = preflight_event(client, event)
+    run = event.get("workflow_run", {})
+    refresh_only = run.get("name") == "Security" and run.get("run_attempt") == 1
+    comments = client.list_comments(pr["number"])
+    if refresh_only:
+        # CI owns initial inference. A late Security completion can refresh its verdict.
+        prior = load_trusted_cache(comments, BOT_LOGIN)
+        if prior is None or prior.metadata["head"] != pr["head"]["sha"]:
+            return 0
     files = client.list_files(pr["number"])
     evidence = build_evidence(pr, files, client.get_content, client.get_tree)
     ci = wait_for_ci(client, pr)
-    comments = client.list_comments(pr["number"])
     code_value = code_fingerprint(evidence, pr["base"]["sha"], pr["head"]["sha"])
     cache = load_trusted_cache(
         comments, BOT_LOGIN, evidence.diff_index, evidence.source_index, current_code=code_value
@@ -2075,7 +2087,7 @@ def run_review(client: Any, provider: Any, event: dict[str, Any]) -> int:
     ci_value = ci_fingerprint(ci, pr["base"]["sha"], pr["head"]["sha"])
     overall_value = overall_fingerprint(code_value, ci_value)
     action = plan_publish(cache, code_value, ci_value, overall_value)
-    if action.action == "skip":
+    if action.action == "skip" or (refresh_only and action.action == "infer"):
         return 0
     messages = build_prompt(evidence, ci.prompt_text)
     try:

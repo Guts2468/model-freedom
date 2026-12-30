@@ -95,7 +95,7 @@ The comment contains a size-bounded structured-review cache and separate code, C
 - Code/model/prompt/schema/reviewer change: request a new review.
 - Provider failure/timeout: mark a same-input previous green review `STALE — NEEDS HUMAN REVIEW` without overwriting newer state.
 
-The first completed PR `CI` run triggers review and the reviewer checks both CI and Security results. Initial Security completion and push builds do not start another paid review. Rerunning either required workflow refreshes the verdict. It uses trusted default-branch code, no artifacts, and fresh API identity checks.
+The first completed PR `CI` run triggers review and the reviewer checks both CI and Security results. The first Security completion refreshes an existing review for the same commit without starting inference. Push builds are skipped. Review jobs queue separately for each PR and head SHA. Rerunning either required workflow refreshes the verdict. It uses trusted default-branch code, no artifacts, and fresh API identity checks.
 
 If automatic refresh is unavailable, an authorized operator can choose **Re-run jobs** on the trusted `OpenRouter Review Refresh` workflow. The same fingerprint and cache rules apply, so a CI-only manual rerun does not require another model call.
 

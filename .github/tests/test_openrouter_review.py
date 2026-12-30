@@ -909,6 +909,43 @@ class OrchestrationTests(ReviewModuleTestCase):
         self.assertEqual(messages, original)
         self.assertEqual(retry[1:], messages[1:])
 
+    def test_bad_content_in_successful_response_retries_once(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        for bad in (None, "", "\ud800", json.dumps(dict(self.payload(), summary="\ud800"))):
+            with self.subTest(bad=repr(bad)):
+                def response(content):
+                    return m.HttpResponse(200, json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+                transport = Mock(side_effect=[response(bad), response(json.dumps(self.payload()))])
+                provider = m.OpenRouterClient("fake-key", transport=transport)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    review, _ = m.resolve_review(m.PublishAction("infer"), provider,
+                                                m.build_prompt(bundle, "ok"), bundle.diff_index, bundle.source_index)
+                self.assertEqual(transport.call_count, 2)
+                self.assertEqual(review.summary, self.payload()["summary"])
+
+    def test_first_security_completion_only_refreshes_a_current_review(self):
+        m = self.require_module()
+        client = self.protect(successful_ci_client())
+        run = dict(ci_run(201, 22), name="Security", head_repository={"full_name": "owner/repo"})
+        event = {"workflow_run": run, "repository": {"full_name": "owner/repo"}}
+        client.get_workflow_run = lambda run_id: run
+        provider = Mock()
+        client.list_comments = lambda number: []
+        self.assertEqual(m.run_review(client, provider, event), 0)
+        bundle = self.bundle(m)
+        code = m.code_fingerprint(bundle, BASE, HEAD)
+        metadata = self.metadata(m, code, "previous", "previous")
+        client.list_comments = lambda number: [self.comment(m, metadata)]
+        client.list_files = lambda number: [file_record(self.path)]
+        client.get_content = lambda path, sha: content("old_value" if sha == BASE else "new_value", sha)
+        client.get_tree = lambda sha: {"entries": []}
+        client.update_comment = Mock()
+        self.assertEqual(m.run_review(client, provider, event), 0)
+        client.update_comment.assert_called_once()
+        provider.review.assert_not_called()
+
     def test_retry_validates_again_and_never_retries_transport_errors(self):
         m = self.require_module()
         bundle = self.bundle(m)
@@ -1334,7 +1371,7 @@ class WorkflowTests(ReviewModuleTestCase):
         self.assertIn("github.event.workflow_run.event == 'pull_request'", condition)
         self.assertIn("github.event.workflow_run.pull_requests[0].base.ref == 'main'", condition)
         self.assertIn("!github.event.workflow_run.pull_requests[1]", condition)
-        self.assertIn("(github.event.workflow_run.name == 'CI' || github.event.workflow_run.run_attempt > 1)", condition)
+        self.assertNotIn("run_attempt", condition)
 
     def test_push_checks_have_distinct_names(self):
         jobs = self.workflow("ci.yml")["jobs"]
@@ -1346,8 +1383,11 @@ class WorkflowTests(ReviewModuleTestCase):
 
     def test_workflow_uses_immutable_trusted_sha_pinned_actions_and_json_env(self):
         workflow = self.workflow("openrouter-review-refresh.yml")
-        self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
-        self.assertIn("github.event.workflow_run.pull_requests[0].number", workflow["concurrency"]["group"])
+        self.assertNotIn("concurrency", workflow)
+        queue = workflow["jobs"]["review"]["concurrency"]
+        self.assertEqual(queue["cancel-in-progress"], "false")
+        self.assertIn("github.event.workflow_run.pull_requests[0].number", queue["group"])
+        self.assertIn("github.event.workflow_run.head_sha", queue["group"])
         steps = self.steps(workflow)
         setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
         self.assertEqual(setup["uses"], self.setup_python)

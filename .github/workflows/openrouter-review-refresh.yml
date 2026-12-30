@@ -11,10 +11,6 @@ permissions:
   checks: read
   pull-requests: write
 
-concurrency:
-  group: openrouter-review-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   review:
     if: >-
@@ -22,8 +18,10 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
-      !github.event.workflow_run.pull_requests[1] &&
-      (github.event.workflow_run.name == 'CI' || github.event.workflow_run.run_attempt > 1)
+      !github.event.workflow_run.pull_requests[1]
+    concurrency:
+      group: openrouter-review-${{ github.event.workflow_run.pull_requests[0].number }}-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
