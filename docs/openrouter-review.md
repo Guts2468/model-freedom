@@ -12,9 +12,9 @@ After verifying the prerequisites below and installing a dedicated budget-capped
 
 ## Trust boundary
 
-- Initial reviews use `pull_request_target` for `opened`, `reopened`, and `synchronize`, restricted to same-repository PRs targeting `main`.
+- The privileged reviewer runs after PR CI via `workflow_run` for same-repository PRs targeting `main`. Leave GitHub’s public-repository restriction on `pull_request_target` enabled.
 - Workflow filters check repository and base ref before attaching the environment. The CLI then verifies the open PR, current branch protection and immutable base/head state. Fork PRs are rejected.
-- Initial jobs check out `pull_request.base.sha`; CI refreshes check out the trusted default-branch `github.sha`. Checkout credentials are not persisted.
+- Review jobs check out the trusted default-branch `github.sha`. Checkout credentials are not persisted.
 - PR content and artifacts are never checked out or executed in a privileged job. Event data arrives as JSON in `REVIEW_EVENT_JSON`, never as shell source.
 - Actions are pinned to full commit SHAs:
   - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
@@ -78,6 +78,10 @@ Model values and filenames are rendered as escaped plain text. Mentions, links, 
 
 The script, not the model, has final authority over the verdict.
 
+## Invalid model responses
+
+Each inference can make **up to two paid requests**. If local response validation fails, the reviewer retries once with static guidance and the same evidence. Both attempts use the same strict validation. The prompt budget reserves space for retry instructions. No rejected output is echoed to the provider or logs. Logs show the attempt and a fixed error category. Transport failures do not trigger this retry. A second invalid response produces an incomplete review and exit 5.
+
 ## Comments, caching, and CI refreshes
 
 The bot edits only comments authored by `github-actions[bot]` with its exact script-owned marker. Forged user/other-bot markers are ignored. Writers are serialized by head branch, re-list after conflicts, and re-fetch PR head/base and CI attempts immediately before writing.
@@ -91,9 +95,9 @@ The comment contains a size-bounded structured-review cache and separate code, C
 - Code/model/prompt/schema/reviewer change: request a new review.
 - Provider failure/timeout: mark a same-input previous green review `STALE — NEEDS HUMAN REVIEW` without overwriting newer state.
 
-Completed `CI` and `Security` runs trigger a tightly scoped `workflow_run` refresh. It uses trusted default-branch code, no artifacts, and fresh API identity checks.
+The first completed PR `CI` run triggers review and the reviewer checks both CI and Security results. Initial Security completion and push builds do not start another paid review. Rerunning either required workflow refreshes the verdict. It uses trusted default-branch code, no artifacts, and fresh API identity checks.
 
-If automatic refresh is unavailable, an authorized operator can choose **Re-run jobs** on the trusted `OpenRouter Review` workflow. The same fingerprint and cache rules apply, so a CI-only manual rerun does not require another model call.
+If automatic refresh is unavailable, an authorized operator can choose **Re-run jobs** on the trusted `OpenRouter Review Refresh` workflow. The same fingerprint and cache rules apply, so a CI-only manual rerun does not require another model call.
 
 ## Offline verification
 
