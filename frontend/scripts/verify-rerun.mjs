@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { verifyChatIsolation } from './verify-chat-security.mjs';
 
 const hookRuntime = {
   states: [],
@@ -637,6 +638,10 @@ await check('rerun streams tokens and reasoning without frames or transient tran
   assert.deepEqual(session.currentChat.messages, replaced.messages);
   assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 0);
   assert.equal(session.streaming, false);
+});
+
+await verifyChatIsolation({
+  check, controlledStream, installFetch, startChat, original: ORIGINAL, params: PARAMS, tick, runFrame,
 });
 
 console.log(`\n${passed.length} frontend rerun checks passed`);

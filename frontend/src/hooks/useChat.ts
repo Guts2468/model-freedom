@@ -296,10 +296,11 @@ export function useChat(): UseChatResult {
       }
 
       const history = options.history ?? (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
+      const pendingUser = { role: 'user' as const, content };
       if (appendUser) {
         setCurrentChat(prev => (prev && prev.id === chatId ? {
           ...prev,
-          messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '', reasoning: '' }],
+          messages: [...(prev.messages || []), pendingUser, { role: 'assistant', content: '', reasoning: '' }],
         } : prev));
       }
       let assistantContent = '';
@@ -314,7 +315,9 @@ export function useChat(): UseChatResult {
         const reasoningSnapshot = assistantReasoning;
         setCurrentChat(prev => {
           if (!prev || prev.id !== chatId) return prev;
-          const messages = [...(prev.messages || [])];
+          // Reopening the same chat can replace the optimistic pair before a frame runs.
+          if (!prev.messages || prev.messages[prev.messages.length - 2] !== pendingUser) return prev;
+          const messages = [...prev.messages];
           const last = messages[messages.length - 1];
           if (!last || last.role !== 'assistant') return prev;
           messages[messages.length - 1] = { ...last, content: contentSnapshot, reasoning: reasoningSnapshot };
