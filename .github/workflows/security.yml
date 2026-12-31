@@ -12,6 +12,10 @@ jobs:
           node-version: "22"
       - name: Audit frontend lockfile
         run: npm --prefix frontend audit --audit-level=high
+      - name: Check streaming chat isolation and rerun safety
+        run: |
+          npm --prefix frontend ci --ignore-scripts --no-audit
+          npm --prefix frontend run verify:rerun
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

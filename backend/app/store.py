@@ -561,15 +561,47 @@ class Store:
         )
 
     @staticmethod
-    def _sync_message_fts(connection: sqlite3.Connection, chat_id: int) -> None:
-        connection.execute("DELETE FROM messages_fts WHERE chat_id = ?", (chat_id,))
-        connection.execute(
-            """
-            INSERT INTO messages_fts (message_id, chat_id, content)
-            SELECT id, chat_id, content FROM messages WHERE chat_id = ?
-            """,
+    def _reconcile_fts(
+        connection: sqlite3.Connection, chat_id: int, table: str, expected: dict[int, str]
+    ) -> None:
+        """Consume a chat snapshot, keeping one exact match per source ID."""
+        column = {"messages_fts": "message_id", "tool_results_fts": "event_id"}[table]
+        stale: dict[int, int] = {}
+        deletes = []
+        for rowid, source_id, content in connection.execute(
+            f"SELECT rowid, {column}, content FROM {table} WHERE chat_id = ? ORDER BY rowid",
             (chat_id,),
+        ):
+            if source_id not in expected:
+                deletes.append((rowid,))
+            elif expected[source_id] == content:
+                del expected[source_id]
+                if source_id in stale:
+                    deletes.append((stale.pop(source_id),))
+            elif source_id in stale:
+                deletes.append((rowid,))
+            else:
+                stale[source_id] = rowid
+
+        if deletes:
+            connection.executemany(f"DELETE FROM {table} WHERE rowid = ?", deletes)
+        if stale:
+            connection.executemany(
+                f"UPDATE {table} SET content = ? WHERE rowid = ?",
+                [(expected.pop(key), rowid) for key, rowid in stale.items()],
+            )
+        if expected:
+            connection.executemany(
+                f"INSERT INTO {table} ({column}, chat_id, content) VALUES (?, ?, ?)",
+                ((key, chat_id, text) for key, text in expected.items()),
+            )
+
+    @staticmethod
+    def _sync_message_fts(connection: sqlite3.Connection, chat_id: int) -> None:
+        rows = connection.execute(
+            "SELECT id, content FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,)
         )
+        Store._reconcile_fts(connection, chat_id, "messages_fts", {row[0]: row[1] for row in rows})
 
     @staticmethod
     def _sync_tool_result_fts(
@@ -602,8 +634,8 @@ class Store:
             ORDER BY events.id
             """,
             params,
-        ).fetchall()
-        connection.execute("DELETE FROM tool_results_fts WHERE chat_id = ?", (chat_id,))
+        )
+        expected = {}
         for row in rows:
             payload = json.loads(row["payload_json"] or "{}")
             content = (
@@ -611,10 +643,8 @@ class Store:
                 or payload.get("content_preview")
                 or json.dumps(payload, sort_keys=True)
             )
-            connection.execute(
-                "INSERT INTO tool_results_fts (event_id, chat_id, content) VALUES (?, ?, ?)",
-                (row["id"], chat_id, str(content)),
-            )
+            expected[row["id"]] = str(content)
+        Store._reconcile_fts(connection, chat_id, "tool_results_fts", expected)
 
     def append_message(self, chat_id: int, role: str, content: str, reasoning: str = "") -> None:
         with self._connect() as connection:
@@ -1124,7 +1154,7 @@ class Store:
         return True
 
     def sync_message_fts(self, chat_id: int) -> None:
-        with self._connect() as connection:
+        with self._write_transaction() as connection:
             self._sync_message_fts(connection, chat_id)
 
     def attachment_chunk_hashes(self, chat_id: int, attachment_id: int) -> dict[str, str]:
@@ -1230,7 +1260,7 @@ class Store:
         max_trigger_message_id: int | None = None,
         include_run_ids: Iterable[int] = (),
     ) -> None:
-        with self._connect() as connection:
+        with self._write_transaction() as connection:
             self._sync_tool_result_fts(
                 connection,
                 chat_id,

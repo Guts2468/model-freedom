@@ -89,6 +89,7 @@ export function useChat(): UseChatResult {
   // One reservation for every Send / Rerun operation, acquired before any await
   // and released only after generation and cleanup finish.
   const abortRef = useRef<AbortController | null>(null);
+  const flushDisplayRef = useRef<(() => void) | null>(null);
   const runStatusRef = useRef<string | null>(null);
   const runIdRef = useRef<number | null>(null);
   const currentChatRef = useRef<ChatSession | null>(null);
@@ -105,6 +106,7 @@ export function useChat(): UseChatResult {
   const stopStreaming = useCallback(() => {
     const controller = abortRef.current;
     if (!controller) return;
+    flushDisplayRef.current?.();
     controller.abort();
     if (!runStatusRef.current) updateRunStatus('cancelled');
   }, [updateRunStatus]);
@@ -294,15 +296,57 @@ export function useChat(): UseChatResult {
       }
 
       const history = options.history ?? (chat.messages || []).map(message => ({ role: message.role, content: message.content }));
+      const pendingUser = { role: 'user' as const, content };
       if (appendUser) {
         setCurrentChat(prev => (prev && prev.id === chatId ? {
           ...prev,
-          messages: [...(prev.messages || []), { role: 'user', content }, { role: 'assistant', content: '', reasoning: '' }],
+          messages: [...(prev.messages || []), pendingUser, { role: 'assistant', content: '', reasoning: '' }],
         } : prev));
       }
       let assistantContent = '';
       let assistantReasoning = '';
       let assistantPersisted = false;
+      // Accumulate every delta synchronously. Only the visible transcript is batched.
+      let displayStarted = false;
+      let frame: number | null = null;
+      const paint = () => {
+        if (abortRef.current !== controller) return;
+        const contentSnapshot = assistantContent;
+        const reasoningSnapshot = assistantReasoning;
+        setCurrentChat(prev => {
+          if (!prev || prev.id !== chatId) return prev;
+          // Reopening the same chat can replace the optimistic pair before a frame runs.
+          if (!prev.messages || prev.messages[prev.messages.length - 2] !== pendingUser) return prev;
+          const messages = [...prev.messages];
+          const last = messages[messages.length - 1];
+          if (!last || last.role !== 'assistant') return prev;
+          messages[messages.length - 1] = { ...last, content: contentSnapshot, reasoning: reasoningSnapshot };
+          return { ...prev, messages };
+        });
+      };
+
+      const flushDisplay = () => {
+        if (frame === null) return;
+        cancelAnimationFrame(frame);
+        frame = null;
+        paint();
+      };
+      flushDisplayRef.current = flushDisplay;
+
+      const publishDelta = () => {
+        if (!displayStarted || typeof requestAnimationFrame === 'undefined') {
+          displayStarted = true;
+          paint();
+        } else if (frame === null) {
+          const id = requestAnimationFrame(() => {
+            if (frame !== id) return;
+            frame = null;
+            paint();
+          });
+          frame = id;
+        }
+      };
+
       const persistAssistant = async () => {
         if ((assistantContent || assistantReasoning) && !assistantPersisted) {
           await api.appendMessage(chatId, 'assistant', assistantContent, assistantReasoning);
@@ -345,6 +389,7 @@ export function useChat(): UseChatResult {
           const data = JSON.parse(dataText) as ChatStreamEvent;
           if (!data || typeof data !== 'object') throw new Error('Invalid streaming response');
           if (eventType === 'error') {
+            flushDisplay();
             setError(data.detail || 'Streaming failed');
             return;
           }
@@ -355,32 +400,9 @@ export function useChat(): UseChatResult {
           if (data.tool_result) setActivity(`Tool result: ${data.tool_result.name}`);
           if (data.run_status) updateRunStatus(data.run_status);
           if (!appendUser) return;
-          if (data.reasoning) {
-            assistantReasoning += data.reasoning;
-            const reasoningSnapshot = assistantReasoning;
-            setCurrentChat(prev => {
-              if (!prev || prev.id !== chatId) return prev;
-              const messages = [...(prev.messages || [])];
-              const last = messages[messages.length - 1];
-              if (last && last.role === 'assistant') {
-                messages[messages.length - 1] = { ...last, reasoning: reasoningSnapshot };
-              }
-              return { ...prev, messages };
-            });
-          }
-          if (data.token) {
-            assistantContent += data.token;
-            const snapshot = assistantContent;
-            setCurrentChat(prev => {
-              if (!prev || prev.id !== chatId) return prev;
-              const messages = [...(prev.messages || [])];
-              const last = messages[messages.length - 1];
-              if (last && last.role === 'assistant') {
-                messages[messages.length - 1] = { ...last, content: snapshot, reasoning: assistantReasoning };
-              }
-              return { ...prev, messages };
-            });
-          }
+          if (data.reasoning) assistantReasoning += data.reasoning;
+          if (data.token) assistantContent += data.token;
+          if (data.reasoning || data.token) publishDelta();
         };
 
         const drainEvents = (flush = false) => {
@@ -409,6 +431,7 @@ export function useChat(): UseChatResult {
           buffer += decoder.decode();
           drainEvents(true);
         }
+        flushDisplay();
         if (appendUser) {
           await persistAssistant();
           await refreshChat();
@@ -419,6 +442,7 @@ export function useChat(): UseChatResult {
           await refreshChat();
         }
       } catch (e) {
+        flushDisplay();
         const aborted = controller.signal.aborted || (e instanceof Error && e.name === 'AbortError');
         if (aborted) {
           if (!runStatusRef.current) updateRunStatus('cancelled');
@@ -453,6 +477,7 @@ export function useChat(): UseChatResult {
       }
       return true;
     } finally {
+      flushDisplayRef.current = null;
       if (abortRef.current === controller) abortRef.current = null;
       setStreaming(false);
       setStreamingChatId(null);

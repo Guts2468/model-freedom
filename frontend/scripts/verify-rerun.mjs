@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { verifyChatIsolation } from './verify-chat-security.mjs';
 
 const hookRuntime = {
   states: [],
@@ -33,6 +34,34 @@ const hookRuntime = {
   },
 };
 globalThis.__hookRuntime = hookRuntime;
+
+const animationFrames = new Map();
+let nextAnimationFrameId = 1;
+const cancelledFrames = [];
+globalThis.requestAnimationFrame = callback => {
+  const id = nextAnimationFrameId++;
+  animationFrames.set(id, callback);
+  return id;
+};
+globalThis.cancelAnimationFrame = id => {
+  if (animationFrames.delete(id)) cancelledFrames.push(id);
+};
+const pendingFrames = () => [...animationFrames.keys()];
+const runFrame = (id = pendingFrames()[0]) => {
+  const callback = animationFrames.get(id);
+  if (!callback) throw new Error(`No pending animation frame ${id}`);
+  animationFrames.delete(id);
+  callback(0);
+};
+const peekNextFrame = () => {
+  const id = pendingFrames()[0];
+  assert.ok(id, 'expected a pending animation frame');
+  return { id, callback: animationFrames.get(id) };
+};
+const resetFrames = () => {
+  animationFrames.clear();
+  cancelledFrames.length = 0;
+};
 
 const bundled = await build({
   entryPoints: ['src/hooks/useChat.ts'],
@@ -82,9 +111,41 @@ const ORIGINAL = {
 };
 const PARAMS = { n_ctx: 4096, temperature: 0.2 };
 const clone = value => JSON.parse(JSON.stringify(value));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function controlledStream() {
+  const encoder = new TextEncoder();
+  let controller;
+  let ended = false;
+  const stream = new ReadableStream({
+    start(next) { controller = next; },
+  });
+  return {
+    response: new Response(stream, { status: 200 }),
+    push(...events) {
+      if (ended) throw new Error('stream already ended');
+      controller.enqueue(encoder.encode(sse(...events)));
+    },
+    pushRaw(text) {
+      if (ended) throw new Error('stream already ended');
+      controller.enqueue(encoder.encode(text));
+    },
+    close() {
+      if (ended) return;
+      ended = true;
+      controller.close();
+    },
+    fail(error) {
+      if (ended) return;
+      ended = true;
+      controller.error(error);
+    },
+  };
+}
 
 function startChat(initialChat) {
   hookRuntime.reset();
+  resetFrames();
   const initial = useChat();
   assert.equal(initial.currentChat, null);
   hookRuntime.states[1] = clone(initialChat); // currentChat state slot
@@ -252,6 +313,335 @@ await check('normal send still appends user and persists assistant', async () =>
   assert.equal(payload.message, 'hello');
   assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages') && call.options.method === 'POST').length, 2);
   assert.deepEqual(session.currentChat.messages, refreshed.messages);
+});
+
+await check('ordinary send paints first delta immediately and coalesces later deltas', async () => {
+  const stream = controlledStream();
+  const burst = 'x'.repeat(1000);
+  const committed = {
+    ...clone(ORIGINAL),
+    transcript_version: 4,
+    messages: [...ORIGINAL.messages,
+      { id: 7, role: 'user', content: 'hello' },
+      { id: 8, role: 'assistant', content: 'ABC' + burst + 'D', reasoning: 'RSTU' },
+    ],
+  };
+  const calls = installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    if (url.endsWith('/api/chats/1')) return Response.json(committed);
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  const session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ run_status: 'running' }, { token: 'A', reasoning: 'R' });
+  await tick();
+  let visible = session.currentChat.messages.at(-1);
+  assert.equal(visible.content, 'A');
+  assert.equal(visible.reasoning, 'R');
+  assert.equal(session.runStatus, 'running');
+  assert.equal(pendingFrames().length, 0);
+
+  stream.push({ token: 'B' }, { token: 'C', reasoning: 'S' }, { reasoning: 'T' });
+  await tick();
+  visible = session.currentChat.messages.at(-1);
+  assert.equal(visible.content, 'A');
+  assert.equal(visible.reasoning, 'R');
+  assert.equal(pendingFrames().length, 1);
+  runFrame();
+  visible = session.currentChat.messages.at(-1);
+  assert.equal(visible.content, 'ABC');
+  assert.equal(visible.reasoning, 'RST');
+  assert.equal(pendingFrames().length, 0);
+
+  stream.push(...Array.from(burst, token => ({ token })));
+  await tick();
+  assert.equal(pendingFrames().length, 1);
+  stream.push({ token: 'D' }, { reasoning: 'U' });
+  await tick();
+  assert.equal(session.currentChat.messages.at(-1).content, 'ABC');
+  assert.equal(pendingFrames().length, 1);
+  stream.close();
+  assert.equal(await pending, true);
+
+  visible = session.currentChat.messages.at(-1);
+  assert.equal(visible.content, 'ABC' + burst + 'D');
+  assert.equal(visible.reasoning, 'RSTU');
+  assert.equal(pendingFrames().length, 0);
+  assert.equal(cancelledFrames.length, 1);
+  const saved = JSON.parse(calls.filter(call => call.url.endsWith('/api/chats/1/messages') && call.options.method === 'POST').at(-1).options.body);
+  assert.equal(saved.content, 'ABC' + burst + 'D');
+  assert.equal(saved.reasoning, 'RSTU');
+  assert.equal(session.streaming, false);
+});
+
+await check('EOF flush updates UI before save and refresh and ignores stale frames', async () => {
+  const stream = controlledStream();
+  const committed = {
+    ...clone(ORIGINAL),
+    transcript_version: 4,
+    messages: [...ORIGINAL.messages,
+      { id: 7, role: 'user', content: 'hello' },
+      { id: 8, role: 'assistant', content: 'AB-SERVER', reasoning: 'R-SERVER' },
+    ],
+  };
+  let session;
+  let saveBody;
+  let uiAtSave;
+  let framesAtSave;
+  let uiAtRefresh;
+  let framesAtRefresh;
+  installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      if (body.role === 'assistant') {
+        saveBody = body;
+        uiAtSave = session.currentChat.messages.at(-1);
+        framesAtSave = pendingFrames();
+      }
+      return Response.json(ORIGINAL);
+    }
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    if (url.endsWith('/api/chats/1')) {
+      uiAtRefresh = session.currentChat.messages.at(-1);
+      framesAtRefresh = pendingFrames();
+      return Response.json(committed);
+    }
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ token: 'A' });
+  await tick();
+  assert.equal(session.currentChat.messages.at(-1).content, 'A');
+  stream.push({ token: 'B', reasoning: 'Q' });
+  await tick();
+  assert.equal(session.currentChat.messages.at(-1).content, 'A');
+  assert.equal(session.currentChat.messages.at(-1).reasoning, '');
+  assert.equal(pendingFrames().length, 1);
+  const stale = peekNextFrame();
+
+  stream.close();
+  assert.equal(await pending, true);
+  assert.equal(saveBody.content, 'AB');
+  assert.equal(saveBody.reasoning, 'Q');
+  assert.equal(uiAtSave.content, 'AB');
+  assert.equal(uiAtSave.reasoning, 'Q');
+  assert.deepEqual(framesAtSave, []);
+  assert.equal(uiAtRefresh.content, 'AB');
+  assert.equal(uiAtRefresh.reasoning, 'Q');
+  assert.deepEqual(framesAtRefresh, []);
+  assert.ok(cancelledFrames.includes(stale.id));
+  assert.equal(pendingFrames().length, 0);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB-SERVER');
+  assert.equal(session.currentChat.messages.at(-1).reasoning, 'R-SERVER');
+
+  stale.callback(0);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB-SERVER');
+  assert.equal(session.streaming, false);
+});
+
+await check('stopStreaming flushes pending delta before abort, save, and refresh', async () => {
+  const stream = controlledStream();
+  const committed = {
+    ...clone(ORIGINAL),
+    transcript_version: 4,
+    messages: [...ORIGINAL.messages,
+      { id: 7, role: 'user', content: 'hello' },
+      { id: 8, role: 'assistant', content: 'AB-PARTIAL', reasoning: 'Q-PARTIAL' },
+    ],
+  };
+  let session;
+  let streamSignal;
+  let saveBody;
+  let uiAtSave;
+  let framesAtSave;
+  let uiAtRefresh;
+  let framesAtRefresh;
+  const calls = installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      if (body.role === 'assistant') {
+        saveBody = body;
+        uiAtSave = session.currentChat.messages.at(-1);
+        framesAtSave = pendingFrames();
+      }
+      return Response.json(ORIGINAL);
+    }
+    if (url.endsWith('/api/chat/stream')) {
+      streamSignal = options.signal;
+      options.signal.addEventListener('abort', () => {
+        stream.fail(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }, { once: true });
+      return stream.response;
+    }
+    if (url.endsWith('/api/chats/1')) {
+      uiAtRefresh = session.currentChat.messages.at(-1);
+      framesAtRefresh = pendingFrames();
+      return Response.json(committed);
+    }
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ token: 'A' });
+  await tick();
+  stream.push({ token: 'B', reasoning: 'Q' });
+  await tick();
+  assert.equal(session.currentChat.messages.at(-1).content, 'A');
+  const stale = peekNextFrame();
+
+  session.stopStreaming();
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB');
+  assert.equal(session.currentChat.messages.at(-1).reasoning, 'Q');
+  assert.equal(pendingFrames().length, 0);
+  assert.ok(cancelledFrames.includes(stale.id));
+  assert.equal(streamSignal.aborted, true);
+  assert.equal(session.runStatus, 'cancelled');
+
+  assert.equal(await pending, true);
+  assert.equal(saveBody.content, 'AB');
+  assert.equal(saveBody.reasoning, 'Q');
+  assert.equal(uiAtSave.content, 'AB');
+  assert.equal(uiAtSave.reasoning, 'Q');
+  assert.deepEqual(framesAtSave, []);
+  assert.equal(uiAtRefresh.content, 'AB');
+  assert.equal(uiAtRefresh.reasoning, 'Q');
+  assert.deepEqual(framesAtRefresh, []);
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 2);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB-PARTIAL');
+  assert.equal(session.runStatus, 'cancelled');
+  assert.equal(session.streaming, false);
+
+  stale.callback(0);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB-PARTIAL');
+});
+
+await check('stream failure flushes pending delta before setting error and cancels frame', async () => {
+  const stream = controlledStream();
+  let session;
+  const calls = installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ token: 'A' });
+  await tick();
+  stream.push({ token: 'B', reasoning: 'Q' });
+  await tick();
+  assert.equal(session.currentChat.messages.at(-1).content, 'A');
+  const stale = peekNextFrame();
+
+  stream.fail(new Error('stream exploded'));
+  assert.equal(await pending, false);
+  assert.match(session.error, /stream exploded/);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB');
+  assert.equal(session.currentChat.messages.at(-1).reasoning, 'Q');
+  assert.equal(pendingFrames().length, 0);
+  assert.ok(cancelledFrames.includes(stale.id));
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 1);
+  assert.equal(session.streaming, false);
+
+  stale.callback(0);
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB');
+});
+
+await check('SSE error event flushes pending delta before error while preserving EOF save', async () => {
+  const stream = controlledStream();
+  const committed = {
+    ...clone(ORIGINAL),
+    transcript_version: 4,
+    messages: [...ORIGINAL.messages,
+      { id: 7, role: 'user', content: 'hello' },
+      { id: 8, role: 'assistant', content: 'AB', reasoning: 'Q' },
+    ],
+  };
+  let session;
+  let saveBody;
+  const calls = installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      if (body.role === 'assistant') saveBody = body;
+      return Response.json(ORIGINAL);
+    }
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    if (url.endsWith('/api/chats/1')) return Response.json(committed);
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ token: 'A' });
+  await tick();
+  stream.push({ token: 'B', reasoning: 'Q' });
+  await tick();
+  const stale = peekNextFrame();
+  stream.pushRaw(errorEvent('SSE exploded'));
+  await tick();
+  assert.equal(session.error, 'SSE exploded');
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB');
+  assert.equal(session.currentChat.messages.at(-1).reasoning, 'Q');
+  assert.equal(pendingFrames().length, 0);
+  assert.ok(cancelledFrames.includes(stale.id));
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 1);
+
+  stream.close();
+  assert.equal(await pending, true);
+  assert.equal(saveBody.content, 'AB');
+  assert.equal(saveBody.reasoning, 'Q');
+  assert.equal(session.error, 'SSE exploded');
+  assert.equal(session.currentChat.messages.at(-1).content, 'AB');
+  assert.equal(session.streaming, false);
+});
+
+await check('rerun streams tokens and reasoning without frames or transient transcript edits', async () => {
+  const stream = controlledStream();
+  const replaced = {
+    ...clone(ORIGINAL),
+    transcript_version: 4,
+    messages: ORIGINAL.messages.slice(0, 3).concat([
+      { id: 7, role: 'assistant', content: 'REPLACEMENT', reasoning: 'REPLACEMENT-REASONING' },
+    ]),
+  };
+  const calls = installFetch((url, options) => {
+    if (options.method === 'DELETE') throw new Error('DELETE must not be called by rerun');
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    if (url.endsWith('/api/chats/1')) return Response.json(replaced);
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  const session = startChat(ORIGINAL);
+  const pending = session.rerunMessage(4, PARAMS, 'SYS');
+  await tick();
+
+  stream.push({ run_status: 'running' }, { token: 'RE' }, { reasoning: 'NEW-' }, { token: 'PL' });
+  await tick();
+  assert.equal(pendingFrames().length, 0);
+  assert.equal(session.runStatus, 'running');
+  assert.deepEqual(session.currentChat.messages, ORIGINAL.messages);
+
+  stream.close();
+  assert.equal(await pending, true);
+  assert.equal(pendingFrames().length, 0);
+  assert.equal(cancelledFrames.length, 0);
+  assert.equal(session.error, null);
+  assert.deepEqual(session.currentChat.messages, replaced.messages);
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 0);
+  assert.equal(session.streaming, false);
+});
+
+await verifyChatIsolation({
+  check, controlledStream, installFetch, startChat, original: ORIGINAL, params: PARAMS, tick, runFrame,
 });
 
 console.log(`\n${passed.length} frontend rerun checks passed`);
