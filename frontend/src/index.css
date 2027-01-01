@@ -2235,6 +2235,17 @@ button.secondary:hover:not(:disabled) {
   font-size: 0.74rem;
 }
 
+.memory-guidance {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--warning);
+  background: rgba(251, 191, 36, 0.07);
+  color: var(--fg-primary);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .advisory-note {
   margin: 0;
   font-size: 0.78rem;
@@ -3568,6 +3579,24 @@ tr.adapter-result.error td {
   font-size: 0.76rem;
   color: var(--muted);
   line-height: 1.35;
+}
+
+.inference-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 6px 0 10px;
+  color: var(--fg-secondary);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.inference-metrics strong {
+  color: var(--fg-primary);
+  font-weight: 500;
 }
 
 .tool-activity {

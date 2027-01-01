@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Generator, Iterator
 
 from app.resources import (
     normalize_ownership_token,
@@ -797,7 +797,7 @@ class InferenceManager:
         parameters: dict[str, Any] | None = None,
         adapters: list[dict[str, Any]] | None = None,
         pin: ProviderLease | None = None,
-    ) -> Iterator[tuple[str, str]]:
+    ) -> Generator[tuple[str, str], None, dict[str, Any] | None]:
         """Yield (kind, text) deltas where kind is 'reasoning' or 'content'."""
         provider = self._acquire(pin)
         try:
@@ -807,8 +807,7 @@ class InferenceManager:
             scales = [float(adapter.get("scale", 1.0)) for adapter in request_adapters]
             deltas = getattr(provider, "chat_deltas", None)
             if callable(deltas):
-                yield from deltas(messages, request_adapters, scales, sampling)
-                return
+                return (yield from deltas(messages, request_adapters, scales, sampling))
             for token in provider.chat(messages, request_adapters, scales, sampling):
                 yield ("content", str(token))
         finally:

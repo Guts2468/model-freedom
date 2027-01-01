@@ -115,7 +115,7 @@ def run_tool_loop(
             error = str(exc)
             break
         steps += 1
-        timings = response.get("timings") or timings
+        timings = response.get("timings")
         message = response.get("message") or {}
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         if reasoning:
@@ -299,7 +299,7 @@ def run_tool_loop(
             ]
             try:
                 response = complete(synthesis_messages, tools=None, tool_choice="none")
-                timings = response.get("timings") or timings
+                timings = response.get("timings")
                 message = response.get("message") or {}
                 reasoning = message.get("reasoning_content") or message.get("reasoning")
                 if reasoning:

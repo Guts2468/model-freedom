@@ -299,7 +299,8 @@ class Handler(BaseHTTPRequestHandler):
                 {"reasoning": "NEW-REASONING"},
                 {"token": "REPLACEMENT"},
                 {"rerun_committed": True, "message_id": 3, "transcript_version": 2},
-                {"run_status": "completed"},
+                {"run_status": "completed", "prompt_tokens": 320, "context_budget": 3072,
+                 "timings": {"predicted_n": 15, "predicted_ms": 500, "prompt_per_second": 640}},
                 {"done": True},
             ]
             for event in events:
@@ -460,6 +461,9 @@ def run_checks(app_url):
                "32.00 MiB" in half.inner_text() and "8.00 MiB short" in half.inner_text()
                and "16.00 MiB" in quarter.inner_text() and "8.00 MiB left" in quarter.inner_text(),
                compare.inner_text())
+        tip = page.locator(".memory-guidance")
+        report("picker recommends the largest tested positive context",
+               "1,024 tokens" in tip.inner_text() and "8.00 MiB" in tip.inner_text(), tip.inner_text())
         estimate_refresh = page.get_by_role("button", name="Refresh estimate", exact=True)
         before = api("/__harness/state")["load_calls"]
         for mode, expected in [("unknown", "Missing assumptions"), ("error", "Estimate temporarily unavailable")]:
@@ -467,6 +471,11 @@ def run_checks(app_url):
             estimate_refresh.click()
             page.locator(".advisory-section").get_by_text(expected, exact=False).first.wait_for(timeout=3000)
             report(f"{mode} clears comparison", compare.count() == 0, mode)
+            if mode == "unknown":
+                report("unknown estimate points to Settings without stale advice",
+                       "Settings" in tip.inner_text() and "1,024" not in tip.inner_text(), tip.inner_text())
+            else:
+                report("estimate error clears guidance", tip.count() == 0, mode)
         api("/__harness/config", {"estimate_mode": "short"})
         estimate_refresh.click()
         compare.wait_for(timeout=3000)
@@ -747,6 +756,13 @@ def run_checks(app_url):
             and harness["last_stream_had_rerun"],
             f"harness={harness}",
         )
+
+        metrics = page.locator(".inference-metrics")
+        metrics.wait_for(timeout=4000)
+        text = metrics.inner_text()
+        report("chat shows answer latency, compiled budget and last-call provider speeds",
+               all(part in text for part in ("First answer", "320", "3,072", "30 tok/s", "640 tok/s")),
+               text)
 
         hub_requests = []
         page.on("request", lambda req: hub_requests.append(req.url) if "/api/hub/" in req.url else None)

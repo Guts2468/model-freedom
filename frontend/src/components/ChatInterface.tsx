@@ -18,6 +18,14 @@ export function parseScaleDraft(draft: string, fallback: number): number {
   return value;
 }
 
+function formatLatency(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+}
+
+function formatRate(rate: number): string {
+  return `${Number.parseFloat(rate.toPrecision(4))} tok/s`;
+}
+
 function taskDraftFromState(state: TaskState) {
   return {
     goal: state.goal,
@@ -71,6 +79,7 @@ export function ChatInterface({
     openChat,
     activity,
     runStatus,
+    inferenceMetrics,
     pendingAttachments,
     sendMessage,
     rerunMessage,
@@ -282,6 +291,18 @@ export function ChatInterface({
     && !streamingElsewhere
     && lastAssistantIndex >= 0
     && chatMessages[lastAssistantIndex]?.id == null,
+  );
+  const visibleInferenceMetrics = inferenceMetrics && currentChat?.id === inferenceMetrics.chatId
+    ? inferenceMetrics
+    : null;
+  const hasProviderMetrics = Boolean(
+    visibleInferenceMetrics
+    && visibleInferenceMetrics.completed
+    && (
+      visibleInferenceMetrics.promptTokens !== null
+      || visibleInferenceMetrics.predictedPerSecond !== null
+      || visibleInferenceMetrics.promptPerSecond !== null
+    ),
   );
 
   const composer = (
@@ -661,6 +682,27 @@ export function ChatInterface({
         )}
         {!streaming && runStatus && ['partial', 'blocked', 'failed', 'cancelled'].includes(runStatus) && (
           <div className="muted run-status" role="status">Run status: {runStatus}</div>
+        )}
+        {visibleInferenceMetrics && (visibleInferenceMetrics.firstAnswerMs !== null || hasProviderMetrics) && (
+          <div className="inference-metrics" role="status" aria-live="polite">
+            {visibleInferenceMetrics.firstAnswerMs !== null && (
+              <span title="From sending the chat request to the first nonblank answer, including reasoning time">
+                First answer <strong>{formatLatency(visibleInferenceMetrics.firstAnswerMs)}</strong>
+              </span>
+            )}
+            {visibleInferenceMetrics.promptTokens !== null && (
+              <span title="Compiled input tokens and the context budget reserved for input">
+                Prompt <strong>{visibleInferenceMetrics.promptTokens.toLocaleString('en-US')}
+                {visibleInferenceMetrics.contextBudget !== null && ` / ${visibleInferenceMetrics.contextBudget.toLocaleString('en-US')}`} tokens</strong>
+              </span>
+            )}
+            {visibleInferenceMetrics.predictedPerSecond !== null && (
+              <span title="Last call to the provider">Generation <strong>{formatRate(visibleInferenceMetrics.predictedPerSecond)}</strong></span>
+            )}
+            {visibleInferenceMetrics.promptPerSecond !== null && (
+              <span title="Last call to the provider">Prompt processing <strong>{formatRate(visibleInferenceMetrics.promptPerSecond)}</strong></span>
+            )}
+          </div>
         )}
         <div ref={messagesEndRef} />
       </div>

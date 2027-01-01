@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
-import { contextComparison } from '../lib/contextComparison';
+import { contextComparison, contextRecommendation } from '../lib/contextComparison';
 import { useMemoryEstimate } from '../hooks/useMemoryEstimate';
 import {
   ADVISORY_ASSUMPTIONS_NOTE,
@@ -55,6 +55,7 @@ function AdvisoryBreakdown({ estimate, health }: { estimate: MemoryEstimate; hea
   const display = advisoryDisplay(estimate, health);
   const guidance = contextGuidance(estimate);
   const comparisons = contextComparison(estimate);
+  const recommendation = contextRecommendation(estimate, comparisons);
   const components = estimate.components || { estimated_total_bytes: null, kv_cache_bytes: null };
   const headroomText = display.headroomBytes === null
     ? 'unknown'
@@ -120,6 +121,7 @@ function AdvisoryBreakdown({ estimate, health }: { estimate: MemoryEstimate; hea
           <p className="muted advisory-note">Only KV cache size changes in this comparison. Your settings stay the same.</p>
         </div>
       )}
+      {recommendation && <p className="memory-guidance">{recommendation}</p>}
       {display.reasons.length > 0 && (
         <ul className="advisory-reasons">
           {display.reasons.map(reason => <li key={reason}>{reason}</li>)}

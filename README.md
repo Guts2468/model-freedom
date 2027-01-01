@@ -8,7 +8,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Modelfile Configuration**: Edit inference parameters (context length, temperature, top-p, penalties, Mirostat, RoPE, GPU layers, threads)
 - **LoRA Adapter Support**: Load multiple adapters with alpha scaling
 - **File System Access**: Read/write local files for RAG and computer use
-- **Chat Interface**: Streaming chat with loaded model
+- **Chat diagnostics** show elapsed time from the streaming request to the first nonblank answer text, including transport, tool calls and reasoning. Completed runs show compiled prompt tokens against the input budget. Generation and prompt-processing speeds use the last provider call’s reported timings when available. The UI never counts stream chunks as tokens. Starting a new request clears the previous measurements.
 - **Sidebar & layout**: Adjustable sidebar width, chat-list text scale, and show/hide for Projects, Recents, and individual sidebar tabs (persisted locally)
 - **Projects**: Sidebar project folders that group chat sessions around a repo/folder path (choose a folder inside a scan root configured in Settings. New chats seed that folder into context)
 - **Models & Library**: The Models tab selects/configures/loads models; the Library tab is the local file browser/editor
@@ -27,7 +27,7 @@ Provides an Unsloth-like model loading GUI with Hermes-style file access.
 - **Model library** supports search by path, name, architecture and quantization, status and format filters, sorting, logical size totals, and optional SHA-256 comparison.
 - **Download space** shows a snapshot of free disk space in the managed models folder. Use **Refresh space** to update the snapshot and variant sizes. A known shortage disables that download. Disk capacity and the separate RAM/VRAM fit hint measure different resources.
 - **Device monitor** shows available RAM and free VRAM for the first GPU reported by `nvidia-smi`. The app samples locally every five seconds while visible. Low means 15% or less remaining and critical means 5% or less. Stale readings suppress warnings. Refresh retries the reading without changing model settings.
-- **Context comparison** shows projected KV cache and remaining VRAM at half and quarter context when the estimate supports it. Use **Refresh estimate** to update the snapshot without loading a model.
+- **Context comparison** shows projected KV cache and remaining VRAM at half and quarter context when the estimate supports it. When VRAM is short, the picker suggests the largest compared context with positive projected headroom, if any. The projection assumes only KV cache size changes. It cannot guarantee a successful load and leaves settings unchanged. Use **Refresh estimate** to update the snapshot without loading a model.
 - **Memory advisory**: `POST /api/models/memory-estimate` projects model weights, KV cache, adapters, and runtime headroom from GGUF geometry and GPU stats (advisory only, never blocks loading; file size alone is never reported as a fit verdict)
 - **Per-chat streaming**: A streaming reply stays bound to its owning chat; switching chats shows a banner to switch back or stop instead of bleeding into the open chat
 - **Privacy-First**: No telemetry, no forced system prompts, Hugging Face access opt-in only

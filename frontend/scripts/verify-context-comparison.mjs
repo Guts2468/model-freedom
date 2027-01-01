@@ -14,7 +14,7 @@ const bundled = await build({
   write: false,
   logLevel: 'silent',
 });
-const { contextComparison } = await import(
+const { contextComparison, contextRecommendation } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`
 );
 
@@ -209,6 +209,30 @@ check('rejects unknown, invalid, non-integer, unsafe, and non-numeric inputs', (
   ]) {
     assert.deepEqual(contextComparison(estimate(overrides)), [], `expected rejection: ${label}`);
   }
+});
+
+check('shortage guidance uses only validated comparisons and distinguishes zero', () => {
+  const short = bytes => estimate({
+    status: 'insufficient_memory', free_vram_bytes: 10 * GiB - bytes, advisory_headroom_bytes: -bytes,
+  });
+  assert.match(contextRecommendation(short(MiB)), /Try 4,096 tokens/);
+  assert.match(contextRecommendation(short(GiB)), /Try 2,048 tokens/);
+  assert.match(contextRecommendation(short(1.5 * GiB)), /headroom is zero/);
+  assert.match(contextRecommendation(short(2 * GiB)), /512.00 MiB short/);
+  assert.equal(contextRecommendation({ ...short(GiB), allocated_kv_tokens: 0 }), null);
+  assert.equal(contextRecommendation(estimate()), null);
+});
+
+check('unknown guidance points to relevant actions without inventing values', () => {
+  const unknown = reasons => contextRecommendation(estimate({ status: 'unknown', reasons }));
+  assert.match(unknown(['memory_estimate_cache_type_k is unset']), /Settings/);
+  assert.match(unknown(['free VRAM is unavailable']), /device monitor/);
+  assert.match(unknown(['unsupported architecture']), /compatibility/);
+  assert.match(unknown(["unsupported cache format: iq4"]), /Settings/);
+  assert.doesNotMatch(unknown(["unsupported cache format: iq4"]), /compatibility/);
+  assert.doesNotMatch(unknown(['missing geometry']), /Settings/);
+  assert.equal(unknown(['A resident model affects free VRAM']), null);
+  assert.doesNotMatch(unknown([null, 7]), /[0-9]/);
 });
 
 console.log(`\n${passed} mocked-state checks passed`);

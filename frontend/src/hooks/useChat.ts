@@ -1,5 +1,12 @@
 import { useState, useCallback, useRef } from 'react';
 import { api } from '../api/client';
+import {
+  completedInferenceMetrics,
+  liveInferenceMetrics,
+  type InferenceMetrics,
+  type InferenceRunTelemetry,
+  type InferenceTimings,
+} from '../lib/inferenceMetrics';
 import type { ChatAdapterSelection, ChatAttachment, ChatSession, InferenceParameters } from '../types';
 
 export interface PendingAttachment {
@@ -16,6 +23,10 @@ interface ChatStreamEvent {
   tool_call?: { id: string; name: string; arguments: unknown };
   tool_result?: { id: string; name: string; content_preview: string };
   run_status?: string;
+  done?: boolean;
+  prompt_tokens?: number;
+  context_budget?: number;
+  timings?: InferenceTimings;
   detail?: string;
   rerun_committed?: boolean;
   message_id?: number;
@@ -43,6 +54,7 @@ export interface UseChatResult {
   streamingChatId: number | null;
   activity: string | null;
   runStatus: string | null;
+  inferenceMetrics: InferenceMetrics | null;
   pendingAttachments: PendingAttachment[];
   fetchChats: () => Promise<void>;
   createChat: (title: string, projectId?: number | null, skills?: string[]) => Promise<ChatSession | null>;
@@ -86,6 +98,11 @@ export function useChat(): UseChatResult {
   const [activity, setActivity] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [inferenceMetricsState, setInferenceMetrics] = useState<InferenceMetrics | null>(null);
+  // Diagnostics are retained for their own chat but exposed only while that chat is selected.
+  const inferenceMetrics = inferenceMetricsState && currentChat?.id === inferenceMetricsState.chatId
+    ? inferenceMetricsState
+    : null;
   // One reservation for every Send / Rerun operation, acquired before any await
   // and released only after generation and cleanup finish.
   const abortRef = useRef<AbortController | null>(null);
@@ -107,6 +124,7 @@ export function useChat(): UseChatResult {
     const controller = abortRef.current;
     if (!controller) return;
     flushDisplayRef.current?.();
+    setInferenceMetrics(prev => prev?.completed ? prev : null);
     controller.abort();
     if (!runStatusRef.current) updateRunStatus('cancelled');
   }, [updateRunStatus]);
@@ -253,6 +271,7 @@ export function useChat(): UseChatResult {
     setStreaming(true);
     setActivity(null);
     updateRunStatus(null);
+    setInferenceMetrics(null);
     runIdRef.current = null;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -360,8 +379,15 @@ export function useChat(): UseChatResult {
         return refreshed;
       };
 
+      let metricsCommitted = false;
+      let metricsInvalid = false;
+      let firstAnswerSeen = false;
+      let firstAnswerMs: number | null = null;
+      let terminalTelemetry: InferenceRunTelemetry | null = null;
+
       try {
         if (appendUser) await api.appendMessage(chatId, 'user', content);
+        const streamRequestedAt = performance.now();
         const response = await api.chatStream({
           message: content,
           system_prompt: systemPrompt,
@@ -390,19 +416,55 @@ export function useChat(): UseChatResult {
           if (!data || typeof data !== 'object') throw new Error('Invalid streaming response');
           if (eventType === 'error') {
             flushDisplay();
+            metricsInvalid = true;
+            setInferenceMetrics(null);
             setError(data.detail || 'Streaming failed');
             return;
+          }
+          // After the final status the only valid event is the done marker.
+          const unexpectedAfterStatus = terminalTelemetry !== null && (
+            data.done !== true || data.run_status !== undefined ||
+            data.token !== undefined || data.reasoning !== undefined
+          );
+          if (metricsCommitted || unexpectedAfterStatus || controller.signal.aborted || data.rerun_committed === false) {
+            metricsInvalid = true;
+            setInferenceMetrics(null);
           }
           if (data.rerun_committed !== undefined) rerunOutcome = data.rerun_committed;
           if (data.run_id !== undefined) runIdRef.current = data.run_id;
           if (data.activity) setActivity(data.activity);
           if (data.tool_call) setActivity(`Tool: ${data.tool_call.name}`);
           if (data.tool_result) setActivity(`Tool result: ${data.tool_result.name}`);
-          if (data.run_status) updateRunStatus(data.run_status);
-          if (!appendUser) return;
-          if (data.reasoning) assistantReasoning += data.reasoning;
-          if (data.token) assistantContent += data.token;
-          if (data.reasoning || data.token) publishDelta();
+          if (data.run_status) {
+            updateRunStatus(data.run_status);
+            if (data.run_status === 'completed') {
+              terminalTelemetry = data;
+            } else if (['partial', 'blocked', 'failed', 'cancelled', 'error', 'aborted'].includes(data.run_status)) {
+              metricsInvalid = true;
+              setInferenceMetrics(null);
+            }
+          }
+          // Measure the first visible answer token only; reasoning and blank tokens do not start the clock.
+          if (!firstAnswerSeen && !metricsInvalid && !metricsCommitted && typeof data.token === 'string' && /\S/.test(data.token)) {
+            firstAnswerSeen = true;
+            const elapsed = performance.now() - streamRequestedAt;
+            firstAnswerMs = Number.isFinite(elapsed) ? Math.max(0, elapsed) : null;
+            if (firstAnswerMs !== null) setInferenceMetrics(liveInferenceMetrics(chatId, firstAnswerMs));
+          }
+          if (appendUser) {
+            if (data.reasoning) assistantReasoning += data.reasoning;
+            if (data.token) assistantContent += data.token;
+            if (data.reasoning || data.token) publishDelta();
+          }
+          if (data.done === true) {
+            if (!metricsInvalid && terminalTelemetry) {
+              metricsCommitted = true;
+              setInferenceMetrics(completedInferenceMetrics(chatId, firstAnswerMs, terminalTelemetry));
+            } else {
+              metricsInvalid = true;
+              setInferenceMetrics(null);
+            }
+          }
         };
 
         const drainEvents = (flush = false) => {
@@ -432,6 +494,8 @@ export function useChat(): UseChatResult {
           drainEvents(true);
         }
         flushDisplay();
+        // A stream that ends without done:true + run_status completed has no completed metrics.
+        if (!metricsCommitted) setInferenceMetrics(null);
         if (appendUser) {
           await persistAssistant();
           await refreshChat();
@@ -443,6 +507,8 @@ export function useChat(): UseChatResult {
         }
       } catch (e) {
         flushDisplay();
+        metricsInvalid = true;
+        setInferenceMetrics(null);
         const aborted = controller.signal.aborted || (e instanceof Error && e.name === 'AbortError');
         if (aborted) {
           if (!runStatusRef.current) updateRunStatus('cancelled');
@@ -568,6 +634,7 @@ export function useChat(): UseChatResult {
     streamingChatId,
     activity,
     runStatus,
+    inferenceMetrics,
     pendingAttachments,
     fetchChats,
     createChat,
