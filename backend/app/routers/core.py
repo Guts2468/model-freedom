@@ -411,7 +411,7 @@ def create_core_router(store: Store) -> APIRouter:
 
     @router.get("/models")
     def list_models() -> list[dict[str, Any]]:
-        device = device_status()
+        device: dict[str, Any] | None = None
         models = store.list_models()
         checksums = store.model_checksums()
         roots = []
@@ -450,6 +450,8 @@ def create_core_router(store: Store) -> APIRouter:
                 model["sha256"] = cached[0]
             metadata = model.get("metadata") or {}
             if not is_split_gguf_name(path.name) and metadata.get("split.count", 1) == 1:
+                if device is None:
+                    device = device_status()
                 model["fit"] = classify_fit(info.st_size, device)
         counts = Counter(row["sha256"] for row in models if row["sha256"])
         for model in models:

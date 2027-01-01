@@ -78,7 +78,11 @@ Model values and filenames are rendered as escaped plain text. Mentions, links, 
 
 The script, not the model, has final authority over the verdict.
 
-## Invalid model responses
+## Provider routing and response validation
+
+The reviewer uses [strict structured output routing](https://openrouter.ai/docs/guides/features/structured-outputs) with `provider.require_parameters=true`. A route must support the requested parameters, including the JSON schema. The request omits optional temperature control. If no provider qualifies, the reviewer reports an API failure without falling back to free-form output or another model.
+
+A `length` finish reason means the response was truncated, even if the text parses as JSON. It uses the same single retry as malformed output. A normal `stop` response or a legacy response lacking the field must pass local validation. Explicit null, unknown finish reasons, filtered output and provider errors stop the request without a retry. The log categories `output_token_limit`, `empty_review`, `fenced_review` and `invalid_review_json` distinguish common failures without printing model text.
 
 Each inference can make **up to two paid requests**. If local response validation fails, the reviewer retries once with static guidance and the same evidence. Both attempts use the same strict validation. The prompt budget reserves space for retry instructions. No rejected output is echoed to the provider or logs. Logs show the attempt and a fixed error category. Transport failures do not trigger this retry. A second invalid response produces an incomplete review and exit 5.
 

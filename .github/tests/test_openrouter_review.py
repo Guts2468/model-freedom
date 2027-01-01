@@ -431,6 +431,8 @@ class AdapterTests(ReviewModuleTestCase):
         self.assertEqual(request.url, "https://openrouter.ai/api/v1/chat/completions")
         self.assertEqual(request.headers["Authorization"], "Bearer fake-key")
         self.assertEqual(body["model"], "mistralai/mistral-5-flash")
+        self.assertEqual(body["provider"], {"require_parameters": True})
+        self.assertNotIn("temperature", body)
         self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
         self.assertEqual(
@@ -909,10 +911,45 @@ class OrchestrationTests(ReviewModuleTestCase):
         self.assertEqual(messages, original)
         self.assertEqual(retry[1:], messages[1:])
 
+    def test_provider_completion_and_retry_boundaries(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "CI: success")
+        valid = json.dumps(self.payload())
+
+        def resolve(choices):
+            transport = Mock(side_effect=[
+                m.HttpResponse(200, json.dumps({"choices": [choice]}).encode())
+                for choice in choices
+            ])
+            provider = m.OpenRouterClient("fake-key", transport=transport)
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                try:
+                    return m.resolve_review(m.PublishAction("infer"), provider, messages,
+                                            bundle.diff_index, bundle.source_index)
+                finally:
+                    self.assertEqual(transport.call_count, len(choices))
+                    self.assertNotIn("PRIVATE_CANARY", log.getvalue())
+
+        choice = {"message": {"content": valid}}
+        limited = dict(choice, finish_reason="length")
+        for terminal in (choice, dict(choice, finish_reason="stop")):
+            review, inferred = resolve([limited, terminal])
+            self.assertTrue(inferred)
+            self.assertEqual(review.summary, self.payload()["summary"])
+        with self.assertRaisesRegex(m.ReviewValidationError, "output_token_limit"):
+            resolve([limited, limited])
+        for reason in ("content_filter", "error", "tool_calls", "unknown", None):
+            with self.subTest(reason=reason), self.assertRaises(m.ReviewAPIError):
+                resolve([dict(choice, finish_reason=reason)])
+        with self.assertRaises(m.ReviewAPIError):
+            resolve([dict(choice, error={"message": "PRIVATE_CANARY"})])
+
     def test_bad_content_in_successful_response_retries_once(self):
         m = self.require_module()
         bundle = self.bundle(m)
-        for bad in (None, "", "\ud800", json.dumps(dict(self.payload(), summary="\ud800"))):
+        for bad in (None, "", "```json PRIVATE_CANARY", "\ud800", json.dumps(dict(self.payload(), summary="\ud800"))):
             with self.subTest(bad=repr(bad)):
                 def response(content):
                     return m.HttpResponse(200, json.dumps({"choices": [{"message": {"content": content}}]}).encode())
