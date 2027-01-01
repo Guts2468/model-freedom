@@ -1,5 +1,6 @@
 import hashlib
 import os
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,6 +32,40 @@ def inventory(client):
 
 def verify(client, path):
     return client.post("/api/models/verify", json={"path": str(path)})
+
+
+def test_list_models_does_not_probe_device_without_eligible_models(library, monkeypatch):
+    from app.routers import core
+
+    client, root = library
+    probe = Mock(side_effect=AssertionError("unexpected device probe"))
+    monkeypatch.setattr(core, "device_status", probe)
+    assert inventory(client) == {}
+
+    missing = register(client, root / "missing.gguf")
+    os.unlink(missing)
+    changed = register(client, root / "changed.gguf")
+    (root / "changed.gguf").write_bytes(b"changed")
+    split = register(client, root / "split-00001-of-00002.gguf")
+    rows = inventory(client)
+    assert rows[missing]["inventory_status"] == "missing"
+    assert rows[changed]["inventory_status"] == "changed"
+    assert rows[split]["inventory_status"] == "present"
+    assert all(row["fit"] == "unknown" for row in rows.values())
+    probe.assert_not_called()
+
+
+def test_list_models_probes_device_once_per_request_for_multiple_models(library, monkeypatch):
+    from app.routers import core
+
+    client, root = library
+    probe = Mock(side_effect=[{"ram": {"available_bytes": n}} for n in (10000, 0)])
+    monkeypatch.setattr(core, "device_status", probe)
+    paths = [register(client, root / f"model-{index}.gguf") for index in range(3)]
+    for count, fit in enumerate(("fits", "too-large"), start=1):
+        rows = inventory(client)
+        assert probe.call_count == count
+        assert all(rows[path]["fit"] == fit for path in paths)
 
 
 def test_matching_paths_require_current_checksums(library, monkeypatch):
@@ -114,6 +149,7 @@ def test_changed_during_hash_is_conflict(library, monkeypatch):
 
 def test_swapped_parent_after_authorization_never_reads_outside(library, monkeypatch):
     from app.routers import core
+
     client, root = library
     folder = root / "folder"
     folder.mkdir()
@@ -136,6 +172,7 @@ def test_swapped_parent_after_authorization_never_reads_outside(library, monkeyp
 
 def test_superseded_verification_cannot_replace_newer_hash(library, monkeypatch):
     from app.routers import core
+
     client, root = library
     path = root / "model.gguf"
     key = register(client, path)
