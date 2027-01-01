@@ -286,9 +286,9 @@ def assemble_stream(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 server_error = str(data["detail"])
             if isinstance(data.get("prompt_tokens"), int):
                 prompt_tokens = data["prompt_tokens"]
-            if isinstance(data.get("timings"), dict):
-                timings = data["timings"]
-                completion_tokens = _reliable_completion_tokens(timings)
+            if status_text == "completed" and isinstance(data.get("timings"), dict):
+                timings = _safe_timings(data["timings"])
+                completion_tokens = _reliable_completion_tokens(data["timings"])
         if isinstance(data.get("completion_tokens"), int):
             completion_tokens = data["completion_tokens"]
         if "done" in data and not isinstance(data["done"], bool) and malformed is None:
@@ -330,13 +330,77 @@ def assemble_stream(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+MAX_SAFE_INTEGER = 2**53 - 1
+SAFE_TIMING_KEYS = (
+    "predicted_per_second",
+    "prompt_ms",
+    "prompt_per_second",
+    "predicted_n",
+    "predicted_ms",
+    "prompt_n",
+)
+
+
+def _finite_positive(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max
+
+
+def _safe_integer(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= MAX_SAFE_INTEGER and int(value) == value
+
+
+def _safe_timings(timings: Any) -> dict[str, Any] | None:
+    """Only retain supported, nonnegative provider measurements."""
+    if not isinstance(timings, dict):
+        return None
+    safe = {}
+    for key in SAFE_TIMING_KEYS:
+        value = timings.get(key)
+        if type(value) not in (int, float) or not 0 <= value <= MAX_SAFE_INTEGER:
+            continue
+        if key.endswith("_n") and not _safe_integer(value):
+            continue
+        safe[key] = value
+    return safe or None
+
+
+def resolve_tokens_per_second(
+    provider_rate: Any,
+    count: Any,
+    elapsed_ms: Any,
+) -> float | None:
+    """Mirror frontend inferenceMetrics.ts resolveTokensPerSecond validation."""
+    if _finite_positive(provider_rate):
+        return provider_rate
+    if _safe_integer(count) and count > 0 and _finite_positive(elapsed_ms):
+        derived = (count * 1000) / elapsed_ms
+        if _finite_positive(derived):
+            return derived
+    return None
+
+
+def provider_rates(timings: Any) -> tuple[float | None, float | None]:
+    safe = _safe_timings(timings) or {}
+    generation = resolve_tokens_per_second(
+        safe.get("predicted_per_second"),
+        safe.get("predicted_n"),
+        safe.get("predicted_ms"),
+    )
+    prompt = resolve_tokens_per_second(
+        safe.get("prompt_per_second"),
+        safe.get("prompt_n"),
+        safe.get("prompt_ms"),
+    )
+    return generation, prompt
+
+
 def _reliable_completion_tokens(timings: dict[str, Any] | None) -> int | None:
     if not timings:
         return None
     for key in ("predicted_n", "completion_tokens", "tokens_predicted"):
         value = timings.get(key)
-        if isinstance(value, int) and value > 0:
-            return value
+        if _safe_integer(value) and value > 0:
+            return int(value)
     return None
 
 
@@ -494,7 +558,7 @@ def tokens_per_second(
     elapsed_s: float | None,
     ttft_s: float | None,
 ) -> float | None:
-    if not isinstance(completion_tokens, int) or completion_tokens <= 0:
+    if type(completion_tokens) is not int or not 0 < completion_tokens <= MAX_SAFE_INTEGER:
         return None
     if not isinstance(elapsed_s, (int, float)) or elapsed_s <= 0:
         return None
@@ -741,6 +805,9 @@ def _score_recorded_item(
         "elapsed_s": item.get("elapsed_s"),
         "completion_tokens": item.get("completion_tokens"),
         "prompt_tokens": item.get("prompt_tokens"),
+        "timings": _safe_timings(item.get("timings")),
+        "generation_tokens_per_second": None,
+        "prompt_tokens_per_second": None,
     }
     if item.get("status") == "skipped" or (task and task.get("offline_skip_reason") and item.get("sse") is None):
         result["status"] = "skipped"
@@ -776,6 +843,11 @@ def _score_recorded_item(
         result["status"] = "fail"
         result["failure"] = failure
         return result
+    timings = assembled.get("timings") or result["timings"]
+    result["timings"] = timings
+    generation_rate, prompt_rate = provider_rates(timings)
+    result["generation_tokens_per_second"] = generation_rate
+    result["prompt_tokens_per_second"] = prompt_rate
     scored = score_task(task, assembled["text"])
     result["status"] = "pass" if scored["passed"] else "fail"
     result["failure"] = scored["failure"]
@@ -966,6 +1038,11 @@ def _stream_chat(base_url: str, payload: dict[str, Any], timeout: float = 120.0)
         elapsed_s,
         ttft_s,
     )
+    if failure:
+        return assembled
+    generation_rate, prompt_rate = provider_rates(assembled.get("timings"))
+    assembled["generation_tokens_per_second"] = generation_rate
+    assembled["prompt_tokens_per_second"] = prompt_rate
     return assembled
 
 
@@ -1090,6 +1167,9 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
                 "ttft_s": None,
                 "elapsed_s": None,
                 "tokens_per_second": None,
+                "timings": None,
+                "generation_tokens_per_second": None,
+                "prompt_tokens_per_second": None,
             }
         payload = {
             "message": task["prompt"],
@@ -1114,6 +1194,9 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             "prompt_tokens": assembled.get("prompt_tokens"),
             "completion_tokens": assembled.get("completion_tokens"),
             "tokens_per_second": assembled.get("tokens_per_second"),
+            "timings": _safe_timings(assembled.get("timings")),
+            "generation_tokens_per_second": assembled.get("generation_tokens_per_second"),
+            "prompt_tokens_per_second": assembled.get("prompt_tokens_per_second"),
         }
         failure = _stream_failure(assembled, require_completed_status=True)
         if failure:
@@ -1154,7 +1237,8 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
             "Live mode never loads, unloads, or changes settings.",
             "File tools stay disabled and existing chats are unused.",
             "Retrieval and persistence tasks are skipped without isolated temporary state.",
-            "tokens/sec is omitted unless the stream reports a reliable completion token count.",
+            "Client tokens/sec is omitted unless the stream reports a reliable completion token count.",
+            "Provider generation and prompt rates use validated provider timings and are reported separately from client tokens/sec.",
         ],
     }
 
@@ -1185,6 +1269,14 @@ def format_report(report: dict[str, Any]) -> str:
                 timing.append(f"ttft={item['ttft_s']:.3f}s")
             if item.get("elapsed_s") is not None:
                 timing.append(f"elapsed={item['elapsed_s']:.3f}s")
+            if item.get("generation_tokens_per_second") is not None:
+                timing.append(
+                    f"generation_tokens_per_second={item['generation_tokens_per_second']:.3f}"
+                )
+            if item.get("prompt_tokens_per_second") is not None:
+                timing.append(
+                    f"prompt_tokens_per_second={item['prompt_tokens_per_second']:.3f}"
+                )
             suffix = f" ({', '.join(timing)})" if timing else ""
             extra = f" — {detail}" if detail else ""
             lines.append(f"  - {item.get('task_id')}: {item.get('status')}{suffix}{extra}")

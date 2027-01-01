@@ -647,6 +647,15 @@ RETRY_GUIDANCE = (
     "Use plain text without links, mentions or markup. For each finding "
     "cite an exact changed LEFT or RIGHT line and explain what the PR introduced."
 )
+TRUNCATION_RETRY_GUIDANCE = (
+    " Your previous response was truncated at the output token limit. Return only one "
+    "compact JSON object matching the supplied schema. Use at most 2 findings, a summary "
+    "under 240 characters, and keep each finding field under 200 characters. Use at most "
+    "2 remaining risks of under 160 characters each. Omit optional detail, links, "
+    "mentions or markup, escape quotes and newlines, cite exact changed LEFT or RIGHT "
+    "lines, and explain only what the PR introduced or worsened."
+)
+MAX_RETRY_GUIDANCE_CHARS = max(len(RETRY_GUIDANCE), len(TRUNCATION_RETRY_GUIDANCE))
 
 
 def build_prompt(
@@ -683,7 +692,7 @@ def build_prompt(
         + "\n=== EVIDENCE LIMITATIONS ===\n"
         + limitation_text
     )
-    budget = MAX_CONTEXT_CHARS - len(system) - len(RETRY_GUIDANCE)
+    budget = MAX_CONTEXT_CHARS - len(system) - MAX_RETRY_GUIDANCE_CHARS
     if len(user) > budget:
         evidence.complete = False
         evidence.limitations.append("assembled_prompt_truncated")
@@ -1139,6 +1148,7 @@ class OpenRouterClient:
             "model": OPENROUTER_MODEL,
             "messages": messages,
             "provider": {"require_parameters": True},
+            "reasoning": {"enabled": False},
             "max_tokens": 8_000,
             "response_format": {
                 "type": "json_schema",
@@ -1915,9 +1925,14 @@ def resolve_review(
             print(f"Review validation failed (attempt {attempt}/2): {code}", file=sys.stderr)
             if attempt == 2 or not messages or messages[0]["role"] != "system":
                 raise
-            # build_prompt reserves this space so no evidence is lost on retry.
+            # build_prompt reserves the larger guidance so no evidence is lost on retry.
             system = messages[0]
-            messages = [{**system, "content": system["content"] + RETRY_GUIDANCE}, *messages[1:]]
+            guidance = (
+                TRUNCATION_RETRY_GUIDANCE
+                if code == "output_token_limit"
+                else RETRY_GUIDANCE
+            )
+            messages = [{**system, "content": system["content"] + guidance}, *messages[1:]]
 
 
 def render_stale_comment(cache: CommentCache, ci: CiEvidence) -> str:

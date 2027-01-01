@@ -13,7 +13,7 @@ Default mode is offline: recorded SSE fixtures under `scripts/fixtures/compare_r
 - Offline mode performs no network requests and creates no run records.
 - Live retrieval is skipped because attaching files would write chats on the running app store.
 - Persistence-only tasks are skipped unless isolated temporary state is available. Explicit recorded skips stay visible in the report and do not count as passes.
-- `tokens_per_second` is reported only when a reliable completion token count is present.
+- `tokens_per_second` (legacy client throughput) is reported only when a reliable completion token count is present. Provider `timings` rates are reported separately as `generation_tokens_per_second` and `prompt_tokens_per_second`.
 
 ## Commands
 
@@ -42,7 +42,7 @@ Non-loopback URLs are rejected. Missing files, malformed JSON, and invalid task 
 
 Each run records model, adapter scales, context, and sampling when the fixture or `/api/inference/status` provides them. Live mode reads enabled adapters from status and retains each enabled adapter's `id`, `scale`, `slot`, and `path` in the snapshot and drift check, including zero scales. Chat requests send only the `id`, `scale`, and `slot` fields accepted by `ChatStreamRequest`, on both warmup and measured `/api/chat/stream` requests so the published score matches provider adapter selection. Ambiguous mappings (missing or duplicate IDs, invalid slots, or invalid paths) and unsupported mappings such as `vllm_http` or `llama_cpp_inprocess` adapters are rejected instead of scored; `llama_cpp_inprocess` is refused because it mutates shared adapter scales per request. Sampling values from the loaded model are reused, and the benchmark aborts if model, adapters (including paths), context, or sampling change mid-run.
 
-Measured tasks record time to the first nonblank answer token in a complete SSE event (reasoning and blank tokens are excluded), elapsed time, pass/fail/skip, and failures. Warm-up results are listed separately and excluded from pass counts. Offline recorded runs must supply warmup and measured as JSON lists when present; explicit `false`, `0`, `null`, strings, or objects are rejected. They must include every measured task exactly once; missing, duplicate, or unknown task IDs are rejected before summarizing. Measured rows follow `tasks.json` order.
+Measured tasks record time to the first nonblank answer token in a complete SSE event (reasoning and blank tokens are excluded), elapsed time, pass/fail/skip, and failures. Each measured row also reports provider `generation_tokens_per_second` (from `predicted_per_second`, or `predicted_n` and `predicted_ms`) and `prompt_tokens_per_second` (from `prompt_per_second`, or `prompt_n` and `prompt_ms`), matching the finite-positive and safe-integer validation in `frontend/src/lib/inferenceMetrics.ts`. Provider rates prefer the finite positive provider rate and otherwise derive tokens per second from a safe positive integer count and finite positive elapsed milliseconds; booleans, non-finite values, and unsafe counts are rejected. Only safe finite timing fields are carried on live and offline rows for scoring, and legacy client `tokens_per_second` remains separate. Warm-up results are listed separately and excluded from pass counts. Offline recorded runs must supply warmup and measured as JSON lists when present; explicit `false`, `0`, `null`, strings, or objects are rejected. They must include every measured task exactly once; missing, duplicate, or unknown task IDs are rejected before summarizing. Measured rows follow `tasks.json` order.
 
 Task schemas validate required fields per kind so malformed tasks cannot pass vacuously: `exact_json` requires `expected`, `code` requires a nonempty `expected_contains` list of nonempty strings, `retrieval` requires a nonempty `relevant_file` and nonempty `must_include` list (with optional `must_exclude`), and `constraints` requires a nonempty `must_include` list, a nonempty `must_start_with` string, or both.
 
@@ -62,5 +62,5 @@ The tests cover fragmented UTF-8 and CRLF SSE events, complete-event TTFT measur
 
 - Offline scores reflect the recorded fixtures, not a live model.
 - Live mode cannot isolate chat persistence on the running app database, so retrieval stays skipped. Every live chat request creates run/event records and can trigger configured hooks even with `use_tools: false`; use an isolated app instance when those side effects are unacceptable.
-- The chat stream reports `prompt_tokens` and optional provider `timings`; completion token counts are often absent, so live `tokens_per_second` is usually unavailable.
+- The chat stream reports `prompt_tokens` and optional provider `timings`; completion token counts are often absent, so live legacy `tokens_per_second` is usually unavailable even when provider generation and prompt rates are available from `timings`.
 - The CLI does not start a backend or load a GGUF file.
