@@ -9,7 +9,7 @@ def select(items: list[Item], capacity: int) -> list[Item]:
     accepted = []
     remaining = capacity
     for item in items:
-        if item.size > capacity:
+        if item.size > remaining:
             continue
         accepted.append(item)
         remaining -= item.size

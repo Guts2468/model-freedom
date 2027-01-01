@@ -13,3 +13,7 @@ class PlanTests(unittest.TestCase):
     def test_negative_capacity(self):
         with self.assertRaises(ValueError):
             plan_report([], -1)
+
+    def test_respects_remaining_capacity_and_continues_after_skipping(self):
+        items = [Item("first", 7), Item("skip", 5), Item("last", 3)]
+        self.assertEqual(plan_report(items, 10), {"names": ["first", "last"], "unused_bytes": 0})
