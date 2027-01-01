@@ -486,4 +486,23 @@ def test_stream_timings_reach_terminal_status_only(tmp_path, monkeypatch, separa
     ]
     second = _sse_events(client.post("/api/chat/stream", json={"message": "again", "use_tools": False}).text)
     assert _text(second) == "again"
+    assert second[-1] == {"done": True}
+    assert second[-2]["run_status"] == "completed"
     assert "timings" not in second[-2]
+
+
+def test_tool_stream_filters_terminal_timings(tmp_path, monkeypatch):
+    def complete(*args, **kwargs):
+        return {
+            "message": {"role": "assistant", "content": "answer"},
+            "timings": {"prompt_n": 3, "unexpected": 1, "predicted_ms": float("nan")},
+        }
+
+    client, *_ = _harness(tmp_path, monkeypatch, ProviderFactory(complete_hook=complete))
+    store = client.app.state.store
+    store.add_scan_root(str(tmp_path))
+    store.set_setting("file_tools_enabled", True)
+    events = _sse_events(client.post("/api/chat/stream", json={"message": "hi", "use_tools": True}).text)
+    assert events[-2]["run_status"] == "completed"
+    assert events[-2]["timings"] == {"prompt_n": 3}
+    assert store.get_run(events[0]["run_id"])["events"][-1]["payload"]["timings"] == {"prompt_n": 3}

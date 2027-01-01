@@ -149,7 +149,7 @@ def _prepare_rerun(store: Store, payload: ChatStreamRequest) -> dict[str, Any]:
 
 
 def _stream_timings(value: Any) -> dict[str, int | float] | None:
-    """Only expose safe numeric llama-server metrics on the text stream."""
+    """Only expose safe numeric llama-server metrics on chat streams."""
     if not isinstance(value, dict):
         return None
     metrics = {}
@@ -498,7 +498,7 @@ def create_inference_router() -> APIRouter:
                                 status = value["status"]
                                 final_text = value["final_text"]
                                 error = value.get("error")
-                                timings = value.get("timings")
+                                timings = _stream_timings(value.get("timings"))
                                 break
                             event = value
                             if "reasoning" in event:

@@ -907,6 +907,28 @@ await check('stopStreaming abort clears live inference metrics', async () => {
   }
 });
 
+await check('Stop during chat refresh preserves completed diagnostics', async () => {
+  const stream = controlledStream();
+  let finish;
+  installFetch((url, options) => {
+    if (url.endsWith('/api/chats/1/messages')) return Response.json(ORIGINAL);
+    if (url.endsWith('/api/chat/stream')) return stream.response;
+    if (url.endsWith('/api/chats/1')) return new Promise(resolve => { finish = resolve; });
+    throw new Error(`unexpected request ${options.method} ${url}`);
+  });
+  const session = startChat(ORIGINAL);
+  const pending = session.sendMessage('hello', PARAMS, 'SYS');
+  await tick();
+  stream.push({ token: 'A' }, { run_status: 'completed', prompt_tokens: 10 }, { done: true });
+  stream.close();
+  await tick();
+  assert.equal(typeof finish, 'function');
+  session.stopStreaming();
+  finish(Response.json(ORIGINAL));
+  assert.equal(await pending, true);
+  assert.equal(session.inferenceMetrics?.completed, true);
+});
+
 await check('inference metrics are chat scoped and hidden while another chat is selected', async () => {
   const clock = installPerformanceClock();
   try {

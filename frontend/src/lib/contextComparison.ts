@@ -73,10 +73,10 @@ export function contextRecommendation(
     const reasons = Array.isArray(estimate.reasons)
       ? estimate.reasons.filter(r => typeof r === 'string').join(' ') : '';
     const tips: string[] = [];
-    if (/unsupported|not supported|geometry|architecture|split GGUF/i.test(reasons)) {
+    if (/unsupported(?! cache format)|not supported|geometry|architecture|split GGUF/i.test(reasons)) {
       tips.push('Check model compatibility. A single dense GGUF with full GPU offload is required.');
     }
-    if (/memory_estimate_|cache.type|runtime.overhead|reserve.bytes|missing assumptions/i.test(reasons)) {
+    if (/memory_estimate_|cache[ _](type|format)|runtime.overhead|reserve.bytes|missing assumptions/i.test(reasons)) {
       tips.push('In Settings, check the K/V cache types, runtime overhead and reserve against your launch configuration.');
     }
     if (/free VRAM|nvidia-smi|telemetry/i.test(reasons)) {

@@ -124,7 +124,7 @@ export function useChat(): UseChatResult {
     const controller = abortRef.current;
     if (!controller) return;
     flushDisplayRef.current?.();
-    setInferenceMetrics(null);
+    setInferenceMetrics(prev => prev?.completed ? prev : null);
     controller.abort();
     if (!runStatusRef.current) updateRunStatus('cancelled');
   }, [updateRunStatus]);

@@ -228,6 +228,8 @@ check('unknown guidance points to relevant actions without inventing values', ()
   assert.match(unknown(['memory_estimate_cache_type_k is unset']), /Settings/);
   assert.match(unknown(['free VRAM is unavailable']), /device monitor/);
   assert.match(unknown(['unsupported architecture']), /compatibility/);
+  assert.match(unknown(["unsupported cache format: iq4"]), /Settings/);
+  assert.doesNotMatch(unknown(["unsupported cache format: iq4"]), /compatibility/);
   assert.doesNotMatch(unknown(['missing geometry']), /Settings/);
   assert.equal(unknown(['A resident model affects free VRAM']), null);
   assert.doesNotMatch(unknown([null, 7]), /[0-9]/);
