@@ -1186,6 +1186,21 @@ class OrchestrationTests(ReviewModuleTestCase):
         self.assertEqual(client.updated, 99)
         self.assertTrue(exact_body)
 
+    def test_publish_preserves_newer_trusted_review_even_after_create_conflict(self):
+        m = self.require_module()
+        current = self.metadata(m)
+        current.update(prompt_version=m.PROMPT_VERSION, reviewer_version=m.REVIEWER_VERSION)
+        body = self.comment(m, current)["body"]
+        for key in ("prompt_version", "reviewer_version"):
+            for conflict in (False, True):
+                with self.subTest(key=key, conflict=conflict):
+                    newer = self.comment(m, {**current, key: "10"}, 42)
+                    client = Mock()
+                    client.list_comments.side_effect = [[], [newer]] if conflict else [[newer]]
+                    client.create_comment.side_effect = m.ReviewAPIError("conflict")
+                    self.assertEqual(m.publish_comment(client, 7, body), 42)
+                    client.update_comment.assert_not_called()
+
     def test_head_base_and_attempt_are_revalidated_before_write(self):
         m = self.require_module()
         for changed in ("head", "base", "protected", "attempt", "closed"):

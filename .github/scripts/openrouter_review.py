@@ -1942,18 +1942,24 @@ def publish_comment(
     """Create or update one trusted comment, adopting conflict winners."""
 
     cache = load_trusted_cache(client.list_comments(number), bot_login)
-    if cache is not None:
-        client.update_comment(cache.comment_id, body)
-        return cache.comment_id
-    try:
-        created = client.create_comment(number, body)
-        return int(created["id"])
-    except ReviewAPIError:
-        cache = load_trusted_cache(client.list_comments(number), bot_login)
-        if cache is None:
-            raise
-        client.update_comment(cache.comment_id, body)
-        return cache.comment_id
+    if cache is None:
+        try:
+            created = client.create_comment(number, body)
+            return int(created["id"])
+        except ReviewAPIError:
+            cache = load_trusted_cache(client.list_comments(number), bot_login)
+            if cache is None:
+                raise
+
+    # A queued rerun may use older default-branch code than the comment writer.
+    for key, current in (("prompt_version", PROMPT_VERSION), ("reviewer_version", REVIEWER_VERSION)):
+        stored = str(cache.metadata.get(key, ""))
+        # Compare decimal strings without converting unbounded comment data to int.
+        stored = stored.lstrip("0")
+        if stored.isascii() and stored.isdecimal() and (len(stored), stored) > (len(current), current):
+            return cache.comment_id
+    client.update_comment(cache.comment_id, body)
+    return cache.comment_id
 
 
 def _repo_name(value: Any) -> str | None:
