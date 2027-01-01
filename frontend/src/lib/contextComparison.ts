@@ -1,3 +1,4 @@
+import { formatBinaryBytes, isResidentModelBlocked } from './advisory';
 import type { MemoryEstimate } from '../types';
 
 export interface ContextComparisonPoint {
@@ -60,4 +61,38 @@ export function contextComparison(estimate: MemoryEstimate): ContextComparisonPo
     points.push({ tokens, kvBytes, headroomBytes: free - (total - kv + kvBytes) });
   }
   return points;
+}
+
+export function contextRecommendation(
+  estimate: MemoryEstimate,
+  points = contextComparison(estimate),
+): string | null {
+  if (estimate?.status === 'unknown') {
+    // ModelPicker already explains the unloaded baseline for resident models.
+    if (isResidentModelBlocked(estimate)) return null;
+    const reasons = Array.isArray(estimate.reasons)
+      ? estimate.reasons.filter(r => typeof r === 'string').join(' ') : '';
+    const tips: string[] = [];
+    if (/unsupported|not supported|geometry|architecture|split GGUF/i.test(reasons)) {
+      tips.push('Check model compatibility. A single dense GGUF with full GPU offload is required.');
+    }
+    if (/memory_estimate_|cache.type|runtime.overhead|reserve.bytes|missing assumptions/i.test(reasons)) {
+      tips.push('In Settings, check the K/V cache types, runtime overhead and reserve against your launch configuration.');
+    }
+    if (/free VRAM|nvidia-smi|telemetry/i.test(reasons)) {
+      tips.push('Check GPU memory reporting in the device monitor, then refresh the estimate.');
+    }
+    return tips.join(' ') || 'Check the requirements below before relying on a memory estimate.';
+  }
+  if (estimate?.status !== 'insufficient_memory' || !points.length) return null;
+
+  const positive = points.find(point => point.headroomBytes > 0);
+  if (positive) {
+    return `Try ${positive.tokens.toLocaleString('en-US')} tokens. This is the largest size compared here with projected headroom (${formatBinaryBytes(positive.headroomBytes)}).`;
+  }
+  const smallest = points[points.length - 1];
+  const tokens = smallest.tokens.toLocaleString('en-US');
+  return smallest.headroomBytes === 0
+    ? `At ${tokens} tokens, projected headroom is zero. Free more VRAM before loading.`
+    : `Even at ${tokens} tokens, the estimate is ${formatBinaryBytes(-smallest.headroomBytes)} short. Free VRAM or choose a smaller model.`;
 }

@@ -638,3 +638,20 @@ def test_stop_while_reasoning_is_yielded():
     events, result = drain(iterator)
     assert result["status"] == "cancelled"
     assert not any(event.get("token") == "late" for event in events)
+
+
+def test_final_call_without_timings_does_not_reuse_tool_step_metrics(tmp_path):
+    from app.agent_runtime import AgentBudget, run_tool_loop
+
+    responses = iter([
+        {"message": tool_message("list_directory", {"path": str(tmp_path)}),
+         "timings": {"predicted_per_second": 99}},
+        {"message": text_message("done")},
+    ])
+    _, result = drain(run_tool_loop(
+        messages=[{"role": "user", "content": "list"}],
+        complete=lambda *a, **kw: next(responses), roots=[str(tmp_path)], hooks=[],
+        chat_id=None, budget=AgentBudget(), execute_tool_fn=lambda *a, **kw: "empty",
+    ))
+    assert result["final_text"] == "done"
+    assert result["timings"] is None

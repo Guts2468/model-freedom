@@ -148,6 +148,23 @@ def _prepare_rerun(store: Store, payload: ChatStreamRequest) -> dict[str, Any]:
     }
 
 
+def _stream_timings(value: Any) -> dict[str, int | float] | None:
+    """Only expose safe numeric llama-server metrics on the text stream."""
+    if not isinstance(value, dict):
+        return None
+    metrics = {}
+    for phase in ("prompt", "predicted"):
+        for unit in ("n", "ms", "per_second"):
+            key = f"{phase}_{unit}"
+            number = value.get(key)
+            if type(number) not in (int, float) or not 0 <= number <= 2**53 - 1:
+                continue
+            if unit == "n" and type(number) is not int:
+                continue
+            metrics[key] = number
+    return metrics or None
+
+
 def _next_item(iterator: Any) -> tuple[bool, Any]:
     """Capture StopIteration inside the worker thread, not inside a Future."""
     try:
@@ -518,6 +535,7 @@ def create_inference_router() -> APIRouter:
                                 break
                             has_token, item = await driver.next()
                             if not has_token:
+                                timings = _stream_timings(item)
                                 status = "completed"
                                 break
                             kind, text = item

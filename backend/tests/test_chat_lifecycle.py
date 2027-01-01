@@ -449,3 +449,41 @@ def test_shutdown_does_not_mask_cleanup_failure(
     with pytest.raises(RuntimeError, match="cleanup boom"):
         with TestClient(app):
             pass
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_stream_timings_reach_terminal_status_only(tmp_path, monkeypatch, separate):
+    from unittest.mock import Mock
+
+    factory = ProviderFactory()
+    client, _, _, _ = _harness(tmp_path, monkeypatch, factory)
+    http = Mock()
+    provider = LlamaServerProvider(http=http, log_dir=tmp_path)
+    provider.process = object()
+    monkeypatch.setattr(factory.providers[0], "chat_deltas", provider.chat_deltas)
+    expected = {"prompt_n": 32, "prompt_ms": 250.5, "predicted_n": 4, "predicted_per_second": 10.25}
+    chunks = [{"choices": [{"delta": {"reasoning_content": "thinking"}}]},
+              {"choices": [{"delta": {"content": "answer"}}]}]
+    if separate:
+        chunks.append({"choices": []})
+    chunks[-1]["timings"] = {**expected, "prompt_per_second": float("nan"),
+                             "predicted_ms": -2, "private": "not a metric"}
+    http.post.return_value.iter_lines.return_value = [
+        *["data: " + json.dumps(c) for c in chunks], "data: [DONE]"
+    ]
+    events = _sse_events(client.post("/api/chat/stream", json={"message": "hi", "use_tools": False}).text)
+    assert _text(events) == "answer"
+    assert events[-1] == {"done": True}
+    assert events[-2]["run_status"] == "completed"
+    assert events[-2]["timings"] == expected
+    assert all("timings" not in event for event in events[:-2])
+    run = client.app.state.store.get_run(events[0]["run_id"])
+    assert run["events"][-1]["payload"]["timings"] == expected
+
+    http.post.return_value.iter_lines.return_value = [
+        'data: {"choices":[{"delta":{"content":"again"}}],"timings":{"predicted_n":true,"prompt_n":1.5}}',
+        "data: [DONE]",
+    ]
+    second = _sse_events(client.post("/api/chat/stream", json={"message": "again", "use_tools": False}).text)
+    assert _text(second) == "again"
+    assert "timings" not in second[-2]

@@ -4,6 +4,7 @@
  * Run: node scripts/verify-rerun.mjs
  */
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { verifyChatIsolation } from './verify-chat-security.mjs';
 
@@ -638,6 +639,359 @@ await check('rerun streams tokens and reasoning without frames or transient tran
   assert.deepEqual(session.currentChat.messages, replaced.messages);
   assert.equal(calls.filter(call => call.url.endsWith('/api/chats/1/messages')).length, 0);
   assert.equal(session.streaming, false);
+});
+
+function installPerformanceClock() {
+  const original = performance.now;
+  let current = 0;
+  let calls = 0;
+  performance.now = () => {
+    calls += 1;
+    return current;
+  };
+  return {
+    set(value) { current = value; },
+    calls() { return calls; },
+    restore() { performance.now = original; },
+  };
+}
+
+await check('inference diagnostics time first nonblank answer and derive rates without per-token work', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const stream = controlledStream();
+    const committed = {
+      ...clone(ORIGINAL),
+      transcript_version: 4,
+      messages: [...ORIGINAL.messages,
+        { id: 7, role: 'user', content: 'hello' },
+        { id: 8, role: 'assistant', content: 'Hello there!', reasoning: 'thinking' },
+      ],
+    };
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+      if (url.endsWith('/api/chat/stream')) return stream.response;
+      if (url.endsWith('/api/chats/1')) return Response.json(committed);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(100);
+    const pending = session.sendMessage('hello', PARAMS, 'SYS');
+    await tick();
+    assert.equal(clock.calls(), 1);
+
+    clock.set(120);
+    stream.push({ run_status: 'running' }, { reasoning: 'thinking' }, { token: '  \n\t' }, { token: '' });
+    await tick();
+    assert.equal(session.inferenceMetrics, null);
+    assert.equal(clock.calls(), 1);
+
+    clock.set(137);
+    stream.push({ token: 'Hello' });
+    await tick();
+    const live = session.inferenceMetrics;
+    assert.ok(live);
+    assert.equal(live.chatId, 1);
+    assert.equal(live.firstAnswerMs, 37);
+    assert.equal(live.completed, false);
+    assert.equal(live.promptTokens, null);
+    assert.equal(live.predictedPerSecond, null);
+    assert.equal(clock.calls(), 2);
+
+    clock.set(999);
+    stream.push({ token: ' there' }, { token: '!' }, { reasoning: 'more' });
+    await tick();
+    assert.equal(session.inferenceMetrics, live);
+    assert.equal(clock.calls(), 2);
+
+    stream.push({
+      run_status: 'completed',
+      prompt_tokens: 123,
+      context_budget: 4096,
+      timings: {
+        predicted_per_second: 0,
+        predicted_n: 10,
+        predicted_ms: 500,
+        prompt_per_second: 'invalid',
+        prompt_n: 6,
+        prompt_ms: 250,
+      },
+    });
+    await tick();
+    assert.equal(session.inferenceMetrics, live);
+    assert.equal(session.inferenceMetrics.completed, false);
+    assert.equal(session.inferenceMetrics.promptTokens, null);
+
+    stream.push({ done: true });
+    await tick();
+    const done = session.inferenceMetrics;
+    assert.equal(done.completed, true);
+    assert.equal(done.chatId, 1);
+    assert.equal(done.firstAnswerMs, 37);
+    assert.equal(done.promptTokens, 123);
+    assert.equal(done.contextBudget, 4096);
+    assert.equal(done.predictedPerSecond, 20);
+    assert.equal(done.promptPerSecond, 24);
+
+    stream.close();
+    assert.equal(await pending, true);
+    assert.deepEqual(session.inferenceMetrics, done);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('completed diagnostics require done:true and completed status and prefer valid provider rates', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const stream = controlledStream();
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+      if (url.endsWith('/api/chat/stream')) return stream.response;
+      if (url.endsWith('/api/chats/1')) return Response.json(ORIGINAL);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(40);
+    const pending = session.sendMessage('hello', PARAMS, 'SYS');
+    await tick();
+
+    clock.set(65);
+    stream.push({ token: 'A' });
+    await tick();
+    assert.equal(session.inferenceMetrics?.firstAnswerMs, 25);
+    assert.equal(session.inferenceMetrics.completed, false);
+    assert.equal(session.inferenceMetrics.promptTokens, null);
+
+    stream.push({
+      run_status: 'completed',
+      prompt_tokens: 77,
+      context_budget: 2048,
+      timings: {
+        predicted_per_second: 12.5,
+        predicted_n: 10,
+        predicted_ms: 1000,
+        prompt_per_second: 'fast',
+        prompt_n: 5,
+        prompt_ms: 0,
+      },
+    }, { done: true });
+    await tick();
+    const metrics = session.inferenceMetrics;
+    assert.equal(metrics.completed, true);
+    assert.equal(metrics.firstAnswerMs, 25);
+    assert.equal(metrics.promptTokens, 77);
+    assert.equal(metrics.contextBudget, 2048);
+    assert.equal(metrics.predictedPerSecond, 12.5);
+    assert.equal(metrics.promptPerSecond, null);
+
+    stream.close();
+    assert.equal(await pending, true);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('incomplete or out-of-order terminal events discard diagnostics', async () => {
+  const status = { run_status: 'completed', prompt_tokens: 10 };
+  const done = { done: true };
+  for (const ending of [[status], [done, status], [status, done, done], [status, status, done],
+                        [status, { token: 'late' }, done], [{ rerun_committed: false }, status, done]]) {
+    const stream = controlledStream();
+    installFetch(url => url.endsWith('/api/chat/stream') ? stream.response : Response.json(ORIGINAL));
+    const session = startChat(ORIGINAL);
+    const pending = session.sendMessage('hello', PARAMS, 'SYS');
+    stream.push({ token: 'hello' }, ...ending);
+    stream.close();
+    await pending;
+    assert.equal(session.inferenceMetrics, null, JSON.stringify(ending));
+  }
+});
+
+await check('new send, failed run_status, and SSE errors clear stale inference metrics', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const first = controlledStream();
+    let active = first;
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+      if (url.endsWith('/api/chat/stream')) return active.response;
+      if (url.endsWith('/api/chats/1')) return Response.json(ORIGINAL);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(0);
+    let pending = session.sendMessage('one', PARAMS, 'SYS');
+    await tick();
+    first.push(
+      { token: 'A' },
+      { run_status: 'completed', prompt_tokens: 10, context_budget: 100, timings: { predicted_per_second: 5 } },
+      { done: true },
+    );
+    await tick();
+    assert.equal(session.inferenceMetrics?.completed, true);
+    first.close();
+    assert.equal(await pending, true);
+    assert.equal(session.inferenceMetrics?.completed, true);
+
+    const second = controlledStream();
+    active = second;
+    clock.set(100);
+    pending = session.sendMessage('two', PARAMS, 'SYS');
+    assert.equal(session.inferenceMetrics, null);
+    await tick();
+    clock.set(140);
+    second.push({ token: 'B' });
+    await tick();
+    assert.equal(session.inferenceMetrics?.firstAnswerMs, 40);
+    second.push({ run_status: 'failed', prompt_tokens: 10, context_budget: 100 }, { done: true });
+    await tick();
+    assert.equal(session.inferenceMetrics, null);
+    second.close();
+    assert.equal(await pending, true);
+    assert.equal(session.inferenceMetrics, null);
+
+    const third = controlledStream();
+    active = third;
+    clock.set(200);
+    pending = session.sendMessage('three', PARAMS, 'SYS');
+    await tick();
+    clock.set(230);
+    third.push({ token: 'C' });
+    await tick();
+    assert.equal(session.inferenceMetrics?.firstAnswerMs, 30);
+    third.pushRaw(errorEvent('SSE exploded'));
+    await tick();
+    assert.equal(session.inferenceMetrics, null);
+    third.close();
+    assert.equal(await pending, true);
+    assert.equal(session.inferenceMetrics, null);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('stopStreaming abort clears live inference metrics', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const stream = controlledStream();
+    let streamSignal;
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+      if (url.endsWith('/api/chat/stream')) {
+        streamSignal = options.signal;
+        options.signal.addEventListener('abort', () => {
+          stream.fail(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        }, { once: true });
+        return stream.response;
+      }
+      if (url.endsWith('/api/chats/1')) return Response.json(ORIGINAL);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(10);
+    const pending = session.sendMessage('hello', PARAMS, 'SYS');
+    await tick();
+    clock.set(35);
+    stream.push({ token: 'A' });
+    await tick();
+    assert.equal(session.inferenceMetrics?.firstAnswerMs, 25);
+
+    session.stopStreaming();
+    assert.equal(session.inferenceMetrics, null);
+    assert.equal(streamSignal.aborted, true);
+    assert.equal(await pending, true);
+    assert.equal(session.inferenceMetrics, null);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('inference metrics are chat scoped and hidden while another chat is selected', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const stream = controlledStream();
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chats/1/messages') && options.method === 'POST') return Response.json(ORIGINAL);
+      if (url.endsWith('/api/chat/stream')) return stream.response;
+      if (url.endsWith('/api/chats/1')) return Response.json(ORIGINAL);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(0);
+    const pending = session.sendMessage('hello', PARAMS, 'SYS');
+    await tick();
+    stream.push(
+      { token: 'A' },
+      { run_status: 'completed', prompt_tokens: 10, context_budget: 100 },
+      { done: true },
+    );
+    await tick();
+    stream.close();
+    assert.equal(await pending, true);
+    assert.equal(session.inferenceMetrics?.chatId, 1);
+
+    session.selectChat({ ...clone(ORIGINAL), id: 2, title: 'Other chat', messages: [] });
+    assert.equal(session.currentChat.id, 2);
+    assert.equal(session.inferenceMetrics, null);
+
+    session.selectChat(ORIGINAL);
+    assert.equal(session.inferenceMetrics?.chatId, 1);
+    assert.equal(session.inferenceMetrics?.completed, true);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('rerun records first answer diagnostics without touching the visible transcript', async () => {
+  const clock = installPerformanceClock();
+  try {
+    const stream = controlledStream();
+    const replaced = {
+      ...clone(ORIGINAL),
+      transcript_version: 4,
+      messages: ORIGINAL.messages.slice(0, 3).concat([
+        { id: 7, role: 'assistant', content: 'REPLACEMENT', reasoning: 'REPLACEMENT-REASONING' },
+      ]),
+    };
+    installFetch((url, options) => {
+      if (url.endsWith('/api/chat/stream')) return stream.response;
+      if (url.endsWith('/api/chats/1')) return Response.json(replaced);
+      throw new Error(`unexpected request ${options.method} ${url}`);
+    });
+    const session = startChat(ORIGINAL);
+    clock.set(50);
+    const pending = session.rerunMessage(4, PARAMS, 'SYS');
+    await tick();
+    clock.set(75);
+    stream.push({ token: '   ' }, { reasoning: 'thinking' }, { token: 'RE' });
+    await tick();
+    assert.equal(session.inferenceMetrics?.firstAnswerMs, 25);
+    assert.equal(session.inferenceMetrics.completed, false);
+    assert.equal(pendingFrames().length, 0);
+    assert.deepEqual(session.currentChat.messages, ORIGINAL.messages);
+
+    stream.push(
+      { run_status: 'completed', prompt_tokens: 11, context_budget: 100, timings: { predicted_per_second: 7 } },
+      { done: true },
+    );
+    await tick();
+    assert.equal(session.inferenceMetrics?.completed, true);
+    assert.equal(session.inferenceMetrics?.promptTokens, 11);
+    assert.equal(session.inferenceMetrics?.predictedPerSecond, 7);
+    stream.close();
+    assert.equal(await pending, true);
+    assert.deepEqual(session.currentChat.messages, replaced.messages);
+  } finally {
+    clock.restore();
+  }
+});
+
+await check('inference metrics UI uses the compact class and labels provider metrics last call', async () => {
+  const source = await readFile(new URL('../src/components/ChatInterface.tsx', import.meta.url), 'utf8');
+  assert.match(source, /className="inference-metrics"/);
+  assert.match(source, /Last call/);
+  assert.match(source, /currentChat\?\.id === inferenceMetrics\.chatId/);
 });
 
 await verifyChatIsolation({

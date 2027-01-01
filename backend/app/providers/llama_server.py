@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Generator, Iterator
 
 import httpx
 
@@ -310,8 +310,8 @@ class LlamaServerProvider:
         adapters: list[dict[str, Any]],
         scales: list[float],
         params: dict[str, Any],
-    ) -> Iterator[tuple[str, str]]:
-        """Stream ("reasoning", text) and ("content", text) deltas."""
+    ) -> Generator[tuple[str, str], None, dict[str, Any] | None]:
+        """Yield only text deltas and return optional timings at exhaustion."""
         if self.process is None:
             raise RuntimeError("No model is loaded")
         payload = self._build_chat_payload(messages, adapters, scales, params, stream=True)
@@ -320,11 +320,10 @@ class LlamaServerProvider:
         if callable(stream) and self.http is httpx:
             with stream("POST", url, json=payload, timeout=120.0) as response:
                 response.raise_for_status()
-                yield from self._deltas_from_sse(response.iter_lines())
-            return
+                return (yield from self._deltas_from_sse(response.iter_lines()))
         response = self.http.post(url, json=payload, timeout=120.0)
         response.raise_for_status()
-        yield from self._deltas_from_sse(response.iter_lines())
+        return (yield from self._deltas_from_sse(response.iter_lines()))
 
     def _lora_payload(
         self, adapters: list[dict[str, Any]], scales: list[float]
@@ -407,7 +406,8 @@ class LlamaServerProvider:
         response.raise_for_status()
         yield from self._tokens_from_sse(response.iter_lines())
 
-    def _deltas_from_sse(self, lines: Any) -> Iterator[tuple[str, str]]:
+    def _deltas_from_sse(self, lines: Any) -> Generator[tuple[str, str], None, dict[str, Any] | None]:
+        timings = None
         for line in lines:
             if not line:
                 continue
@@ -418,6 +418,9 @@ class LlamaServerProvider:
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            # llama-server may send timing data after the last text delta.
+            if isinstance(chunk.get("timings"), dict):
+                timings = chunk["timings"]
             choices = chunk.get("choices") or []
             if not choices:
                 continue
@@ -428,6 +431,7 @@ class LlamaServerProvider:
             content = delta.get("content")
             if content:
                 yield ("content", str(content))
+        return timings
 
     def _tokens_from_sse(self, lines: Any) -> Iterator[str]:
         for kind, text in self._deltas_from_sse(lines):
