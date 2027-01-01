@@ -432,6 +432,8 @@ class AdapterTests(ReviewModuleTestCase):
         self.assertEqual(request.headers["Authorization"], "Bearer fake-key")
         self.assertEqual(body["model"], "mistralai/mistral-5-flash")
         self.assertEqual(body["provider"], {"require_parameters": True})
+        self.assertEqual(body["reasoning"], {"effort": "low"})
+        self.assertEqual(body["max_tokens"], 8_000)
         self.assertNotIn("temperature", body)
         self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
@@ -907,6 +909,7 @@ class OrchestrationTests(ReviewModuleTestCase):
         self.assertNotIn("CANARY_INVALID_OUTPUT", str(retry) + log.getvalue())
         self.assertIn("invalid_review_json", log.getvalue())
         self.assertIn("Return only one JSON object", retry[0]["content"])
+        self.assertNotIn("truncated at the output token limit", retry[0]["content"])
         self.assertLessEqual(sum(len(msg["content"]) for msg in retry), m.MAX_CONTEXT_CHARS)
         self.assertEqual(messages, original)
         self.assertEqual(retry[1:], messages[1:])
@@ -945,6 +948,106 @@ class OrchestrationTests(ReviewModuleTestCase):
                 resolve([dict(choice, finish_reason=reason)])
         with self.assertRaises(m.ReviewAPIError):
             resolve([dict(choice, error={"message": "PRIVATE_CANARY"})])
+
+    def test_truncation_retry_is_compact_bounded_and_preserves_evidence(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "CI: success")
+        original = copy.deepcopy(messages)
+        provider = Mock()
+        provider.review.side_effect = [
+            m.ModelResponse(json.dumps(self.payload()), truncated=True),
+            m.ModelResponse(json.dumps(self.payload())),
+        ]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            review, inferred = m.resolve_review(
+                m.PublishAction("infer"),
+                provider,
+                messages,
+                bundle.diff_index,
+                bundle.source_index,
+            )
+        self.assertTrue(inferred)
+        self.assertEqual(review.summary, self.payload()["summary"])
+        self.assertEqual(provider.review.call_count, 2)
+        retry = provider.review.call_args.args[0]
+        self.assertEqual(messages, original)
+        self.assertEqual(retry[1:], messages[1:])
+        self.assertIn("truncated at the output token limit", retry[0]["content"])
+        self.assertIn("at most 2 findings", retry[0]["content"])
+        self.assertIn("compact JSON object", retry[0]["content"])
+        self.assertNotIn("previous response failed validation", retry[0]["content"])
+        self.assertLessEqual(
+            sum(len(message["content"]) for message in retry), m.MAX_CONTEXT_CHARS
+        )
+        self.assertIn("output_token_limit", log.getvalue())
+
+    def test_truncation_retry_is_bounded_at_prompt_ceiling(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "x" * m.MAX_CONTEXT_CHARS)
+        provider = Mock()
+        provider.review.side_effect = [
+            m.ModelResponse(json.dumps(self.payload()), truncated=True),
+            m.ModelResponse(json.dumps(self.payload())),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            m.resolve_review(
+                m.PublishAction("infer"),
+                provider,
+                messages,
+                bundle.diff_index,
+                bundle.source_index,
+            )
+        retry = provider.review.call_args.args[0]
+        self.assertEqual(retry[1:], messages[1:])
+        self.assertIn(m.TRUNCATION_RETRY_GUIDANCE, retry[0]["content"])
+        self.assertLessEqual(
+            len(retry[0]["content"]) + len(retry[1]["content"]), m.MAX_CONTEXT_CHARS
+        )
+
+    def test_repeated_truncation_and_truncation_retry_validation_fail_closed(self):
+        m = self.require_module()
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "CI: success")
+        valid = json.dumps(self.payload())
+        provider = Mock()
+        provider.review.side_effect = [
+            m.ModelResponse(valid, truncated=True),
+            m.ModelResponse(valid, truncated=True),
+        ]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            with self.assertRaisesRegex(m.ReviewValidationError, "output_token_limit"):
+                m.resolve_review(
+                    m.PublishAction("infer"),
+                    provider,
+                    messages,
+                    bundle.diff_index,
+                    bundle.source_index,
+                )
+        self.assertEqual(provider.review.call_count, 2)
+        self.assertIn("attempt 1/2", log.getvalue())
+        self.assertIn("attempt 2/2", log.getvalue())
+
+        invalid = dict(self.payload(), summary="https://bad.example")
+        provider = Mock()
+        provider.review.side_effect = [
+            m.ModelResponse(valid, truncated=True),
+            m.ModelResponse(json.dumps(invalid)),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(
+            m.ReviewValidationError
+        ):
+            m.resolve_review(
+                m.PublishAction("infer"),
+                provider,
+                messages,
+                bundle.diff_index,
+                bundle.source_index,
+            )
+        self.assertEqual(provider.review.call_count, 2)
 
     def test_bad_content_in_successful_response_retries_once(self):
         m = self.require_module()

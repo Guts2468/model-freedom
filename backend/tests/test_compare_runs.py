@@ -809,3 +809,194 @@ def test_cli_invalid_task_schema_is_actionable_without_traceback(tmp_path: Path)
 def test_unhashable_recorded_task_id(compare_runs):
     with pytest.raises(compare_runs.CompareRunsError, match="task_id"):
         compare_runs._validate_recorded_tasks({"measured": [{"task_id": []}]}, ["a"])
+
+
+def test_resolve_provider_rates_matches_frontend_validation(compare_runs) -> None:
+    resolve = compare_runs.resolve_tokens_per_second
+    assert resolve(42.5, 10, 100) == pytest.approx(42.5)
+    assert resolve(0, 10, 100) == pytest.approx(100.0)
+    assert resolve(True, 10, 100) == pytest.approx(100.0)
+    assert resolve("9", 10, 100) == pytest.approx(100.0)
+    assert resolve(float("inf"), 10, 100) == pytest.approx(100.0)
+    assert resolve(float("nan"), 10, 100) == pytest.approx(100.0)
+    assert resolve(None, 2**53, 100) is None
+    assert resolve(None, True, 100) is None
+    assert resolve(None, 0, 100) is None
+    assert resolve(None, -5, 100) is None
+    assert resolve(None, 10.5, 100) is None
+    assert resolve(None, 10, True) is None
+    assert resolve(None, 10, 0) is None
+    assert resolve(None, 10, float("inf")) is None
+    assert resolve(None, 10, float("nan")) is None
+    generation, prompt = compare_runs.provider_rates(
+        {
+            "predicted_per_second": 25.0,
+            "predicted_n": 10,
+            "predicted_ms": 100,
+            "prompt_per_second": -1,
+            "prompt_n": 30,
+            "prompt_ms": 100,
+            "extra": "ignored",
+        }
+    )
+    assert generation == pytest.approx(25.0)
+    assert prompt == pytest.approx(300.0)
+    assert compare_runs._safe_timings(
+        {"predicted_per_second": float("nan"), "prompt_ms": True, "prompt_n": 3}
+    ) == {"prompt_n": 3}
+
+
+def test_offline_rows_report_provider_rates_and_keep_client_throughput_separate(
+    compare_runs, tmp_path: Path
+) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": (
+                'data: {"token": "{\\\"ok\\\": true, \\\"n\\\": 2}"}\n\n'
+                'data: {"run_status": "completed", "prompt_tokens": 12, "timings": '
+                '{"predicted_per_second": 40.0, "predicted_n": 20, "predicted_ms": 500, '
+                '"prompt_n": 24, "prompt_ms": 120, "bad": "drop"}}\n\n'
+                'data: {"done": true}\n\n'
+            ),
+            "elapsed_s": 2.0,
+            "ttft_s": 0.5,
+            "completion_tokens": 20,
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "pass"
+    assert row["generation_tokens_per_second"] == pytest.approx(40.0)
+    assert row["prompt_tokens_per_second"] == pytest.approx(200.0)
+    assert row["tokens_per_second"] == pytest.approx(20 / 1.5)
+    assert row["timings"] == {
+        "predicted_per_second": 40.0,
+        "predicted_n": 20,
+        "predicted_ms": 500,
+        "prompt_n": 24,
+        "prompt_ms": 120,
+    }
+    assert "bad" not in row["timings"]
+
+
+def test_offline_rows_without_timings_report_unavailable_provider_rates(
+    compare_runs, tmp_path: Path
+) -> None:
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": 'data: {"token": "{\\\"ok\\\": true, \\\"n\\\": 2}"}\n\ndata: {"done": true}\n\n',
+        },
+    )
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "pass"
+    assert row["generation_tokens_per_second"] is None
+    assert row["prompt_tokens_per_second"] is None
+    assert row["timings"] is None
+
+
+class _FakeSSEResponse:
+    status = 200
+
+    def __init__(self, body: str) -> None:
+        self._lines = [line.encode("utf-8") for line in body.splitlines(keepends=True)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def readline(self):
+        return self._lines.pop(0) if self._lines else b""
+
+
+class _FakeOpener:
+    def __init__(self, body: str) -> None:
+        self._body = body
+
+    def open(self, request, timeout=30.0):
+        return _FakeSSEResponse(self._body)
+
+
+def test_synthetic_live_records_safe_timings_and_provider_rates(
+    compare_runs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "/models/synthetic.gguf",
+        "backend": "llama_server",
+        "parameters": {"n_ctx": 1024, "temperature": 0.0},
+        "adapters": [{"id": 0, "scale": 0.5}],
+    }
+    monkeypatch.setattr(
+        compare_runs,
+        "http_json",
+        lambda method, url, payload=None, timeout=30.0: (200, status),
+    )
+    sse = (
+        'data: {"token": "{\\\"ok\\\": true, \\\"n\\\": 2}"}\n\n'
+        'data: {"run_status": "completed", "prompt_tokens": 12, "timings": '
+        '{"predicted_per_second": 42.5, "prompt_n": 30, "prompt_ms": 100, '
+        '"predicted_ms": NaN}}\n\n'
+        'data: {"done": true}\n\n'
+    )
+    monkeypatch.setattr(compare_runs, "_loopback_opener", lambda: _FakeOpener(sse))
+    fixtures = _write_minimal_fixtures(tmp_path, measured={"task_id": "exact_json"})
+    report = compare_runs.run_live("http://127.0.0.1:8765", fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "pass"
+    assert row["generation_tokens_per_second"] == pytest.approx(42.5)
+    assert row["prompt_tokens_per_second"] == pytest.approx(300.0)
+    assert row["timings"]["predicted_per_second"] == 42.5
+    assert row["timings"]["prompt_n"] == 30
+    assert "predicted_ms" not in row["timings"]
+    assert row["tokens_per_second"] is None
+    text = compare_runs.format_report(report)
+    assert "generation_tokens_per_second=42.500" in text
+    assert "prompt_tokens_per_second=300.000" in text
+
+
+@pytest.mark.parametrize("alias", ["completion_tokens", "tokens_predicted"])
+def test_legacy_counts_survive_timing_filter(compare_runs, alias):
+    data = {"run_status": "completed", "timings": {alias: 12, "prompt_n": 2.5, "prompt_ms": -1}}
+    stream = 'data: ' + json.dumps(data) + '\n\ndata: {"done": true}\n\n'
+    result = compare_runs.assemble_stream(compare_runs.parse_sse_chunks([stream]))
+    assert result["completion_tokens"] == 12
+    assert result["timings"] is None
+
+
+def test_running_timings_never_substitute_for_final_call(compare_runs):
+    stream = (
+        'data: {"run_status":"running","timings":{"predicted_n":3,"predicted_ms":10}}\n\n'
+        'data: {"run_status":"completed"}\n\ndata: {"done":true}\n\n'
+    )
+    result = compare_runs.assemble_stream(compare_runs.parse_sse_chunks([stream]))
+    assert result["timings"] is None
+    assert result["completion_tokens"] is None
+
+
+def test_provider_rates_use_float_range_only_for_non_counts(compare_runs):
+    large = 2**54
+    assert compare_runs.provider_rates({
+        "predicted_per_second": large, "prompt_n": 4, "prompt_ms": large,
+    }) == (large, 4000 / large)
+    assert compare_runs.provider_rates({
+        "predicted_n": large, "predicted_ms": 1, "prompt_n": 42, "prompt_ms": 5e-324,
+    }) == (None, None)
+
+
+def test_failed_record_keeps_client_count_without_provider_rates(compare_runs, tmp_path):
+    fixtures = _write_minimal_fixtures(tmp_path, measured={
+        "task_id": "exact_json", "elapsed_s": 2.0,
+        "sse": 'data: {"run_status":"failed","timings":{"predicted_n":12,"predicted_ms":500}}\n\n'
+               'data: {"done":true}\n\n',
+    })
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    assert row["completion_tokens"] == 12
+    assert row["tokens_per_second"] == 6
+    assert row["generation_tokens_per_second"] is None
