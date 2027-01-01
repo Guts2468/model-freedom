@@ -977,3 +977,26 @@ def test_running_timings_never_substitute_for_final_call(compare_runs):
     result = compare_runs.assemble_stream(compare_runs.parse_sse_chunks([stream]))
     assert result["timings"] is None
     assert result["completion_tokens"] is None
+
+
+def test_provider_rates_use_float_range_only_for_non_counts(compare_runs):
+    large = 2**54
+    assert compare_runs.provider_rates({
+        "predicted_per_second": large, "prompt_n": 4, "prompt_ms": large,
+    }) == (large, 4000 / large)
+    assert compare_runs.provider_rates({
+        "predicted_n": large, "predicted_ms": 1, "prompt_n": 42, "prompt_ms": 5e-324,
+    }) == (None, None)
+
+
+def test_failed_record_keeps_client_count_without_provider_rates(compare_runs, tmp_path):
+    fixtures = _write_minimal_fixtures(tmp_path, measured={
+        "task_id": "exact_json", "elapsed_s": 2.0,
+        "sse": 'data: {"run_status":"failed","timings":{"predicted_n":12,"predicted_ms":500}}\n\n'
+               'data: {"done":true}\n\n',
+    })
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    assert row["completion_tokens"] == 12
+    assert row["tokens_per_second"] == 6
+    assert row["generation_tokens_per_second"] is None

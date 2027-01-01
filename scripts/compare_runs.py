@@ -286,8 +286,8 @@ def assemble_stream(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 server_error = str(data["detail"])
             if isinstance(data.get("prompt_tokens"), int):
                 prompt_tokens = data["prompt_tokens"]
-            if status_text == "completed" and isinstance(data.get("timings"), dict):
-                timings = _safe_timings(data["timings"])
+            if status_text in {"completed", "failed", "cancelled", "partial"} and isinstance(data.get("timings"), dict):
+                timings = _safe_timings(data["timings"]) if status_text == "completed" else None
                 completion_tokens = _reliable_completion_tokens(data["timings"])
         if isinstance(data.get("completion_tokens"), int):
             completion_tokens = data["completion_tokens"]
@@ -356,7 +356,7 @@ def _safe_timings(timings: Any) -> dict[str, Any] | None:
     safe = {}
     for key in SAFE_TIMING_KEYS:
         value = timings.get(key)
-        if type(value) not in (int, float) or not 0 <= value <= MAX_SAFE_INTEGER:
+        if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
             continue
         if key.endswith("_n") and not _safe_integer(value):
             continue

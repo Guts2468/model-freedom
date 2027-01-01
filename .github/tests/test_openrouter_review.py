@@ -432,7 +432,7 @@ class AdapterTests(ReviewModuleTestCase):
         self.assertEqual(request.headers["Authorization"], "Bearer fake-key")
         self.assertEqual(body["model"], "mistralai/mistral-5-flash")
         self.assertEqual(body["provider"], {"require_parameters": True})
-        self.assertEqual(body["reasoning"], {"enabled": False})
+        self.assertEqual(body["reasoning"], {"effort": "low"})
         self.assertEqual(body["max_tokens"], 8_000)
         self.assertNotIn("temperature", body)
         self.assertEqual(body["response_format"]["type"], "json_schema")

@@ -1148,7 +1148,7 @@ class OpenRouterClient:
             "model": OPENROUTER_MODEL,
             "messages": messages,
             "provider": {"require_parameters": True},
-            "reasoning": {"enabled": False},
+            "reasoning": {"effort": "low"},
             "max_tokens": 8_000,
             "response_format": {
                 "type": "json_schema",
@@ -1645,7 +1645,7 @@ def wait_for_ci(
         sleeper(poll_s)
 
 
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 REVIEWER_VERSION = "1"
 COMMENT_FORMAT_VERSION = "1"
 BOT_LOGIN = "github-actions[bot]"
