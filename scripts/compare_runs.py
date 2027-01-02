@@ -572,6 +572,166 @@ def tokens_per_second(
 
 SUPPORTED_TASK_KINDS = {"exact_json", "code", "retrieval", "constraints"}
 
+_CHAT_TEMPLATE_DELIMITER_GROUPS = (
+    (("[INST]", "[/INST]"), True),
+    (("<|im_start|>", "<|im_end|>"), False),
+    (("<start_of_turn>", "<end_of_turn>"), False),
+    (("<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"), False),
+    (("<|user|>", "<|assistant|>", "<|system|>", "<|end|>"), False),
+    (("<<SYS>>", "<</SYS>>"), False),
+)
+
+
+def _blank_spans(chars: list[str], spans: Iterable[tuple[int, int]]) -> str:
+    for start, end in spans:
+        for index in range(max(0, start), min(end, len(chars))):
+            if chars[index] not in "\r\n":
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _mask_quoted_literals(text: str, *, mask_comments: bool = False) -> str:
+    """Blank quoted/backtick literals, and optionally comments, in raw text."""
+    spans: list[tuple[int, int]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if mask_comments and character == "#":
+            end = index
+            while end < length and text[end] not in "\r\n":
+                end += 1
+            spans.append((index, end))
+            index = end
+            continue
+        if character in {'"', "'", "`"}:
+            if (
+                character == "'"
+                and 0 < index < length - 1
+                and text[index - 1].isalnum()
+                and text[index + 1].isalnum()
+            ):
+                index += 1
+                continue
+            quote = character
+            triple = (
+                index + 2 < length
+                and text[index + 1] == quote
+                and text[index + 2] == quote
+            )
+            end = index + (3 if triple else 1)
+            while end < length:
+                if text[end] == "\\":
+                    end += 2
+                    continue
+                if triple:
+                    if (
+                        end + 2 < length
+                        and text[end] == quote
+                        and text[end + 1] == quote
+                        and text[end + 2] == quote
+                    ):
+                        end += 3
+                        break
+                elif text[end] == quote:
+                    end += 1
+                    break
+                elif text[end] in "\r\n":
+                    break
+                end += 1
+            spans.append((index, end))
+            index = end
+            continue
+        index += 1
+    return _blank_spans(list(text), spans)
+
+
+def _mask_python_literals(text: str) -> str:
+    """Blank Python strings/comments while preserving code delimiters."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return _mask_quoted_literals(text, mask_comments=True)
+    lines = text.splitlines(keepends=True)
+    line_starts = [0]
+    for line in lines:
+        line_starts.append(line_starts[-1] + len(line))
+
+    def offset(position: tuple[int, int]) -> int:
+        row, column = position
+        if row <= 0:
+            return 0
+        if row - 1 >= len(line_starts):
+            return len(text)
+        return min(line_starts[row - 1] + column, len(text))
+
+    masked_types = {tokenize.STRING, tokenize.COMMENT}
+    for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+        token_type = getattr(tokenize, name, None)
+        if token_type is not None:
+            masked_types.add(token_type)
+    spans = [
+        (offset(token.start), offset(token.end))
+        for token in tokens
+        if token.type in masked_types
+    ]
+    return _blank_spans(list(text), spans)
+
+
+def _chat_template_mismatch_warnings(kind: str, output: str) -> list[str]:
+    """Detect conservative evidence of leaked chat-template control tokens."""
+    if not output:
+        return []
+    source = _strip_fences(output) if kind == "code" else output
+    scanned = _mask_python_literals(source) if kind == "code" else _mask_quoted_literals(source)
+    repeated: dict[str, int] = {}
+    for group, require_all in _CHAT_TEMPLATE_DELIMITER_GROUPS:
+        counts = {delimiter: scanned.count(delimiter) for delimiter in group}
+        repeated_in_group = {
+            delimiter: count for delimiter, count in counts.items() if count >= 2
+        }
+        if not repeated_in_group:
+            continue
+        if require_all and kind == "code" and len(repeated_in_group) != len(group):
+            # Avoid flagging repeated Python list expressions such as [INST] as a leak.
+            continue
+        repeated.update(repeated_in_group)
+    if not repeated:
+        return []
+    evidence = ", ".join(
+        f"{delimiter} x{count}" for delimiter, count in repeated.items()
+    )
+    return [
+        "Possible chat-template mismatch: failed response repeats leaked instruction "
+        f"delimiters ({evidence}). Check that the loaded model's chat template matches "
+        "the server's prompt formatting, then rerun. Scoring was not changed and no "
+        "override was applied."
+    ]
+
+
+def _attach_chat_template_warnings(
+    result: dict[str, Any],
+    task: dict[str, Any] | None,
+    output: str,
+) -> dict[str, Any]:
+    if result.get("status") != "fail":
+        # Prefix-only scoring can pass before the model invents a new user turn.
+        if (result.get("status") == "pass" and task and task.get("kind") == "constraints"
+                and "<|im_start|>user" in output
+                and "<|im_end|>\n<|im_start|>user\n" in _mask_quoted_literals(output.replace("\r\n", "\n"))):
+            result["warnings"] = [
+                "Possible chat-template mismatch: the response starts another ChatML user turn. "
+                "Check the template and stop tokens. The constraint score is unchanged."
+            ]
+        return result
+    warnings = _chat_template_mismatch_warnings(
+        str((task or {}).get("kind") or ""),
+        output,
+    )
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
 
 def _validate_string_list_field(
     task: dict[str, Any],
@@ -842,7 +1002,7 @@ def _score_recorded_item(
     if failure:
         result["status"] = "fail"
         result["failure"] = failure
-        return result
+        return _attach_chat_template_warnings(result, task, assembled["text"])
     timings = assembled.get("timings") or result["timings"]
     result["timings"] = timings
     generation_rate, prompt_rate = provider_rates(timings)
@@ -851,7 +1011,7 @@ def _score_recorded_item(
     scored = score_task(task, assembled["text"])
     result["status"] = "pass" if scored["passed"] else "fail"
     result["failure"] = scored["failure"]
-    return result
+    return _attach_chat_template_warnings(result, task, assembled["text"])
 
 
 def _summarize_run(run_meta: dict[str, Any], warmup: list[dict[str, Any]], measured: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1202,11 +1362,11 @@ def run_live(base_url: str, fixtures_dir: Path | str = DEFAULT_FIXTURES) -> dict
         if failure:
             item["status"] = "fail"
             item["failure"] = failure
-            return item
+            return _attach_chat_template_warnings(item, task, assembled["text"])
         scored = score_task(task, assembled["text"])
         item["status"] = "pass" if scored["passed"] else "fail"
         item["failure"] = scored["failure"]
-        return item
+        return _attach_chat_template_warnings(item, task, assembled["text"])
 
     warmup_task = {
         "id": "warmup",
@@ -1280,6 +1440,8 @@ def format_report(report: dict[str, Any]) -> str:
             suffix = f" ({', '.join(timing)})" if timing else ""
             extra = f" — {detail}" if detail else ""
             lines.append(f"  - {item.get('task_id')}: {item.get('status')}{suffix}{extra}")
+            for warning in item.get("warnings") or []:
+                lines.append(f"    warning: {warning}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

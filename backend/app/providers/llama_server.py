@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import queue
 import signal
@@ -14,6 +15,65 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Iterator
 
 import httpx
+
+
+logger = logging.getLogger(__name__)
+
+_LOG_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "port unavailable",
+        ("address already in use", "failed to bind", "couldn't bind"),
+    ),
+    (
+        "memory exhausted",
+        (
+            "out of memory",
+            "failed to allocate",
+            "alloc failed",
+            "cuda malloc failed",
+            "cudamalloc failed",
+            "vulkan allocation failed",
+        ),
+    ),
+    (
+        "missing runtime dependency",
+        ("error while loading shared libraries", "cannot open shared object file"),
+    ),
+    ("GPU compilation failure", ("nvvm compilation failed",)),
+    (
+        "native crash",
+        (
+            "corrupted size vs. prev_size",
+            "corrupted double-linked list",
+            "free(): invalid",
+            "double free",
+            "munmap_chunk()",
+            "ggml_assert",
+            "terminate called after throwing",
+        ),
+    ),
+)
+
+_HINT_ACTIONS = {
+    "port unavailable": "check whether the configured port is already bound",
+    "memory exhausted": "check available memory/VRAM and reduce context size or GPU layers",
+    "missing runtime dependency": "check the llama-server binary and its shared library dependencies",
+    "GPU compilation failure": "check the GPU driver and llama-server runtime compatibility",
+    "native crash": "llama-server terminated abnormally; inspect the server log and runtime/GPU driver state",
+}
+
+
+def _describe_exit(returncode: int | None) -> str:
+    if returncode is None:
+        return "exit status unknown"
+    if returncode < 0:
+        signum = -returncode
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = f"signal {signum}"
+        return f"returncode {returncode} ({name})"
+    return f"returncode {returncode}"
 
 
 def resolve_lora_path(raw: str) -> str:
@@ -147,6 +207,7 @@ class LlamaServerProvider:
         self.model_path: str | None = None
         self.adapters: list[dict[str, Any]] = []
         self.log_path: Path | None = None
+        self._log_start = 0
 
     def start(self, profile: dict[str, Any]) -> None:
         self.stop()
@@ -189,16 +250,48 @@ class LlamaServerProvider:
 
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.log_dir / f"llama-server-{port}.log"
-        self.process = self.runner(command, self.log_path)
+        # Logs are appended per port. Ignore diagnostics from earlier loads.
+        try:
+            self._log_start = self.log_path.stat().st_size
+        except FileNotFoundError:
+            self._log_start = 0
+        try:
+            self.process = self.runner(command, self.log_path)
+        except OSError as error:
+            self.process = None
+            if isinstance(error, FileNotFoundError):
+                message = (
+                    "Failed to start llama-server: executable not found. "
+                    "Check that the llama-server binary is installed, executable, "
+                    "and available on PATH."
+                )
+            elif isinstance(error, PermissionError):
+                message = (
+                    "Failed to start llama-server: permission denied executing the "
+                    "binary. Check the configured llama-server binary permissions "
+                    "and that it is executable."
+                )
+            else:
+                message = (
+                    "Failed to start llama-server: the operating system could not "
+                    "launch the process. Check that the configured llama-server "
+                    "binary exists, is executable, and that the process can be "
+                    "spawned in this environment."
+                )
+            raise RuntimeError(message) from None
         self.port = port
         self.model_path = str(model_path.resolve())
         # Position in the --lora launch order IS the id llama-server exposes on
         # /lora-adapters; it is unrelated to the caller's adapter id.
         self.adapters = [{**slot, "slot": index} for index, slot in enumerate(slots)]
-        self._wait_until_healthy()
-        if self.adapters:
-            zeros = [{"id": int(slot["slot"]), "scale": 0.0} for slot in self.adapters]
-            self._post_scales(zeros)
+        try:
+            self._wait_until_healthy()
+            if self.adapters:
+                zeros = [{"id": int(slot["slot"]), "scale": 0.0} for slot in self.adapters]
+                self._post_scales(zeros)
+        except Exception:
+            self.stop()
+            raise
 
     def _resolve_slot(self, adapter: dict[str, Any]) -> int:
         """Map a caller adapter (db id / name / path) to its launch-order slot."""
@@ -222,22 +315,40 @@ class LlamaServerProvider:
         self.adapters = []
         if process is None:
             return
-        if process.poll() is None:
+        pid = getattr(process, "pid", None)
+        running = process.poll() is None
+        forced_kill = False
+        if running:
             try:
                 process.terminate()
-            except Exception:
-                pass
-            try:
-                process.wait(timeout=2)
-            except Exception:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-                try:
-                    process.wait(timeout=1)
-                except Exception:
-                    pass
+                # Allow Vulkan teardown within the desktop shutdown budget.
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired, TimeoutError):
+                if process.poll() is None:
+                    forced_kill = True
+                    try:
+                        process.kill()
+                        process.wait(timeout=1)
+                    except (OSError, subprocess.TimeoutExpired, TimeoutError):
+                        logger.warning("Could not reap llama-server pid=%s", pid)
+        returncode = process.poll()
+        expected = {0}
+        if running:
+            expected.add(1 if os.name == "nt" else -signal.SIGTERM)
+        if not forced_kill and returncode in expected:
+            issues = [hint for hint in self._log_hints() if hint in {"native crash", "GPU compilation failure"}]
+            if issues:
+                logger.warning("llama-server log reported %s despite %s, log_path=%s",
+                               ", ".join(issues), _describe_exit(returncode), self.log_path)
+        else:
+            logger.warning(
+                "llama-server %s: pid=%s port=%s status=%s log_path=%s",
+                "required a forced kill attempt" if forced_kill else "exited abnormally during stop",
+                pid,
+                self.port,
+                _describe_exit(returncode),
+                self.log_path,
+            )
 
     def list_adapters(self) -> list[dict[str, Any]]:
         response = self.http.get(self._url("/lora-adapters"), timeout=5.0)
@@ -445,30 +556,78 @@ class LlamaServerProvider:
         response = self.http.post(self._url("/lora-adapters"), json=scales, timeout=10.0)
         response.raise_for_status()
 
-    def _log_tail(self, limit: int = 700) -> str:
-        if not self.log_path or not self.log_path.is_file():
-            return ""
+    def _log_hints(self) -> list[str]:
+        """Classify known failures without exposing raw log contents."""
+        if not self.log_path:
+            return []
+        # Bound synchronous shutdown I/O. Preserve early startup and late teardown
+        # signatures without joining unrelated bytes across a skipped middle.
+        window = 512 * 1024
         try:
-            data = self.log_path.read_text(errors="replace")[-limit:].strip()
+            if not self.log_path.is_file():
+                return []
+            with self.log_path.open("rb") as handle:
+                end = handle.seek(0, os.SEEK_END)
+                size = max(0, end - self._log_start)
+                handle.seek(self._log_start)
+                if size <= 2 * window:
+                    samples = (handle.read(size).lower(),)
+                else:
+                    head = handle.read(window).lower()
+                    handle.seek(end - window)
+                    samples = (head, handle.read(window).lower())
         except OSError:
-            return ""
-        return f" (log tail: {data})" if data else ""
+            return []
+        return [
+            label for label, needles in _LOG_SIGNATURES
+            if any(needle.encode("ascii") in sample for needle in needles for sample in samples)
+        ]
+
+    def _startup_failure_details(self, prefix: str, returncode: int | None, pid: Any) -> str:
+        details = [f"{prefix}: {_describe_exit(returncode)}"]
+        if pid is not None:
+            details.append(f"pid={pid}")
+        hints = self._log_hints()
+        if hints:
+            actions = "; ".join(_HINT_ACTIONS[hint] for hint in hints)
+            details.append(f"likely issue(s): {', '.join(hints)} ({actions})")
+        else:
+            details.append(
+                "check whether the port is free, model/adapter paths are valid, "
+                "and llama-server runtime dependencies are available"
+            )
+        return "; ".join(details)
 
     def _wait_until_healthy(self, timeout_s: float = 300.0) -> None:
         deadline = time.time() + timeout_s
         last_error = "llama-server did not become healthy"
         while time.time() < deadline:
-            if self.process is not None and self.process.poll() is not None:
-                raise RuntimeError(f"llama-server exited during startup{self._log_tail()}")
+            returncode = self.process.poll() if self.process is not None else None
+            if returncode is not None:
+                pid = getattr(self.process, "pid", None)
+                raise RuntimeError(
+                    self._startup_failure_details(
+                        "llama-server exited during startup", returncode, pid
+                    )
+                )
             try:
                 response = self.http.get(self._url("/health"), timeout=1.0)
                 if response.status_code == 200:
                     return
                 last_error = f"Health check failed: HTTP {response.status_code}"
+            except (httpx.TimeoutException, TimeoutError):
+                last_error = "health check timed out waiting for llama-server"
+            except (httpx.ConnectError, ConnectionError):
+                last_error = f"could not connect to llama-server on port {self.port}"
             except Exception as error:
-                last_error = str(error)
+                last_error = f"health check failed ({type(error).__name__})"
             time.sleep(0.05 if self.runner is not default_runner else 0.2)
-        self.stop()
+        pid = getattr(self.process, "pid", None)
+        returncode = self.process.poll() if self.process is not None else None
         raise RuntimeError(
-            f"llama-server did not become healthy within {timeout_s:.0f}s ({last_error}){self._log_tail()}"
+            self._startup_failure_details(
+                f"llama-server did not become healthy within {timeout_s:.0f}s ({last_error})",
+                returncode,
+                pid,
+            )
         )

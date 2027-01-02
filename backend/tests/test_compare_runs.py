@@ -1000,3 +1000,254 @@ def test_failed_record_keeps_client_count_without_provider_rates(compare_runs, t
     assert row["completion_tokens"] == 12
     assert row["tokens_per_second"] == 6
     assert row["generation_tokens_per_second"] is None
+
+
+def test_offline_failed_response_warns_on_repeated_template_delimiters(
+    compare_runs, tmp_path: Path
+) -> None:
+    leaked = (
+        "[INST] ok [/INST]\n"
+        "[INST] ok [/INST]\n"
+        "RAW-SECRET-42"
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": "data: " + json.dumps({"token": leaked}) + '\n\ndata: {"done": true}\n\n',
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    assert row["failure"].startswith("output is not valid JSON")
+    warnings = row.get("warnings") or []
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert "chat-template mismatch" in warning.lower()
+    assert "[INST] x2" in warning
+    assert "[/INST] x2" in warning
+    assert "Scoring was not changed" in warning
+    assert "no override was applied" in warning
+    assert "RAW-SECRET-42" not in warning
+    assert report["runs"][0]["pass_count"] == 0
+    assert report["runs"][0]["fail_count"] == 1
+
+
+def test_live_failed_response_warns_on_repeated_template_delimiters_in_json_and_text(
+    compare_runs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = {
+        "loaded": True,
+        "model_path": "/models/synthetic.gguf",
+        "backend": "llama_server",
+        "parameters": {"n_ctx": 1024, "temperature": 0.0},
+        "adapters": [{"id": 0, "scale": 0.5}],
+    }
+    monkeypatch.setattr(
+        compare_runs,
+        "http_json",
+        lambda method, url, payload=None, timeout=30.0: (200, status),
+    )
+    leaked = "[INST] ok [/INST]\n[INST] ok [/INST]\nRAW-LIVE-SECRET"
+    sse = (
+        "data: " + json.dumps({"token": leaked}) + "\n\n"
+        'data: {"run_status": "completed"}\n\n'
+        'data: {"done": true}\n\n'
+    )
+    monkeypatch.setattr(compare_runs, "_loopback_opener", lambda: _FakeOpener(sse))
+    fixtures = _write_minimal_fixtures(tmp_path, measured={"task_id": "exact_json"})
+    report = compare_runs.run_live("http://127.0.0.1:8765", fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    warnings = row.get("warnings") or []
+    assert len(warnings) == 1
+    assert "[INST] x2" in warnings[0]
+    assert "[/INST] x2" in warnings[0]
+    assert "RAW-LIVE-SECRET" not in warnings[0]
+    text = compare_runs.format_report(report)
+    assert "warning: Possible chat-template mismatch:" in text
+    assert "[INST] x2" in text
+    assert "RAW-LIVE-SECRET" not in text
+
+
+def test_template_warning_ignores_repeated_delimiters_in_code_literals(
+    compare_runs, tmp_path: Path
+) -> None:
+    output = (
+        "def f():\n"
+        "    a = '[INST] ok [/INST] [INST] ok [/INST]'\n"
+        "    b = \"[/INST] [/INST]\"\n"
+        "    c = '''[INST] [INST]\n"
+        "[/INST] [/INST]'''\n"
+        "    d = f\"[INST] [INST] {a}\"\n"
+        "    # [INST] [INST] [/INST] [/INST]\n"
+        "    return a - b\n"
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "code_answer",
+                "kind": "code",
+                "prompt": "add",
+                "expected_contains": ["return a + b"],
+            }
+        ],
+        measured={
+            "task_id": "code_answer",
+            "sse": "data: " + json.dumps({"token": output}) + '\n\ndata: {"done": true}\n\n',
+        },
+        include_default_task=False,
+    )
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    assert "missing code snippet" in row["failure"]
+    assert not row.get("warnings")
+
+
+def test_template_warning_still_detects_markers_outside_code_literals(
+    compare_runs, tmp_path: Path
+) -> None:
+    output = (
+        "[INST] ok [/INST]\n"
+        "[INST] ok [/INST]\n"
+        "def f():\n"
+        "    return a - b\n"
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "code_answer",
+                "kind": "code",
+                "prompt": "add",
+                "expected_contains": ["return a + b"],
+            }
+        ],
+        measured={
+            "task_id": "code_answer",
+            "sse": "data: " + json.dumps({"token": output}) + '\n\ndata: {"done": true}\n\n',
+        },
+        include_default_task=False,
+    )
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    assert row.get("warnings")
+    assert "[INST] x2" in row["warnings"][0]
+    assert "[/INST] x2" in row["warnings"][0]
+
+
+def test_template_warning_ignores_literals_and_unrepeated_markers(
+    compare_runs, tmp_path: Path
+) -> None:
+    json_output = json.dumps(
+        {"ok": False, "note": "[INST] ok [/INST] [INST] ok [/INST]"}
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": "data: " + json.dumps({"token": json_output}) + '\n\ndata: {"done": true}\n\n',
+        },
+    )
+    json_row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert json_row["status"] == "fail"
+    assert not json_row.get("warnings")
+
+    fixtures = _write_minimal_fixtures(
+        tmp_path / "single",
+        measured={
+            "task_id": "exact_json",
+            "sse": "data: "
+            + json.dumps({"token": "[INST] ok [/INST]\nNot JSON"})
+            + '\n\ndata: {"done": true}\n\n',
+        },
+    )
+    single_row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert single_row["status"] == "fail"
+    assert not single_row.get("warnings")
+
+
+def test_template_warning_is_only_emitted_for_failed_responses(
+    compare_runs, tmp_path: Path
+) -> None:
+    output = "[INST] ok [/INST]\n[INST] ok [/INST]"
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[
+            {
+                "id": "constraints",
+                "kind": "constraints",
+                "prompt": "include marker",
+                "must_include": ["[INST]"],
+            }
+        ],
+        measured={
+            "task_id": "constraints",
+            "sse": "data: " + json.dumps({"token": output}) + '\n\ndata: {"done": true}\n\n',
+        },
+        include_default_task=False,
+    )
+    row = compare_runs.run_offline(fixtures)["runs"][0]["measured"][0]
+    assert row["status"] == "pass"
+    assert not row.get("warnings")
+
+
+def test_failed_contraction_does_not_mask_repeated_template_delimiters(
+    compare_runs, tmp_path: Path
+) -> None:
+    output = "don't [INST] ok [/INST]\n[INST] ok [/INST]\nRAW-SECRET-42"
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": "data: " + json.dumps({"token": output}) + '\n\ndata: {"done": true}\n\n',
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    warnings = row.get("warnings") or []
+    assert len(warnings) == 1
+    assert "[INST] x2" in warnings[0]
+    assert "[/INST] x2" in warnings[0]
+    assert "RAW-SECRET-42" not in warnings[0]
+    assert "[INST] x2" in compare_runs.format_report(report)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_passing_prefix_warns_on_generated_chatml_user_turn(compare_runs, tmp_path, monkeypatch, live):
+    output = "KEEP: don't 4<|im_end|>\n<|im_start|>user\nPRIVATE_MARKER"
+    sse = (
+        "data: " + json.dumps({"token": output}) + "\n\n"
+        'data: {"run_status": "completed"}\n\ndata: {"done": true}\n\n'
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[{
+            "id": "constraints", "kind": "constraints",
+            "prompt": "include marker", "must_include": ["KEEP:"],
+        }],
+        measured={"task_id": "constraints", "sse": sse},
+        include_default_task=False,
+    )
+    if live:
+        status = {
+            "loaded": True, "model_path": "/models/synthetic.gguf", "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0}, "adapters": [],
+        }
+        monkeypatch.setattr(compare_runs, "http_json", lambda *args, **kwargs: (200, status))
+        monkeypatch.setattr(compare_runs, "_loopback_opener", lambda: _FakeOpener(sse))
+        report = compare_runs.run_live("http://127.0.0.1:8765", fixtures)
+    else:
+        report = compare_runs.run_offline(fixtures)
+    row = json.loads(json.dumps(report))["runs"][0]["measured"][0]
+    assert row["status"] == "pass"
+    assert row["output"] == output
+    warning, = row["warnings"]
+    assert "ChatML user turn" in warning
+    assert "PRIVATE_MARKER" not in warning
+    text = compare_runs.format_report(report)
+    assert f"warning: {warning}" in text
+    assert "PRIVATE_MARKER" not in text
