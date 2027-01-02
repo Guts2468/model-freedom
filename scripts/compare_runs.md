@@ -2,7 +2,7 @@
 
 `scripts/compare_runs.py` scores fixed synthetic tasks for exact JSON, code answers, relevant-file retrieval, and retained constraints. It uses only the Python standard library.
 
-Default mode is offline: recorded SSE fixtures under `scripts/fixtures/compare_runs`. Live mode is opt-in and talks only to a loopback Model Freedom API with a model that is already loaded.
+Default mode is offline: recorded SSE fixtures under `backend/app/data/compare_runs`. Live mode is opt-in and talks only to a loopback Model Freedom API with a model that is already loaded.
 
 ## Safety
 
@@ -27,7 +27,7 @@ python scripts/compare_runs.py --json
 Use a different fixture directory:
 
 ```sh
-python scripts/compare_runs.py --fixtures scripts/fixtures/compare_runs --json
+python scripts/compare_runs.py --fixtures backend/app/data/compare_runs --json
 ```
 
 Opt-in loopback benchmark of an already loaded model (backend default `http://127.0.0.1:8765`):
@@ -46,7 +46,7 @@ Measured tasks record time to the first nonblank answer token in a complete SSE 
 
 Task schemas validate required fields per kind so malformed tasks cannot pass vacuously: `exact_json` requires `expected`, `code` requires a nonempty `expected_contains` list of nonempty strings, `retrieval` requires a nonempty `relevant_file` and nonempty `must_include` list (with optional `must_exclude`), and `constraints` requires a nonempty `must_include` list, a nonempty `must_start_with` string, or both.
 
-Code scoring collapses unquoted whitespace and discards Python comments entirely (including comments containing apostrophes) while preserving whitespace inside quoted string literals (including `#` characters inside string literals). Generated code is never executed. Each expected snippet and each constraint prefix or marker is checked independently.
+The packaged `code_answer` uses a bounded Python syntax tree to require a single undecorated `add(a, b)` function returning `a + b`. Fences, spacing and comments are allowed. Quoted snippets and additional statements fail. Generic code scoring collapses unquoted whitespace and discards Python comments entirely (including comments containing apostrophes) while preserving whitespace inside quoted string literals (including `#` characters inside string literals). Generated code is never executed. Each expected snippet and each constraint prefix or marker is checked independently.
 
 A successful stream must reach `done: true` without an error or malformed event. Live streams must also report `run_status: "completed"`, matching `backend/app/routers/inference.py`; partial, cancelled, failed, missing-terminal, and malformed streams fail even when their answer text would otherwise score correctly. Offline fixtures may omit `run_status`, but may not omit `done`.
 

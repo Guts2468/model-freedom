@@ -177,18 +177,24 @@ class VllmHttpProvider:
             if not line:
                 continue
             text = line.decode("utf-8") if isinstance(line, bytes) else str(line)
-            if not text.startswith("data: "):
+            if text.startswith("event:") and text[6:].strip() == "error":
+                raise RuntimeError("Inference stream reported an error")
+            if not text.startswith("data:"):
                 continue
-            data = text[6:].strip()
+            data = text[5:].strip()
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if chunk.get("error") is not None:
+                raise RuntimeError("Inference stream reported an error")
             choices = chunk.get("choices") or []
             if not choices:
                 continue
             content = (choices[0].get("delta") or {}).get("content")
             if content:
                 yield str(content)
+        else:
+            raise RuntimeError("Inference stream ended before [DONE]")
 
     def _wait_until_healthy(self, timeout_s: float = 120.0) -> None:
         deadline = time.time() + timeout_s

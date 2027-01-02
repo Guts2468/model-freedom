@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import time
+from collections import deque
+from threading import Lock
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, ConfigDict
 
 from app.evals import THRESHOLD as REFUSAL_THRESHOLD
-from app.evals import run_harness
+from app.evals import run_harness, dashboard
+from app.evals.compare_runs import CompareRunsError
 from app.inference import InferenceManager
 
 BUILD_ROOT = Path(__file__).resolve().parents[3]
 VERIFICATION_PATH = BUILD_ROOT / "VERIFICATION.md"
+
+
+class ComparisonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm_live: StrictBool
 
 
 class BenchRequest(BaseModel):
@@ -66,6 +74,48 @@ def create_evals_router() -> APIRouter:
             lease.release()
             raise
         return lease, status
+
+    history = deque(maxlen=20)
+    history_lock = Lock()
+    running = Lock()
+
+    @router.get("/comparisons")
+    def comparisons():
+        with history_lock:
+            runs = list(history)
+        return {"runs": runs + dashboard.examples()}
+
+    @router.post("/comparisons")
+    def compare(payload: ComparisonRequest, request: Request):
+        if not payload.confirm_live:
+            raise HTTPException(422, "Explicit live confirmation required")
+        if not running.acquire(blocking=False):
+            raise HTTPException(409, "Comparison already running")
+        try:
+            active = manager(request)
+            lease, status = acquire(active)
+            try:
+                if status.get("backend") == "llama_cpp_inprocess":
+                    raise HTTPException(409, "Use llama-server for comparisons. In-process chats share model state.")
+                if status.get("model_file_changed"):
+                    raise HTTPException(409, "Reload the changed model before comparing")
+                result = dashboard.run_comparison(active, lease, status)
+                if active.status().get("model_file_changed"):
+                    raise HTTPException(409, "Model file changed during comparison")
+            finally:
+                if lease is not None:
+                    lease.release()
+            with history_lock:
+                history.appendleft(result)
+            return result
+        except CompareRunsError:
+            raise HTTPException(409, "Unsupported comparison configuration") from None
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, "Comparison failed during inference") from None
+        finally:
+            running.release()
 
     def collect(
         active: InferenceManager,

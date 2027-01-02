@@ -388,6 +388,51 @@ def run_checks(app_url):
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        bench = browser.new_page()
+        posts = []
+        pending = []
+        bench_status = dict(INFERENCE, loaded=True, model_path=MODEL["path"])
+        sample = dict(id="fixture", mode="fixture", model="Offline example", adapters=[],
+                      measured=[dict(task_id="json", status="pass", ttft_s=0.123),
+                                dict(task_id="retrieval", status="skipped")])
+
+        def comparisons(route):
+            if route.request.method == "GET":
+                return route.fulfill(json={"runs": [sample, dict(sample, id="second", model="Second fixture")]})
+            posts.append(route.request.post_data_json)
+            if len(posts) == 1:
+                return route.fulfill(status=409, json={"detail": "Comparison already running"})
+            pending.append(route)
+
+        bench.route("**/api/evals/comparisons", comparisons)
+        bench.route("**/api/inference/status", lambda route: route.fulfill(
+            json=bench_status))
+        bench.goto(app_url, wait_until="networkidle")
+        bench.locator(".nav-item").filter(has_text="Bench").click()
+        bench.locator(".bench-run-option input").first.check(timeout=5000)
+        button = bench.locator(".bench-live-button")
+        report("benchmark requires opt-in", not posts and button.is_disabled(), str(posts))
+        card = bench.locator(".bench-comparison-card")
+        report("benchmark excludes skips and renders missing rates",
+               all(x in card.inner_text() for x in ["100.0%", "0.123", "—"]), card.inner_text())
+        bench.locator(".bench-confirm-label input").check()
+        button.click()
+        bench.locator(".bench-error").wait_for(timeout=4000)
+        button.click()
+        bench.locator(".bench-run-option input").first.uncheck()
+        bench.locator(".bench-run-option input").nth(1).check()
+        pending.pop().fulfill(json=dict(sample, id="new", mode="live", model="Synthetic live"))
+        card.nth(1).wait_for(timeout=4000)
+        report("benchmark retains latest selection", "Second fixture" in card.nth(1).inner_text(), "pending run")
+        bench_status.update(loaded=False, model_path=None)
+        bench.get_by_text("Load a local model to enable live benchmarks.", exact=False).wait_for(timeout=10000)
+        report("unload preserves comparison", card.count() == 2 and button.is_disabled(), "offline")
+        report("benchmark retries explicitly and clears consent",
+               posts == [{"confirm_live": True}] * 2 and button.is_disabled(), str(posts))
+        bench.set_viewport_size({"width": 480, "height": 800})
+        report("benchmark cards stack on narrow screens",
+               card.nth(1).bounding_box()["y"] > card.first.bounding_box()["y"], "480px")
+        bench.close()
         page = browser.new_page(viewport={"width": 1280, "height": 800})
         page.clock.install()
         memory_requests = []

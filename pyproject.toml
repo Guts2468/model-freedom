@@ -33,3 +33,6 @@ packages = [
     "app.evals",
     "desktop",
 ]
+
+[tool.setuptools.package-data]
+app = ["data/compare_runs/*.json", "data/compare_runs/runs/*.json"]

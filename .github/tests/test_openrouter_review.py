@@ -381,6 +381,377 @@ class EvidenceTests(ReviewModuleTestCase):
         self.assertIn("introduced or worsened", messages[0]["content"])
         self.assertIn("CI: success", messages[1]["content"])
 
+    def test_generated_bundles_excluded_from_inputs_with_path_summary(self):
+        m = self.require_module()
+        js_path = "frontend/dist/assets/index-abc123.js"
+        css_path = "frontend/dist/assets/index-def456.css"
+        unchanged_bundle = "frontend/dist/assets/index-zzz999.js"
+        records = [
+            file_record(
+                js_path,
+                "@@ -1 +1 @@\n-old_bundle\n+FAKE_BUNDLE_JS_CANARY",
+            ),
+            file_record(
+                css_path,
+                "@@ -1 +1 @@\n-old_css\n+FAKE_BUNDLE_CSS_CANARY",
+            ),
+            file_record(
+                "frontend/src/app.ts",
+                "@@ -1 +1 @@\n-old_app\n+new_app",
+            ),
+            file_record(
+                "backend/app/foo.py",
+                "@@ -1 +1 @@\n-old_value\n+new_helper",
+            ),
+        ]
+        calls = []
+        mapping = {
+            ("frontend/src/app.ts", BASE): content("old_app", BASE),
+            ("frontend/src/app.ts", HEAD): content("new_app", HEAD),
+            ("backend/app/foo.py", BASE): content("old_value", BASE),
+            ("backend/app/foo.py", HEAD): content("new_helper", HEAD),
+        }
+        tree = {
+            HEAD: {
+                "truncated": False,
+                "entries": [
+                    {
+                        "path": unchanged_bundle,
+                        "mode": "100644",
+                        "content": "new_helper FAKE_UNCHANGED_BUNDLE_CANARY",
+                    },
+                    {
+                        "path": "backend/app/bar.py",
+                        "mode": "100644",
+                        "content": "from app.foo import new_helper",
+                    },
+                ],
+            }
+        }
+        bundle = m.build_evidence(
+            pr_metadata(4),
+            records,
+            self.provider(mapping, calls),
+            self.tree_provider(tree),
+        )
+        messages = m.build_prompt(bundle, "CI: success FAKE_CI_CANARY")
+        outbound = bundle.prompt_text + json.dumps(messages)
+        for canary in (
+            "FAKE_BUNDLE_JS_CANARY",
+            "FAKE_BUNDLE_CSS_CANARY",
+            "FAKE_UNCHANGED_BUNDLE_CANARY",
+        ):
+            self.assertNotIn(canary, outbound)
+        self.assertIn("EXCLUDED GENERATED BUNDLE PATH SUMMARY", bundle.prompt_text)
+        self.assertIn(js_path, bundle.prompt_text)
+        self.assertIn(css_path, bundle.prompt_text)
+        self.assertIn("new_helper", bundle.prompt_text)
+        self.assertIn("integration caller:backend/app/bar.py", bundle.prompt_text)
+        self.assertIn("CI: success FAKE_CI_CANARY", messages[1]["content"])
+        self.assertTrue(bundle.complete, bundle.limitations)
+        self.assertNotIn((js_path, BASE), calls)
+        self.assertNotIn((js_path, HEAD), calls)
+        self.assertNotIn((css_path, BASE), calls)
+        self.assertNotIn((css_path, HEAD), calls)
+        self.assertFalse(
+            any(
+                item.old_path == js_path or item.new_path == js_path
+                for item in bundle.diff_index.files.values()
+            )
+        )
+        self.assertFalse(
+            any(path == js_path for _, path, _ in bundle.source_index.lines)
+        )
+
+    def test_generated_bundles_with_unrelated_edits_remain_incomplete(self):
+        m = self.require_module()
+        bundle_path = "frontend/dist/assets/index-abc123.js"
+        for unrelated in ("README.md", "backend/app/foo.py", "frontend/scripts/verify-mounted.py"):
+            with self.subTest(unrelated=unrelated):
+                records = [
+                    file_record(
+                        bundle_path,
+                        "@@ -1 +1 @@\n-old_bundle\n+FAKE_UNRELATED_BUNDLE_CANARY",
+                    ),
+                    file_record(
+                        unrelated,
+                        "@@ -1 +1 @@\n-old_unrelated\n+new_unrelated",
+                    ),
+                ]
+                mapping = {
+                    (unrelated, BASE): content("old_unrelated", BASE),
+                    (unrelated, HEAD): content("new_unrelated", HEAD),
+                }
+                bundle = m.build_evidence(
+                    pr_metadata(2),
+                    records,
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertFalse(bundle.complete)
+                self.assertIn("generated_bundle_only_change", bundle.limitations)
+                self.assertNotIn("FAKE_UNRELATED_BUNDLE_CANARY", bundle.prompt_text)
+                self.assertIn("new_unrelated", bundle.prompt_text)
+
+    def test_generated_bundles_require_relevant_frontend_source_or_build_change(self):
+        m = self.require_module()
+        bundle_path = "frontend/dist/assets/index-abc123.js"
+        for relevant in (
+            "frontend/src/main.ts",
+            "frontend/package.json",
+            "frontend/vite.config.ts",
+        ):
+            with self.subTest(relevant=relevant):
+                records = [
+                    file_record(
+                        bundle_path,
+                        "@@ -1 +1 @@\n-old_bundle\n+FAKE_RELEVANT_BUNDLE_CANARY",
+                    ),
+                    file_record(
+                        relevant,
+                        "@@ -1 +1 @@\n-old_frontend\n+new_frontend",
+                    ),
+                ]
+                mapping = {
+                    (relevant, BASE): content("old_frontend", BASE),
+                    (relevant, HEAD): content("new_frontend", HEAD),
+                }
+                bundle = m.build_evidence(
+                    pr_metadata(2),
+                    records,
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertTrue(bundle.complete, bundle.limitations)
+                self.assertNotIn("generated_bundle_only_change", bundle.limitations)
+                self.assertNotIn("FAKE_RELEVANT_BUNDLE_CANARY", bundle.prompt_text)
+
+    def test_generated_source_boundary_renames_preserve_only_source_citations(self):
+        m = self.require_module()
+        source = "frontend/src/feature.ts"
+        old_bundle = "frontend/dist/assets/index-old111.js"
+        new_bundle = "frontend/dist/assets/index-new222.js"
+
+        def payload(path, side, evidence):
+            return {
+                "summary": "Boundary rename finding.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "title": "Regression in renamed source",
+                        "location": {"path": path, "side": side, "line": 1},
+                        "evidence": evidence,
+                        "recommendation": "Fix the source-side regression.",
+                    }
+                ],
+                "model_verdict": "needs_human_review",
+                "remaining_risks": [],
+            }
+
+        cases = [
+            (
+                source,
+                new_bundle,
+                "@@ -1 +1 @@\n-source_old = 1\n+FAKE_BOUNDARY_GENERATED_HEAD",
+                {(source, BASE): content("source_old = 1", BASE)},
+                "LEFT",
+                "-source_old = 1",
+                "The PR introduced a regression in source_old.",
+                new_bundle,
+                "RIGHT",
+            ),
+            (
+                old_bundle,
+                source,
+                "@@ -1 +1 @@\n-FAKE_BOUNDARY_GENERATED_BASE = 1\n+source_new = 1",
+                {(source, HEAD): content("source_new = 1", HEAD)},
+                "RIGHT",
+                "+source_new = 1",
+                "The PR introduced a regression in source_new.",
+                old_bundle,
+                "LEFT",
+            ),
+        ]
+        for (
+            old_path,
+            new_path,
+            patch,
+            mapping,
+            side,
+            source_patch_line,
+            evidence,
+            generated_path,
+            generated_side,
+        ) in cases:
+            with self.subTest(old=old_path, new=new_path):
+                bundle = m.build_evidence(
+                    pr_metadata(1),
+                    [
+                        file_record(
+                            new_path,
+                            patch.replace("@@ -1 +1 @@", "@@ -1 +1 @@ FAKE_GENERATED_HEADER"),
+                            status="renamed",
+                            previous_filename=old_path,
+                        )
+                    ],
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertFalse(bundle.complete)
+                self.assertTrue(
+                    any(
+                        item.startswith("generated_bundle_rename_unverified:")
+                        for item in bundle.limitations
+                    )
+                )
+                self.assertNotIn("FAKE_GENERATED_HEADER", bundle.prompt_text)
+                self.assertIn(source_patch_line, bundle.prompt_text)
+                self.assertNotIn("FAKE_BOUNDARY_GENERATED_HEAD", bundle.prompt_text)
+                self.assertNotIn("FAKE_BOUNDARY_GENERATED_BASE", bundle.prompt_text)
+                review = m.validate_review(
+                    payload(source, side, evidence),
+                    bundle.diff_index,
+                    bundle.source_index,
+                )
+                self.assertEqual(review.findings[0].location.path, source)
+                with self.assertRaises(m.ReviewValidationError):
+                    m.validate_review(
+                        payload(generated_path, generated_side, evidence),
+                        bundle.diff_index,
+                        bundle.source_index,
+                    )
+
+    def test_dist_only_generated_bundle_change_is_not_clean(self):
+        m = self.require_module()
+        path = "frontend/dist/assets/index-abc123.js"
+        record = file_record(
+            path,
+            "@@ -1 +1 @@\n-old_bundle\n+FAKE_DIST_ONLY_CANARY",
+        )
+        bundle = m.build_evidence(
+            pr_metadata(1),
+            [record],
+            self.provider({}),
+            self.tree_provider({}),
+        )
+        self.assertFalse(bundle.complete)
+        self.assertIn("generated_bundle_only_change", bundle.limitations)
+        self.assertIn(path, bundle.prompt_text)
+        self.assertNotIn("FAKE_DIST_ONLY_CANARY", bundle.prompt_text)
+        clean = m.Review("clean", [], "no_blockers", [])
+        ci = m.CiEvidence("success", "ok", "fp", True)
+        self.assertEqual(
+            m.determine_verdict(clean, ci, bundle.complete).status,
+            "NEEDS HUMAN REVIEW",
+        )
+
+    def test_dist_index_does_not_make_bundle_review_complete(self):
+        m = self.require_module()
+        index = "frontend/dist/index.html"
+        bundle = m.build_evidence(
+            pr_metadata(2),
+            [file_record(path, "@@ -1 +1 @@\n-old\n+new") for path in
+             (index, "frontend/dist/assets/index-abc123.js")],
+            self.provider({(index, BASE): content("old", BASE), (index, HEAD): content("new", HEAD)}),
+            self.tree_provider({HEAD: {"truncated": False, "entries": []}}),
+        )
+        self.assertIn("HEAD CONTENT " + index, bundle.prompt_text)
+        self.assertIn("generated_bundle_only_change", bundle.limitations)
+        self.assertFalse(bundle.complete)
+
+    def test_generated_bundle_renames_are_handled_carefully(self):
+        m = self.require_module()
+        old_bundle = "frontend/dist/assets/index-old111.js"
+        new_bundle = "frontend/dist/assets/index-new222.js"
+        source = "backend/app/foo.py"
+
+        same = m.build_evidence(
+            pr_metadata(1),
+            [
+                file_record(
+                    new_bundle,
+                    "@@ -1 +1 @@\n-old\n+FAKE_SAME_RENAME_CANARY",
+                    status="renamed",
+                    previous_filename=old_bundle,
+                )
+            ],
+            self.provider({}),
+            self.tree_provider({}),
+        )
+        self.assertIn(old_bundle, same.prompt_text)
+        self.assertIn(new_bundle, same.prompt_text)
+        self.assertNotIn("FAKE_SAME_RENAME_CANARY", same.prompt_text)
+        self.assertFalse(same.complete)
+        self.assertIn("generated_bundle_only_change", same.limitations)
+
+        source_to_bundle = m.build_evidence(
+            pr_metadata(1),
+            [
+                file_record(
+                    new_bundle,
+                    "@@ -1 +1 @@\n-FAKE_SOURCE_BASE_CANARY\n+FAKE_BUNDLE_HEAD_CANARY",
+                    status="renamed",
+                    previous_filename=source,
+                )
+            ],
+            self.provider({(source, BASE): content("FAKE_SOURCE_BASE_CANARY", BASE)}),
+            self.tree_provider({}),
+        )
+        self.assertIn("FAKE_SOURCE_BASE_CANARY", source_to_bundle.prompt_text)
+        self.assertNotIn("FAKE_BUNDLE_HEAD_CANARY", source_to_bundle.prompt_text)
+        self.assertFalse(source_to_bundle.complete)
+        self.assertTrue(
+            any(
+                item.startswith("generated_bundle_rename_unverified:")
+                for item in source_to_bundle.limitations
+            )
+        )
+
+        bundle_to_source = m.build_evidence(
+            pr_metadata(1),
+            [
+                file_record(
+                    source,
+                    "@@ -1 +1 @@\n-FAKE_BUNDLE_BASE_CANARY\n+FAKE_SOURCE_HEAD_CANARY",
+                    status="renamed",
+                    previous_filename=old_bundle,
+                )
+            ],
+            self.provider({(source, HEAD): content("FAKE_SOURCE_HEAD_CANARY", HEAD)}),
+            self.tree_provider({}),
+        )
+        self.assertIn("FAKE_SOURCE_HEAD_CANARY", bundle_to_source.prompt_text)
+        self.assertNotIn("FAKE_BUNDLE_BASE_CANARY", bundle_to_source.prompt_text)
+        self.assertFalse(bundle_to_source.complete)
+        self.assertTrue(
+            any(
+                item.startswith("generated_bundle_rename_unverified:")
+                for item in bundle_to_source.limitations
+            )
+        )
+
+        unverified = m.build_evidence(
+            pr_metadata(1),
+            [
+                file_record(
+                    new_bundle,
+                    "@@ -1 +1 @@\n-old\n+FAKE_UNVERIFIED_CANARY",
+                    status="renamed",
+                )
+            ],
+            self.provider({}),
+            self.tree_provider({}),
+        )
+        self.assertNotIn("FAKE_UNVERIFIED_CANARY", unverified.prompt_text)
+        self.assertIn(new_bundle, unverified.prompt_text)
+        self.assertFalse(unverified.complete)
+        self.assertTrue(
+            any(
+                item.startswith("generated_bundle_exclusion_unverified:")
+                for item in unverified.limitations
+            )
+        )
+
 
 class FakeTransport:
     def __init__(self, handler):
@@ -982,6 +1353,88 @@ class OrchestrationTests(ReviewModuleTestCase):
             sum(len(message["content"]) for message in retry), m.MAX_CONTEXT_CHARS
         )
         self.assertIn("output_token_limit", log.getvalue())
+
+    def test_truncation_retry_uses_compact_schema_and_preserves_evidence(self):
+        m = self.require_module()
+        self.assertEqual(m.PROMPT_VERSION, "5")
+        bundle = self.bundle(m)
+        messages = m.build_prompt(bundle, "CI: success")
+        valid = json.dumps(self.payload())
+
+        def response(finish_reason):
+            return m.HttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {"content": valid},
+                                "finish_reason": finish_reason,
+                            }
+                        ]
+                    }
+                ).encode(),
+            )
+
+        transport = Mock(side_effect=[response("length"), response("stop")])
+        provider = m.OpenRouterClient("fake-key", transport=transport)
+        with contextlib.redirect_stderr(io.StringIO()):
+            review, inferred = m.resolve_review(
+                m.PublishAction("infer"),
+                provider,
+                messages,
+                bundle.diff_index,
+                bundle.source_index,
+            )
+        self.assertTrue(inferred)
+        self.assertEqual(review.summary, self.payload()["summary"])
+        self.assertEqual(transport.call_count, 2)
+        first = json.loads(transport.call_args_list[0].args[0].body)
+        second = json.loads(transport.call_args_list[1].args[0].body)
+        self.assertEqual(
+            first["response_format"]["json_schema"]["schema"], m.REVIEW_SCHEMA
+        )
+        compact = second["response_format"]["json_schema"]["schema"]
+        self.assertEqual(compact, m.COMPACT_REVIEW_SCHEMA)
+        self.assertNotEqual(compact, m.REVIEW_SCHEMA)
+        self.assertEqual(compact["properties"]["findings"]["maxItems"], 2)
+        self.assertEqual(compact["properties"]["summary"]["maxLength"], 240)
+        self.assertEqual(
+            compact["properties"]["findings"]["items"]["properties"]["evidence"][
+                "maxLength"
+            ],
+            200,
+        )
+        self.assertEqual(compact["properties"]["remaining_risks"]["maxItems"], 2)
+        self.assertEqual(
+            compact["properties"]["remaining_risks"]["items"]["maxLength"], 160
+        )
+        self.assertTrue(second["response_format"]["json_schema"]["strict"])
+        self.assertEqual(second["provider"], {"require_parameters": True})
+        self.assertEqual(second["model"], m.OPENROUTER_MODEL)
+        self.assertEqual(second["max_tokens"], 8_000)
+        self.assertEqual(second["messages"][1:], first["messages"][1:])
+        self.assertIn(
+            m.TRUNCATION_RETRY_GUIDANCE, second["messages"][0]["content"]
+        )
+
+        mock_provider = Mock()
+        mock_provider.review.side_effect = [
+            m.ModelResponse(valid, truncated=True),
+            m.ModelResponse(valid),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            m.resolve_review(
+                m.PublishAction("infer"),
+                mock_provider,
+                messages,
+                bundle.diff_index,
+                bundle.source_index,
+            )
+        self.assertEqual(
+            mock_provider.review.call_args.kwargs.get("schema"),
+            m.COMPACT_REVIEW_SCHEMA,
+        )
 
     def test_truncation_retry_is_bounded_at_prompt_ceiling(self):
         m = self.require_module()

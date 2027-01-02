@@ -581,12 +581,16 @@ class LlamaServerProvider:
             if not line:
                 continue
             text = line.decode("utf-8") if isinstance(line, bytes) else str(line)
-            if not text.startswith("data: "):
+            if text.startswith("event:") and text[6:].strip() == "error":
+                raise RuntimeError("Inference stream reported an error")
+            if not text.startswith("data:"):
                 continue
-            data = text[6:].strip()
+            data = text[5:].strip()
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if chunk.get("error") is not None:
+                raise RuntimeError("Inference stream reported an error")
             # llama-server may send timing data after the last text delta.
             if isinstance(chunk.get("timings"), dict):
                 timings = chunk["timings"]
@@ -600,6 +604,8 @@ class LlamaServerProvider:
             content = delta.get("content")
             if content:
                 yield ("content", str(content))
+        else:
+            raise RuntimeError("Inference stream ended before [DONE]")
         return timings
 
     def _tokens_from_sse(self, lines: Any) -> Iterator[str]:

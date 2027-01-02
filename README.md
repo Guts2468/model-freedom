@@ -208,6 +208,8 @@ Result: 339 passed.
 - Optional backend: vLLM HTTP, disabled until Settings enables `vllm_opt_in`. Quantized weights are required on 16 GB VRAM.
 - Browse to heretic/abliterated GGUF files with the native picker or directory browser; local uncensored files may not appear in dropdowns.
 - Adapter inventory: `POST/GET/DELETE /api/adapters`. PEFT conversion always requires a local `--base` config directory.
+- **Bench → Benchmark comparisons** shows two recorded synthetic examples and up to 20 live runs held in memory until backend restart. Select two runs to compare scores and per-task timings. Missing rates appear as a dash. The examples include retrieval, so compare scores on shared tasks when reviewing live results.
+- `GET /api/evals/comparisons` reads history. Opt in and click **Run live benchmark** (`POST /api/evals/comparisons` with `{"confirm_live":true}`) to use the loaded provider for one excluded warmup and three scored tasks, capped at 256 tokens each. Retrieval is skipped. In-process llama.cpp comparisons are disabled because concurrent chats share model state. Empty answers count as failures. Interrupted streams discard the run. This bypasses chats, tools and hooks. Only measurements and configuration labels enter history. The [standalone CLI](scripts/compare_runs.md) uses the chat API in live mode.
 - Evals: `POST /api/evals/bench`, `GET /api/evals/refusals` (100 benign prompts, gate <15 refusals), `POST /api/evals/export`.
 - Training notes: see `UNSLOTH.md`.
 
