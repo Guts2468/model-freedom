@@ -396,12 +396,18 @@ class EvidenceTests(ReviewModuleTestCase):
                 "@@ -1 +1 @@\n-old_css\n+FAKE_BUNDLE_CSS_CANARY",
             ),
             file_record(
+                "frontend/src/app.ts",
+                "@@ -1 +1 @@\n-old_app\n+new_app",
+            ),
+            file_record(
                 "backend/app/foo.py",
                 "@@ -1 +1 @@\n-old_value\n+new_helper",
             ),
         ]
         calls = []
         mapping = {
+            ("frontend/src/app.ts", BASE): content("old_app", BASE),
+            ("frontend/src/app.ts", HEAD): content("new_app", HEAD),
             ("backend/app/foo.py", BASE): content("old_value", BASE),
             ("backend/app/foo.py", HEAD): content("new_helper", HEAD),
         }
@@ -423,7 +429,7 @@ class EvidenceTests(ReviewModuleTestCase):
             }
         }
         bundle = m.build_evidence(
-            pr_metadata(3),
+            pr_metadata(4),
             records,
             self.provider(mapping, calls),
             self.tree_provider(tree),
@@ -456,6 +462,164 @@ class EvidenceTests(ReviewModuleTestCase):
         self.assertFalse(
             any(path == js_path for _, path, _ in bundle.source_index.lines)
         )
+
+    def test_generated_bundles_with_unrelated_edits_remain_incomplete(self):
+        m = self.require_module()
+        bundle_path = "frontend/dist/assets/index-abc123.js"
+        for unrelated in ("README.md", "backend/app/foo.py", "frontend/scripts/verify-mounted.py"):
+            with self.subTest(unrelated=unrelated):
+                records = [
+                    file_record(
+                        bundle_path,
+                        "@@ -1 +1 @@\n-old_bundle\n+FAKE_UNRELATED_BUNDLE_CANARY",
+                    ),
+                    file_record(
+                        unrelated,
+                        "@@ -1 +1 @@\n-old_unrelated\n+new_unrelated",
+                    ),
+                ]
+                mapping = {
+                    (unrelated, BASE): content("old_unrelated", BASE),
+                    (unrelated, HEAD): content("new_unrelated", HEAD),
+                }
+                bundle = m.build_evidence(
+                    pr_metadata(2),
+                    records,
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertFalse(bundle.complete)
+                self.assertIn("generated_bundle_only_change", bundle.limitations)
+                self.assertNotIn("FAKE_UNRELATED_BUNDLE_CANARY", bundle.prompt_text)
+                self.assertIn("new_unrelated", bundle.prompt_text)
+
+    def test_generated_bundles_require_relevant_frontend_source_or_build_change(self):
+        m = self.require_module()
+        bundle_path = "frontend/dist/assets/index-abc123.js"
+        for relevant in (
+            "frontend/src/main.ts",
+            "frontend/package.json",
+            "frontend/vite.config.ts",
+        ):
+            with self.subTest(relevant=relevant):
+                records = [
+                    file_record(
+                        bundle_path,
+                        "@@ -1 +1 @@\n-old_bundle\n+FAKE_RELEVANT_BUNDLE_CANARY",
+                    ),
+                    file_record(
+                        relevant,
+                        "@@ -1 +1 @@\n-old_frontend\n+new_frontend",
+                    ),
+                ]
+                mapping = {
+                    (relevant, BASE): content("old_frontend", BASE),
+                    (relevant, HEAD): content("new_frontend", HEAD),
+                }
+                bundle = m.build_evidence(
+                    pr_metadata(2),
+                    records,
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertTrue(bundle.complete, bundle.limitations)
+                self.assertNotIn("generated_bundle_only_change", bundle.limitations)
+                self.assertNotIn("FAKE_RELEVANT_BUNDLE_CANARY", bundle.prompt_text)
+
+    def test_generated_source_boundary_renames_preserve_only_source_citations(self):
+        m = self.require_module()
+        source = "frontend/src/feature.ts"
+        old_bundle = "frontend/dist/assets/index-old111.js"
+        new_bundle = "frontend/dist/assets/index-new222.js"
+
+        def payload(path, side, evidence):
+            return {
+                "summary": "Boundary rename finding.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "title": "Regression in renamed source",
+                        "location": {"path": path, "side": side, "line": 1},
+                        "evidence": evidence,
+                        "recommendation": "Fix the source-side regression.",
+                    }
+                ],
+                "model_verdict": "needs_human_review",
+                "remaining_risks": [],
+            }
+
+        cases = [
+            (
+                source,
+                new_bundle,
+                "@@ -1 +1 @@\n-source_old = 1\n+FAKE_BOUNDARY_GENERATED_HEAD",
+                {(source, BASE): content("source_old = 1", BASE)},
+                "LEFT",
+                "-source_old = 1",
+                "The PR introduced a regression in source_old.",
+                new_bundle,
+                "RIGHT",
+            ),
+            (
+                old_bundle,
+                source,
+                "@@ -1 +1 @@\n-FAKE_BOUNDARY_GENERATED_BASE = 1\n+source_new = 1",
+                {(source, HEAD): content("source_new = 1", HEAD)},
+                "RIGHT",
+                "+source_new = 1",
+                "The PR introduced a regression in source_new.",
+                old_bundle,
+                "LEFT",
+            ),
+        ]
+        for (
+            old_path,
+            new_path,
+            patch,
+            mapping,
+            side,
+            source_patch_line,
+            evidence,
+            generated_path,
+            generated_side,
+        ) in cases:
+            with self.subTest(old=old_path, new=new_path):
+                bundle = m.build_evidence(
+                    pr_metadata(1),
+                    [
+                        file_record(
+                            new_path,
+                            patch.replace("@@ -1 +1 @@", "@@ -1 +1 @@ FAKE_GENERATED_HEADER"),
+                            status="renamed",
+                            previous_filename=old_path,
+                        )
+                    ],
+                    self.provider(mapping),
+                    self.tree_provider({}),
+                )
+                self.assertFalse(bundle.complete)
+                self.assertTrue(
+                    any(
+                        item.startswith("generated_bundle_rename_unverified:")
+                        for item in bundle.limitations
+                    )
+                )
+                self.assertNotIn("FAKE_GENERATED_HEADER", bundle.prompt_text)
+                self.assertIn(source_patch_line, bundle.prompt_text)
+                self.assertNotIn("FAKE_BOUNDARY_GENERATED_HEAD", bundle.prompt_text)
+                self.assertNotIn("FAKE_BOUNDARY_GENERATED_BASE", bundle.prompt_text)
+                review = m.validate_review(
+                    payload(source, side, evidence),
+                    bundle.diff_index,
+                    bundle.source_index,
+                )
+                self.assertEqual(review.findings[0].location.path, source)
+                with self.assertRaises(m.ReviewValidationError):
+                    m.validate_review(
+                        payload(generated_path, generated_side, evidence),
+                        bundle.diff_index,
+                        bundle.source_index,
+                    )
 
     def test_dist_only_generated_bundle_change_is_not_clean(self):
         m = self.require_module()

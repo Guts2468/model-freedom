@@ -103,3 +103,51 @@ def test_busy_and_failure_cleanup(client, monkeypatch):
     assert not provider.pins and len(client.get(URL).json()["runs"]) == 2
     monkeypatch.setattr(provider, "stream_deltas", original)
     assert client.post(URL, json=CONFIRM).status_code == 200
+
+
+def test_inprocess_rejected_even_without_adapters(client):
+    provider = client.app.state.inference
+    provider.state.update(backend="llama_cpp_inprocess", adapters=[])
+    assert client.post(URL, json=CONFIRM).status_code == 409
+    assert not provider.pins and not provider.calls
+
+
+def test_empty_completion_counts_as_failure_even_after_empty_warmup(client, monkeypatch):
+    provider = client.app.state.inference
+    original = provider.stream_deltas
+
+    def reasoning_only(*args, **kwargs):
+        for kind, text in original(*args, **kwargs):
+            if kind == "reasoning" or len(provider.calls) > 2:
+                yield kind, text
+
+    monkeypatch.setattr(provider, "stream_deltas", reasoning_only)
+    result = client.post(URL, json=CONFIRM)
+    assert result.status_code == 200
+    rows = result.json()["measured"]
+    assert rows[0]["status"] == "fail" and rows[0]["ttft_s"] is None
+    assert rows[-1]["status"] == "pass"
+    assert client.get(URL).json()["runs"][0] == result.json()
+
+
+@pytest.mark.parametrize("terminal", [[], ['data:{"error":"private"}', 'data: [DONE]'], ['event: error']])
+@pytest.mark.parametrize("backend", ["llama_server", "vllm_http"])
+def test_provider_error_discards_partial_output(client, monkeypatch, terminal, backend):
+    from app.providers.llama_server import LlamaServerProvider
+    from app.providers.vllm_http import VllmHttpProvider
+
+    provider = client.app.state.inference
+    provider.state.update(backend=backend, adapters=[])
+    lines = ['data: {"choices":[{"delta":{"content":"partial"}}]}', *terminal]
+
+    def partial(*args, **kwargs):
+        if backend == "llama_server":
+            yield from LlamaServerProvider._deltas_from_sse(None, lines)
+        else:
+            for token in VllmHttpProvider._tokens_from_sse(None, lines):
+                yield "content", token
+
+    monkeypatch.setattr(provider, "stream_deltas", partial)
+    result = client.post(URL, json=CONFIRM)
+    assert result.status_code == 502 and "private" not in result.text
+    assert not provider.pins and len(client.get(URL).json()["runs"]) == 2

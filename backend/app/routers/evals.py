@@ -95,6 +95,8 @@ def create_evals_router() -> APIRouter:
             active = manager(request)
             lease, status = acquire(active)
             try:
+                if status.get("backend") == "llama_cpp_inprocess":
+                    raise HTTPException(409, "Use llama-server for comparisons. In-process chats share model state.")
                 if status.get("model_file_changed"):
                     raise HTTPException(409, "Reload the changed model before comparing")
                 result = dashboard.run_comparison(active, lease, status)

@@ -59,6 +59,11 @@ CONTRACT_BASENAMES = {
 GENERATED_BUNDLE_RE = re.compile(
     r"^frontend/dist/assets/index-[A-Za-z0-9_-]+\.(?:js|css)$"
 )
+FRONTEND_BUILD_FILE_RE = re.compile(
+    r"(?:package(?:-lock)?\.json|index\.html|"
+    r"(?:vite|postcss|tailwind|babel)\.config\.[cm]?[jt]s|"
+    r"tsconfig(?:\.[A-Za-z0-9_-]+)?\.json)"
+)
 SENSITIVE_PATH_RE = re.compile(
     r"(?:^|/)\.env(?:\.|$)|\.(?:pem|key|p12|pfx|jks|keystore|kdbx)$|"
     r"(?:^|/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.config/gcloud)(?:/|$)|"
@@ -297,6 +302,46 @@ def _parse_hunks(patch: str) -> tuple[DiffHunk, ...]:
     return tuple(hunks)
 
 
+def _source_side_hunks(
+    hunks: Iterable[DiffHunk], side: str
+) -> tuple[DiffHunk, ...]:
+    filtered: list[DiffHunk] = []
+    for hunk in hunks:
+        lines = tuple(
+            line
+            for line in hunk.lines
+            if (line.old_line if side == "LEFT" else line.new_line) is not None
+        )
+        if lines:
+            filtered.append(
+                DiffHunk(
+                    f"@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@",
+                    hunk.old_start,
+                    hunk.old_count,
+                    hunk.new_start,
+                    hunk.new_count,
+                    lines,
+                )
+            )
+    return tuple(filtered)
+
+
+def _render_source_patch(hunks: Iterable[DiffHunk]) -> str:
+    lines: list[str] = []
+    for hunk in hunks:
+        lines.append(hunk.header)
+        for diff_line in hunk.lines:
+            prefix = (
+                "+"
+                if diff_line.kind == "add"
+                else "-"
+                if diff_line.kind == "remove"
+                else " "
+            )
+            lines.append(prefix + diff_line.text)
+    return "\n".join(lines)
+
+
 def _module_variants(path: str) -> set[str]:
     no_suffix = re.sub(r"\.[A-Za-z0-9]+$", "", path)
     variants = {no_suffix, no_suffix.replace("/", ".")}
@@ -310,6 +355,18 @@ def _module_variants(path: str) -> set[str]:
 
 def _is_generated_bundle_path(value: Any) -> bool:
     return isinstance(value, str) and bool(GENERATED_BUNDLE_RE.fullmatch(value))
+
+
+def _is_relevant_frontend_change(value: Any) -> bool:
+    if not isinstance(value, str) or _is_generated_bundle_path(value):
+        return False
+    normalized = value.replace("\\", "/")
+    if not normalized.startswith("frontend/"):
+        return False
+    relative = normalized[len("frontend/") :]
+    if relative.startswith(("src/", "public/")):
+        return True
+    return "/" not in relative and bool(FRONTEND_BUILD_FILE_RE.fullmatch(relative))
 
 
 def _changed_symbols(patches: Iterable[str]) -> set[str]:
@@ -407,6 +464,7 @@ def build_evidence(
     patches_for_symbols: list[str] = []
     modules: set[str] = set()
     changed_paths: set[str] = set()
+    has_relevant_frontend_change = False
     needs_base_tree = False
 
     def fetch_content(
@@ -522,6 +580,11 @@ def build_evidence(
             report.record("omitted", "paths")
             limit(f"binary_file:{new or old}")
             continue
+        if any(
+            _is_relevant_frontend_change(value)
+            for value in (old_value, new_value)
+        ):
+            has_relevant_frontend_change = True
 
         if exclude_generated:
             if status == "renamed":
@@ -558,6 +621,38 @@ def build_evidence(
             limit(
                 f"generated_bundle_rename_unverified:{old or '?'}->{new or '?'}"
             )
+            source_side = (
+                "LEFT"
+                if old and not _is_generated_bundle_path(old_value)
+                else "RIGHT"
+            )
+            patch_value = record.get("patch")
+            if isinstance(patch_value, str) and patch_value:
+                sanitized_patch = sanitize_text(patch_value, "patches")
+                if sanitized_patch.redacted:
+                    limit(f"patch_redaction:{new or old}")
+                source_hunks = _source_side_hunks(
+                    _parse_hunks(sanitized_patch.text), source_side
+                )
+                if source_hunks:
+                    source_path = old if source_side == "LEFT" else new
+                    source_patch = _render_source_patch(source_hunks)
+                    diff_index.add(
+                        source_path or "",
+                        DiffFile(
+                            old if source_side == "LEFT" else None,
+                            new if source_side == "RIGHT" else None,
+                            "renamed",
+                            source_hunks,
+                        ),
+                    )
+                    patches_for_symbols.append(source_patch)
+                    diff_parts.extend(
+                        [
+                            f"=== SOURCE-SIDE DIFF {source_path} (generated bundle side omitted) ===",
+                            source_patch,
+                        ]
+                    )
             needs_base_tree = True
             if old and not _is_generated_bundle_path(old_value):
                 text = fetch_content(
@@ -622,7 +717,7 @@ def build_evidence(
             if text is not None:
                 content_parts.extend([f"=== HEAD CONTENT {new} ===", text])
 
-    if excluded_path_parts and all(path.startswith("frontend/dist/") for path in changed_paths):
+    if excluded_path_parts and not has_relevant_frontend_change:
         limit("generated_bundle_only_change")
 
     symbols = _changed_symbols(patches_for_symbols)

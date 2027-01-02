@@ -162,6 +162,10 @@ export function BenchmarkDashboard({ loaded, busy: parentBusy = false, onBusyCha
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
+  useEffect(() => {
+    if (!loaded) setConfirmLive(false);
+  }, [loaded]);
+
   const busy = parentBusy || running || loading;
 
   const updateBusy = (value: boolean) => {
@@ -215,7 +219,7 @@ export function BenchmarkDashboard({ loaded, busy: parentBusy = false, onBusyCha
       const next = [result, ...runs.filter(run => run.mode === 'live' && run.id !== result.id).slice(0, 19),
         ...runs.filter(run => run.mode === 'fixture')];
       setRuns(next);
-      setSelectedIds([result.id, ...selectedIds.filter(id => next.some(run => run.id === id))].slice(0, 2));
+      setSelectedIds(current => [result.id, ...current.filter(id => next.some(run => run.id === id))].slice(0, 2));
       setConfirmLive(false);
     } catch (err) {
       setError(

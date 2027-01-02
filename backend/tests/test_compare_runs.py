@@ -151,6 +151,44 @@ def test_code_answer_scoring_requires_expected_snippets(compare_runs) -> None:
     assert failing["passed"] is False
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        "def add(a, b):\n    return a + b\n# trailing comment\n",
+        "def add(a,b): return a+b",
+        "```python\ndef add(a, b):\n    return   (a   +   b)\n```",
+    ],
+)
+def test_packaged_code_answer_requires_real_add_ast(compare_runs, output) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ["def add(a, b):", "return a + b"],
+    }
+    assert compare_runs.score_task(task, output)["passed"] is True
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        '"def add(a, b): return a + b"',
+        "# def add(a, b):\n#     return a + b\n",
+        "def add(a, b):\n    return a + b\n    return a - b\n",
+        "def add(a, b):\n    print('x')\n    return a + b\n",
+        "def add(a, b):\n    return a - b\n",
+        "def add(x, y):\n    return a + b\n",
+        "def add(a, b):\n    return a + b\nprint('dead')\n",
+    ],
+)
+def test_packaged_code_answer_rejects_non_real_solutions(compare_runs, output) -> None:
+    task = {
+        "id": "code_answer",
+        "kind": "code",
+        "expected_contains": ["def add(a, b):", "return a + b"],
+    }
+    assert compare_runs.score_task(task, output)["passed"] is False
+
+
 def test_code_scoring_checks_each_expected_snippet_independently(compare_runs) -> None:
     task = {
         "id": "code_answer",

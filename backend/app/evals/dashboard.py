@@ -63,8 +63,6 @@ def run_comparison(active, lease, status):
                     if ttft is None and text.strip():
                         ttft = time.perf_counter() - start
                     chunks.append(text)
-        if ttft is None:
-            raise RuntimeError("Empty completion")
         return "".join(chunks), ttft, rates
 
     tasks = scoring.load_tasks(scoring.DEFAULT_FIXTURES)
@@ -75,6 +73,6 @@ def run_comparison(active, lease, status):
             measured.append(_measurement(task["id"], "skipped"))
             continue
         output, ttft, rates = generate(task)
-        passed = scoring.score_task(task, output)["passed"]
+        passed = ttft is not None and scoring.score_task(task, output)["passed"]
         measured.append(_measurement(task["id"], "pass" if passed else "fail", ttft, *rates))
     return _report(snapshot, measured, live=True)

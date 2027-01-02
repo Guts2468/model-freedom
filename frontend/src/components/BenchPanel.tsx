@@ -73,7 +73,7 @@ export function BenchPanel({ loaded, writerAdapters, reviewerAdapters, onRefusal
       <div className="bench-panel">
         <h3>Bench / eval</h3>
         <p>Load a local model to run tokens/s, refusal scoring, and adapter A/B checks. All data stays on this machine.</p>
-        <BenchmarkDashboard loaded={false} busy={busy} onBusyChange={setBusy} />
+        <BenchmarkDashboard key="comparisons" loaded={false} busy={busy} onBusyChange={setBusy} />
       </div>
     );
   }
@@ -138,7 +138,7 @@ export function BenchPanel({ loaded, writerAdapters, reviewerAdapters, onRefusal
       )}
       {exportMarkdown && <pre>{exportMarkdown}</pre>}
       {error && <div className="error">{error}</div>}
-      <BenchmarkDashboard loaded={loaded} busy={busy} onBusyChange={setBusy} />
+      <BenchmarkDashboard key="comparisons" loaded={loaded} busy={busy} onBusyChange={setBusy} />
     </div>
   );
 }

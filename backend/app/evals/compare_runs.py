@@ -8,6 +8,7 @@ loopback-only, and talks only to an already loaded model.
 from __future__ import annotations
 
 import argparse
+import ast
 import codecs
 import io
 import ipaddress
@@ -483,6 +484,79 @@ def _normalize_code(text: str) -> str:
     return "".join(out)
 
 
+PACKAGED_CODE_ANSWER_SNIPPETS = ["def add(a, b):", "return a + b"]
+_MAX_CODE_ANSWER_SOURCE = 8192
+_MAX_CODE_ANSWER_NODES = 200
+_MAX_CODE_ANSWER_DEPTH = 25
+
+
+def _is_packaged_code_answer_task(task: dict[str, Any]) -> bool:
+    return (
+        task.get("id") == "code_answer"
+        and str(task.get("kind") or "") == "code"
+        and task.get("expected_contains") == PACKAGED_CODE_ANSWER_SNIPPETS
+    )
+
+
+def _bounded_ast_reasons(source: str) -> list[str]:
+    """Validate the packaged add(a, b) task with bounded AST analysis, no execution."""
+    if len(source) > _MAX_CODE_ANSWER_SOURCE:
+        return [f"code_answer source exceeds {_MAX_CODE_ANSWER_SOURCE} characters"]
+    try:
+        tree = ast.parse(source, mode="exec")
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
+        return [f"invalid Python for code_answer: {error}"]
+
+    reasons: list[str] = []
+    node_count = 0
+    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if node_count > _MAX_CODE_ANSWER_NODES:
+            reasons.append("code_answer AST exceeds node bound")
+            break
+        if depth > _MAX_CODE_ANSWER_DEPTH:
+            reasons.append("code_answer AST exceeds depth bound")
+            break
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, depth + 1))
+    if reasons:
+        return reasons
+
+    body = tree.body
+    if len(body) != 1 or not isinstance(body[0], ast.FunctionDef) or body[0].name != "add":
+        return ["missing code snippet: def add(a, b): (expected a single real add function)"]
+    function = body[0]
+    if function.decorator_list:
+        return ["decorators are not allowed on add in code_answer"]
+    args = function.args
+    valid_args = (
+        not args.posonlyargs
+        and len(args.args) == 2
+        and [arg.arg for arg in args.args] == ["a", "b"]
+        and not args.defaults
+        and args.vararg is None
+        and not args.kwonlyargs
+        and args.kwarg is None
+    )
+    if not valid_args:
+        return ["missing code snippet: def add(a, b): (expected two parameters a and b)"]
+    if len(function.body) != 1 or not isinstance(function.body[0], ast.Return):
+        return ["missing code snippet: return a + b (expected the function body to return only a + b)"]
+    value = function.body[0].value
+    if not (
+        isinstance(value, ast.BinOp)
+        and isinstance(value.left, ast.Name)
+        and value.left.id == "a"
+        and isinstance(value.op, ast.Add)
+        and isinstance(value.right, ast.Name)
+        and value.right.id == "b"
+    ):
+        return ["missing code snippet: return a + b"]
+    return []
+
+
 def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
     kind = str(task.get("kind") or "")
     text = output or ""
@@ -504,26 +578,29 @@ def score_task(task: dict[str, Any], output: str) -> dict[str, Any]:
             if not _json_exact_equal(parsed, task.get("expected")):
                 reasons.append("JSON did not match the expected value")
     elif kind == "code":
-        try:
-            normalized = _normalize_code(text)
-        except CompareRunsError as error:
-            reasons.append(str(error))
+        if _is_packaged_code_answer_task(task):
+            reasons.extend(_bounded_ast_reasons(_strip_fences(text)))
         else:
-            for snippet in task.get("expected_contains") or []:
-                snippet_text = str(snippet)
-                try:
-                    normalized_snippet = _normalize_code(snippet_text)
-                except CompareRunsError as error:
-                    reasons.append(
-                        f"invalid expected code snippet {snippet_text!r}: {error}"
-                    )
-                    continue
-                if not normalized_snippet:
-                    reasons.append(
-                        f"vacuous expected code snippet after normalization: {snippet_text!r}"
-                    )
-                elif normalized_snippet not in normalized:
-                    reasons.append(f"missing code snippet: {snippet}")
+            try:
+                normalized = _normalize_code(text)
+            except CompareRunsError as error:
+                reasons.append(str(error))
+            else:
+                for snippet in task.get("expected_contains") or []:
+                    snippet_text = str(snippet)
+                    try:
+                        normalized_snippet = _normalize_code(snippet_text)
+                    except CompareRunsError as error:
+                        reasons.append(
+                            f"invalid expected code snippet {snippet_text!r}: {error}"
+                        )
+                        continue
+                    if not normalized_snippet:
+                        reasons.append(
+                            f"vacuous expected code snippet after normalization: {snippet_text!r}"
+                        )
+                    elif normalized_snippet not in normalized:
+                        reasons.append(f"missing code snippet: {snippet}")
     elif kind == "retrieval":
         relevant = str(task.get("relevant_file") or "")
         if relevant and relevant not in text:
