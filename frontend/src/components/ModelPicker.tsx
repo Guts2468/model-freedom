@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { pickDirectory, pickGgufFile } from '../desktopBridge';
 import { contextComparison, contextRecommendation } from '../lib/contextComparison';
+import { templateCompatibility } from '../lib/templateCompatibility';
 import { useMemoryEstimate } from '../hooks/useMemoryEstimate';
 import {
   ADVISORY_ASSUMPTIONS_NOTE,
@@ -14,7 +15,7 @@ import {
   isResidentModelBlocked,
   modelKind,
 } from '../lib/advisory';
-import type { HealthStatus, InferenceStatus, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
+import type { HealthStatus, LoRAAdapter, MemoryEstimate, ModelRecord, Settings } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { parseScaleDraft } from './ChatInterface';
 
@@ -24,7 +25,7 @@ interface ModelPickerProps {
   settings: Settings | null;
   loadedPath?: string;
   loadedFileChanged?: boolean;
-  onInferenceStatus?: (status: InferenceStatus) => void;
+  onOpenChange?: (open: boolean) => void;
   /** Increments on settings changes and model load/unload, even with identical path/config. */
   refreshKey?: number | string;
   loading: boolean;
@@ -175,7 +176,7 @@ export function ModelPicker({
   settings,
   loadedPath,
   loadedFileChanged,
-  onInferenceStatus,
+  onOpenChange,
   refreshKey = 0,
   loading,
   nCtx,
@@ -204,25 +205,9 @@ export function ModelPicker({
   const [panelPos, setPanelPos] = useState<PanelPosition | null>(null);
 
   useEffect(() => {
-    if (!open || loading || !onInferenceStatus) return;
-    let active = true;
-    let timer: number | undefined;
-    async function refresh() {
-      try {
-        const status = await api.inferenceStatus();
-        if (active) onInferenceStatus?.(status);
-      } catch {
-        // Retain the previous status while the local server is unavailable.
-      } finally {
-        if (active) timer = window.setTimeout(refresh, 3000);
-      }
-    }
-    void refresh();
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [open, loading, onInferenceStatus]);
+    onOpenChange?.(open);
+    return () => onOpenChange?.(false);
+  }, [open, onOpenChange]);
 
   const updatePosition = () => {
     const anchor = containerRef.current;
@@ -292,6 +277,10 @@ export function ModelPicker({
   }, [open]);
 
   const selected = models.find(model => model.path === selectedPath) || null;
+  const templateAdvice = useMemo(
+    () => open ? templateCompatibility(selected, loadedFileChanged && loadedPath === selectedPath) : null,
+    [open, selected, loadedFileChanged, loadedPath, selectedPath],
+  );
   const advisory = useMemoryEstimate({
     model: selected,
     nCtx,
@@ -441,6 +430,17 @@ export function ModelPicker({
           <AdvisoryBreakdown estimate={advisory.estimate} health={health} />
         ) : null}
       </section>
+
+      {templateAdvice && (
+        <section className="advisory-section" aria-label="Chat template advisory">
+          <h4>Chat template · {templateAdvice.family}</h4>
+          {templateAdvice.roles.length > 0 && (
+            <p className="muted advisory-note">Roles referenced in metadata: {templateAdvice.roles.join(', ')}</p>
+          )}
+          {templateAdvice.restrictions.map(note => <p key={note} className="advisory-reason">{note}</p>)}
+          <p className="muted advisory-note">{templateAdvice.guidance}</p>
+        </section>
+      )}
 
       <section>
         <h4>Local models</h4>

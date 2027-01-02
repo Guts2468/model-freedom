@@ -53,7 +53,8 @@ MODEL = {
     "size_bytes": 1048576,
     "modified_at": 1,
     "exists": True,
-    "metadata": {"quantization": "Q4_K_M", "architecture": "llama", "context_length": 4096},
+    "metadata": {"quantization": "Q4_K_M", "architecture": "llama", "context_length": 4096,
+                 "tokenizer.chat_template": "[INST] PRIVATE_TEMPLATE [/INST] {{ raise_exception('Only user and assistant roles are supported!') }}"},
 }
 ADAPTER = {
     "id": 1,
@@ -448,6 +449,11 @@ def run_checks(app_url):
         page.wait_for_selector(".model-picker-panel")
         page.locator(".model-picker-panel .picker-row").filter(has_text="tiny.gguf").first.click()
         page.click("button.model-picker-toggle")
+        template = page.locator('[aria-label="Chat template advisory"]')
+        template.wait_for(timeout=3000)
+        report("picker identifies embedded format without displaying template source",
+               "Mistral" in template.inner_text() and "assistant roles only" in template.inner_text()
+               and "PRIVATE_TEMPLATE" not in template.inner_text(), template.inner_text())
         cost = page.locator(".advisory-note").filter(has_text="allocated tokens")
         cost.wait_for(timeout=4000)
         report("picker uses allocated tokens for context cost",
@@ -609,9 +615,36 @@ def run_checks(app_url):
             page.click("button.model-picker-toggle")
         load_button = page.locator("button.model-picker-toggle + button.primary")
         load_button.wait_for(state="hidden", timeout=3000)
+        resident["runtime_diagnostics"] = {
+            "phase": "started", "before_load": {"device": "Test GPU", "free_bytes": 4294967296},
+            "codes": [],
+        }
         resident["model_file_changed"] = True
         load_button.wait_for(state="visible", timeout=6000)
         report("picker offers reload after same-path replacement", load_button.is_enabled(), "external edit")
+        health = page.locator(".runtime-health")
+        health.wait_for(timeout=3000)
+        report("runtime shows the pre-load sample", "4.00 GiB" in health.inner_text(), health.inner_text())
+        report("changed model suppresses template claims", "Rescan" in template.inner_text(), template.inner_text())
+        resident["loaded"] = False
+        resident["runtime_diagnostics"]["codes"] = ["unexpected_exit"]
+        page.get_by_text("Server stopped", exact=True).wait_for(timeout=6000)
+        report("unexpected exit offers recovery", "stopped unexpectedly" in health.inner_text(), health.inner_text())
+        resident["model_path"] = None
+        resident["runtime_diagnostics"].update(phase="unloaded", codes=["gpu_compilation", "forced_kill"],
+                                               after_unload={"device": "Test GPU", "free_bytes": 0})
+        # Losing the resident model remounts the empty-chat composer.
+        if not page.locator(".model-picker-panel").count():
+            page.click("button.model-picker-toggle")
+        page.get_by_text("GPU compilation failed", exact=False).wait_for(timeout=8000)
+        report("unload retains both samples and actionable warnings",
+               all(x in health.inner_text() for x in ("4.00 GiB", "0 B", "forced stop", "GPU driver")),
+               health.inner_text())
+        resident["runtime_diagnostics"] = {"phase": "failed", "codes": []}
+        health.get_by_text("Load failed.", exact=False).wait_for(timeout=6000)
+        report("failed load offers guidance without stale samples",
+               "model path" in health.inner_text() and "After unload" not in health.inner_text(),
+               health.inner_text())
         page.unroute("**/api/inference/status")
         with page.expect_response("**/api/inference/status", timeout=6000):
             pass

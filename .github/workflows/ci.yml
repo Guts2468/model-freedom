@@ -46,6 +46,8 @@ jobs:
         run: npm --prefix frontend run verify:device
       - name: Verify memory advisory
         run: npm --prefix frontend run verify:advisory
+      - name: Verify chat template guidance
+        run: npm --prefix frontend run verify:templates
       - name: Verify chat reruns
         run: npm --prefix frontend run verify:rerun
       - name: Verify profiles and adapters

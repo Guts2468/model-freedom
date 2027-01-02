@@ -522,3 +522,81 @@ def test_log_scan_caps_large_logs_without_splicing_signatures(tmp_path):
         + b"out of memory" + b"free".ljust(window - 14) + b"failed to bind"
     )
     assert provider._log_hints() == ["port unavailable", "GPU compilation failure"]
+
+
+def test_diagnostic_codes_detect_unexpected_zero_exit_once(tmp_path, monkeypatch):
+    class ExitedZeroProcess(FakeProcess):
+        def poll(self):
+            return 0
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = ExitedZeroProcess()
+    provider.log_path = tmp_path / "server.log"
+    provider.log_path.write_text("corrupted size vs. prev_size\n")
+    scans = []
+    original = provider._log_hints
+
+    def counted():
+        scans.append(1)
+        return original()
+
+    monkeypatch.setattr(provider, "_log_hints", counted)
+    provider.health()
+    provider.health()
+    assert provider.diagnostic_codes() == ["unexpected_exit", "native_crash"]
+    assert len(scans) == 1
+
+
+def test_health_while_running_does_not_read_logs(tmp_path, monkeypatch):
+    provider = LlamaServerProvider(log_dir=tmp_path, http=FakeHttp())
+    provider.process = FakeProcess()
+    provider.log_path = tmp_path / "server.log"
+
+    def unexpected_read():
+        raise AssertionError("health must not read logs while running")
+
+    monkeypatch.setattr(provider, "_log_hints", unexpected_read)
+    assert provider.health()["ok"] is True
+    assert provider.diagnostic_codes() == []
+
+
+def test_diagnostic_codes_include_stop_failures_and_persist_until_start(tmp_path):
+    import subprocess
+
+    class SlowProcess(FakeProcess):
+        def poll(self):
+            return -9 if self.killed else None
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired("llama-server", timeout)
+            return -9
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = SlowProcess()
+    provider.log_path = tmp_path / "server.log"
+    provider.log_path.write_text("NVVM compilation failed: 3\n")
+    provider.stop()
+
+    assert provider.diagnostic_codes() == ["forced_kill", "gpu_compilation"]
+    provider.stop()
+    assert provider.diagnostic_codes() == ["forced_kill", "gpu_compilation"]
+
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"gguf")
+    provider.http = FakeHttp()
+    provider.port_checker = lambda host, port: True
+    provider.runner = lambda command, path: FakeProcess()
+    provider.start({"base_model": str(model), "adapter_slots": [], "port": 18081, "parameters": {}})
+    assert provider.diagnostic_codes() == []
+
+
+def test_stop_marks_already_exited_process_as_unexpected(tmp_path):
+    class ExitedZeroProcess(FakeProcess):
+        def poll(self):
+            return 0
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = ExitedZeroProcess()
+    provider.stop()
+    assert provider.diagnostic_codes() == ["unexpected_exit"]

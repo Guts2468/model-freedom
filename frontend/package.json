@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "verify:advisory": "node scripts/verify-memory-advisory.mjs",
+    "verify:templates": "node scripts/verify-template-compatibility.mjs",
     "verify:context": "node scripts/verify-context-comparison.mjs",
     "verify:download-space": "node scripts/verify-download-space.mjs && node scripts/verify-download-polling.mjs",
     "verify:library": "node scripts/verify-model-library.mjs",

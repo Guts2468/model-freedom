@@ -65,7 +65,7 @@ const stubDeps = `
   export default C;
   export const ModelList = C, ModelConfigEditor = C, ChatInterface = C, FileBrowser = C,
     SettingsPanel = C, ProfileManager = C, BenchPanel = C, ModelHub = C, ModelPicker = C,
-    StatusBanner = C, AdapterManager = C, RefusalChip = C, SkillsPanel = C;
+    StatusBanner = C, RuntimeHealth = C, AdapterManager = C, RefusalChip = C, SkillsPanel = C;
   export const api = globalThis.__api;
   export const useChat = () => globalThis.__chat;
   export const useDismiss = () => () => {};

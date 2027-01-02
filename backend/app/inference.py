@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Generator, Iterator
 
+from app import resources
 from app.resources import (
     normalize_ownership_token,
     owned_pid_filename,
@@ -360,6 +361,7 @@ class InferenceManager:
             env_token = ownership_token_from_env()
             self._ownership_token = env_token or secrets.token_hex(16)
         self.provider: Any = None
+        self._runtime: dict[str, Any] = {}
         self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
         self.verified_sha256: str | None = None
@@ -404,10 +406,25 @@ class InferenceManager:
             "vllm_http": shutil.which("vllm") is not None,
         }
 
+    @staticmethod
+    def _vram_sample() -> dict[str, Any] | None:
+        # Device telemetry is best effort and never gates a lifecycle transition.
+        try:
+            reading = resources.vram_status()
+            free = reading.get("free_bytes")
+            if reading.get("available") and type(free) is int and 0 <= free < 2**53:
+                return {"free_bytes": free, "device": reading.get("name")}
+        except Exception:
+            pass
+        return None
+
     def status(self) -> dict[str, Any]:
         provider = self.provider
         health = provider.health() if provider is not None else {}
         loaded = provider is not None and bool(health.get("ok"))
+        runtime = dict(self._runtime)
+        if isinstance(provider, LlamaServerProvider):
+            runtime["codes"] = provider.diagnostic_codes()
         model_file_changed = False
         if (
             provider is not None
@@ -421,6 +438,7 @@ class InferenceManager:
             "backends": self._backend_availability(),
             "reason": health.get("reason") or self._backend_reason(),
             "loaded": loaded,
+            "runtime_diagnostics": runtime or None,
             "model_path": self.model_path,
             "verified_sha256": self.verified_sha256,
             "verified_size_bytes": self.verified_size_bytes,
@@ -548,13 +566,18 @@ class InferenceManager:
         self._load_signature = None
         if provider is not None:
             provider.stop()
+            if isinstance(provider, LlamaServerProvider):
+                self._runtime = {**self._runtime, "codes": provider.diagnostic_codes()}
         self._clear_owned_pid_locked()
 
     def unload(self) -> dict[str, Any]:
         with self._lock:
             self._ensure_accepting_locked()
             self._ensure_idle_locked()
+            sample = isinstance(self.provider, LlamaServerProvider)
             self._unload_locked()
+            if sample:
+                self._runtime = {**self._runtime, "phase": "unloaded", "after_unload": self._vram_sample()}
         return self.status()
 
     def _invalidate_pins_locked(self) -> None:
@@ -709,7 +732,10 @@ class InferenceManager:
                     if pinned_file_signature != self._file_signature(resolved_model):
                         raise RuntimeError("Model file changed while preparing to load")
             self._unload_locked()
+            self._runtime = {}
             provider = self._make_provider(selected)
+            if isinstance(provider, LlamaServerProvider):
+                self._runtime = {"phase": "loading", "before_load": self._vram_sample()}
             profile = {
                 "base_model": verified_snapshot or resolved_model,
                 "parameters": merged,
@@ -728,7 +754,11 @@ class InferenceManager:
                     provider.stop()
                 except Exception:
                     pass
+                if isinstance(provider, LlamaServerProvider):
+                    self._runtime = {**self._runtime, "phase": "failed", "codes": provider.diagnostic_codes()}
                 raise
+            if self._runtime:
+                self._runtime = {**self._runtime, "phase": "started"}
             self.provider = provider
             self.backend = selected
             self.model_path = resolved_model

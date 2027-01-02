@@ -8,6 +8,7 @@ import { ProfileManager } from './components/ProfileManager';
 import { BenchPanel } from './components/BenchPanel';
 import { ModelHub, type ModelHubHandle } from './components/ModelHub';
 import { ModelPicker } from './components/ModelPicker';
+import { RuntimeHealth } from './components/RuntimeHealth';
 import { StatusBanner } from './components/StatusBanner';
 import { AdapterManager } from './components/AdapterManager';
 import { RefusalChip } from './components/RefusalChip';
@@ -16,7 +17,7 @@ import { useChat } from './hooks/useChat';
 import { api } from './api/client';
 import { pickDirectory } from './desktopBridge';
 import { isKnownInt } from './lib/advisory';
-import type { ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab, Profile } from './types';
+import type { InferenceStatus, ModelRecord, EditorState, InferenceParameters, LoRAAdapter, HealthStatus, Settings, RefusalResult, Project, SkillRecord, LayoutConfig, NavTab, Profile } from './types';
 
 const DEFAULT_LAYOUT: LayoutConfig = {
   sidebarWidth: 260,
@@ -228,7 +229,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [inferenceStatus, setInferenceStatus] = useState<any>({ backend_available: false, loaded: false, adapters: [] });
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [inferenceStatus, setInferenceStatus] = useState<InferenceStatus>({ backend_available: false, loaded: false, adapters: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -335,6 +337,33 @@ export default function App() {
     }
   };
 
+  // One polling loop for the open picker and resident local server.
+  const monitorServer = inferenceStatus.backend === 'llama_server' && !!inferenceStatus.model_path
+    && !inferenceStatus.runtime_diagnostics?.codes?.includes('unexpected_exit');
+  useEffect(() => {
+    if (loading || (!pickerOpen && !monitorServer)) return;
+    let active = true;
+    let timer: number;
+    async function refresh() {
+      try {
+        if (!document.hidden) {
+          const next = await api.inferenceStatus();
+          if (active) setInferenceStatus(next);
+        }
+      } catch {
+        // Keep the last known status through transient local API failures.
+      } finally {
+        if (active) timer = window.setTimeout(refresh, pickerOpen ? 3000 : 10000);
+      }
+    }
+    if (pickerOpen) void refresh();
+    else timer = window.setTimeout(refresh, 10000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [loading, pickerOpen, monitorServer, inferenceStatus.model_path]);
+
   const fetchInferenceStatus = async () => {
     bumpAdvisory();
     try {
@@ -404,7 +433,9 @@ export default function App() {
       setInferenceStatus(result);
       bumpAdvisory();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Load model failed');
+      const message = e instanceof Error ? e.message : 'Load model failed';
+      await fetchInferenceStatus();
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -548,8 +579,10 @@ export default function App() {
     ? (!!inferenceStatus.backends[config.backend]
       || (inferenceStatus.loaded && inferenceStatus.backend === config.backend))
     : (inferenceStatus.loaded || inferenceStatus.backend_available);
-  const inferenceStatusClass = backendAvailable ? 'available' : 'unavailable';
-  const inferenceStatusText = backendAvailable ? 'Inference ready' : 'Inference unavailable';
+  const exited = inferenceStatus.runtime_diagnostics?.codes?.includes('unexpected_exit');
+  const loadFailed = inferenceStatus.runtime_diagnostics?.phase === 'failed';
+  const inferenceStatusClass = backendAvailable && !exited && !loadFailed ? 'available' : 'unavailable';
+  const inferenceStatusText = loadFailed ? 'Load failed' : exited ? 'Server stopped' : backendAvailable ? 'Inference ready' : 'Inference unavailable';
   const loadedModelName = (inferenceStatus.model_path ? String(inferenceStatus.model_path).split('/').pop() : null) || selectedModel?.name || undefined;
   const requestAdapters = enabledAdapters(config);
   const writerAdapters = requestAdapters.filter((_, index) => (config.lora_adapters.filter(a => a.enabled)[index]?.role || 'general') === 'writer');
@@ -572,9 +605,9 @@ export default function App() {
       models={models}
       selectedPath={loadTargetPath ?? undefined}
       settings={settings}
-      loadedPath={inferenceStatus.model_path}
+      loadedPath={inferenceStatus.loaded ? inferenceStatus.model_path : undefined}
       loadedFileChanged={inferenceStatus.model_file_changed}
-      onInferenceStatus={setInferenceStatus}
+      onOpenChange={setPickerOpen}
       refreshKey={advisoryRefreshKey}
       loading={loading}
       nCtx={effectiveNCtx}
@@ -815,6 +848,7 @@ export default function App() {
           </div>
         </header>
 
+        <RuntimeHealth status={inferenceStatus} />
         <StatusBanner health={health} modelCount={models.length} />
 
         <div className="studio-content">
