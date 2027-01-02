@@ -38,6 +38,7 @@ interface ModelHubProps {
   llamaAvailable: boolean;
   parameters: InferenceParameters;
   onSettingsChanged: () => Promise<void> | void;
+  onLoadFailed?: () => void;
   onLoaded: () => Promise<void> | void;
   onOpenChat: () => void;
   onSelectPath: (path: string) => void;
@@ -50,6 +51,7 @@ export function ModelHub({
   parameters,
   onSettingsChanged,
   onLoaded,
+  onLoadFailed,
   onOpenChat,
   onSelectPath,
 }: ModelHubProps) {
@@ -175,10 +177,11 @@ export function ModelHub({
         await onLoaded();
         onOpenChat();
       } catch (e) {
+        onLoadFailed?.();
         setError(e instanceof Error ? e.message : 'Load after download failed');
       }
     })();
-  }, [job, submittedDigest, checksumVerified, llamaAvailable, onLoaded, onOpenChat, parameters, submittedLoadAfterDownload]);
+  }, [job, submittedDigest, checksumVerified, llamaAvailable, onLoaded, onLoadFailed, onOpenChat, parameters, submittedLoadAfterDownload]);
 
   const enableHub = async () => {
     setBusy(true);

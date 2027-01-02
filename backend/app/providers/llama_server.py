@@ -54,6 +54,17 @@ _LOG_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+_DIAGNOSTIC_ORDER = (
+    "unexpected_exit",
+    "forced_kill",
+    "gpu_compilation",
+    "native_crash",
+)
+_LOG_HINT_DIAGNOSTICS = {
+    "GPU compilation failure": "gpu_compilation",
+    "native crash": "native_crash",
+}
+
 _HINT_ACTIONS = {
     "port unavailable": "check whether the configured port is already bound",
     "memory exhausted": "check available memory/VRAM and reduce context size or GPU layers",
@@ -61,6 +72,13 @@ _HINT_ACTIONS = {
     "GPU compilation failure": "check the GPU driver and llama-server runtime compatibility",
     "native crash": "llama-server terminated abnormally; inspect the server log and runtime/GPU driver state",
 }
+
+
+_NATIVE_FATAL_SIGNALS = frozenset(
+    value
+    for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE", "SIGSYS")
+    if (value := getattr(signal, name, None)) is not None
+)
 
 
 def _describe_exit(returncode: int | None) -> str:
@@ -74,6 +92,10 @@ def _describe_exit(returncode: int | None) -> str:
             name = f"signal {signum}"
         return f"returncode {returncode} ({name})"
     return f"returncode {returncode}"
+
+
+def _is_native_fatal_returncode(returncode: int | None) -> bool:
+    return returncode is not None and returncode < 0 and -returncode in _NATIVE_FATAL_SIGNALS
 
 
 def resolve_lora_path(raw: str) -> str:
@@ -208,9 +230,31 @@ class LlamaServerProvider:
         self.adapters: list[dict[str, Any]] = []
         self.log_path: Path | None = None
         self._log_start = 0
+        self._diagnostics: set[str] = set()
+        self._exit_observed = False
+
+    def diagnostic_codes(self) -> list[str]:
+        codes = getattr(self, "_diagnostics", ())
+        return [code for code in _DIAGNOSTIC_ORDER if code in codes]
+
+    def _record_hint_diagnostics(self, hints: list[str]) -> None:
+        for hint in hints:
+            code = _LOG_HINT_DIAGNOSTICS.get(hint)
+            if code:
+                self._diagnostics.add(code)
+
+    def _observe_unexpected_exit(self) -> None:
+        if self._exit_observed:
+            return
+        self._exit_observed = True
+        self._diagnostics.add("unexpected_exit")
+        # Read the log once per observed exit; health polls reuse this result.
+        self._record_hint_diagnostics(self._log_hints())
 
     def start(self, profile: dict[str, Any]) -> None:
         self.stop()
+        self._diagnostics = set()
+        self._exit_observed = False
         port = int(profile.get("port") or 18081)
         if not self.port_checker(self.host, port):
             raise RuntimeError(f"Port {port} is already in use")
@@ -317,6 +361,9 @@ class LlamaServerProvider:
             return
         pid = getattr(process, "pid", None)
         running = process.poll() is None
+        if not running and not self._exit_observed:
+            self._exit_observed = True
+            self._diagnostics.add("unexpected_exit")
         forced_kill = False
         if running:
             try:
@@ -335,8 +382,16 @@ class LlamaServerProvider:
         expected = {0}
         if running:
             expected.add(1 if os.name == "nt" else -signal.SIGTERM)
+        if forced_kill:
+            self._diagnostics.add("forced_kill")
+        elif returncode not in expected:
+            self._diagnostics.add(
+                "native_crash" if _is_native_fatal_returncode(returncode) else "unexpected_exit"
+            )
+        hints = self._log_hints()
+        self._record_hint_diagnostics(hints)
         if not forced_kill and returncode in expected:
-            issues = [hint for hint in self._log_hints() if hint in {"native crash", "GPU compilation failure"}]
+            issues = [hint for hint in hints if hint in {"native crash", "GPU compilation failure"}]
             if issues:
                 logger.warning("llama-server log reported %s despite %s, log_path=%s",
                                ", ".join(issues), _describe_exit(returncode), self.log_path)
@@ -484,7 +539,10 @@ class LlamaServerProvider:
         return {"message": message, "timings": data.get("timings")}
 
     def health(self) -> dict[str, Any]:
-        running = self.process is not None and self.process.poll() is None
+        process = self.process
+        running = process is not None and process.poll() is None
+        if process is not None and not running and self.process is process:
+            self._observe_unexpected_exit()
         ok = False
         reason = "llama-server is not running"
         if running:

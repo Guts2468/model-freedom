@@ -270,8 +270,21 @@ export interface HealthStatus {
   };
 }
 
+export interface VramSample {
+  free_bytes: number;
+  device?: string | null;
+}
+
 export interface InferenceStatus {
+  backends?: Record<string, boolean>;
+  runtime_diagnostics?: {
+    phase: 'loading' | 'started' | 'unloaded' | 'failed';
+    codes?: string[];
+    before_load?: VramSample | null;
+    after_unload?: VramSample | null;
+  } | null;
   model_file_changed?: boolean;
+  requested_model_path?: string;
   backend_available: boolean;
   loaded: boolean;
   model_path?: string;

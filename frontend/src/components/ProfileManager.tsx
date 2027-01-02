@@ -4,6 +4,7 @@ import type { Profile, EditorState, ServingProfile, SkillRecord } from '../types
 
 interface ProfileManagerProps {
   onLoadProfile: (profile: any) => void;
+  onLoadFailed?: () => void;
   onApplied?: (status: any) => void;
   currentConfig?: EditorState;
   skills: SkillRecord[];
@@ -90,7 +91,7 @@ export function profilePayloadFromForm(
   };
 }
 
-export function ProfileManager({ onLoadProfile, onApplied, currentConfig, skills, onNewChatWithProfile }: ProfileManagerProps) {
+export function ProfileManager({ onLoadProfile, onApplied, onLoadFailed, currentConfig, skills, onNewChatWithProfile }: ProfileManagerProps) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [servingProfiles, setServingProfiles] = useState<ServingProfile[]>([]);
   const [models, setModels] = useState<any[]>([]);
@@ -254,6 +255,7 @@ export function ProfileManager({ onLoadProfile, onApplied, currentConfig, skills
       const result = await api.servingProfiles.apply(id);
       onApplied?.(result.status);
     } catch (e) {
+      onLoadFailed?.();
       setError(e instanceof Error ? e.message : 'Apply failed');
     } finally {
       setLoading(false);

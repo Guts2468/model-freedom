@@ -3998,3 +3998,18 @@ tr.adapter-result.error td {
   font-size: 0.82rem;
   margin: 2px 0;
 }
+
+.runtime-health {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.runtime-health strong { color: var(--warning); font-weight: 500; }

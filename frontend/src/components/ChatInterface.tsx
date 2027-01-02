@@ -520,7 +520,7 @@ export function ChatInterface({
     </div>
   );
 
-  if (!loaded) {
+  if (!loaded && chatMessages.length === 0) {
     return (
       <div className="chat-studio">
         <div className="chat-empty">
@@ -663,7 +663,7 @@ export function ChatInterface({
                     type="button"
                     className="message-action"
                     title="Rerun this request (regenerate the response)"
-                    disabled={streaming}
+                    disabled={streaming || !loaded}
                     onClick={() => void rerunMessage(msg.id as number, parameters, systemPrompt, adapters, selectedSkills)}
                   >
                     ↻ Rerun
