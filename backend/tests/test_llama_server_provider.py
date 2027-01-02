@@ -294,10 +294,6 @@ def test_llama_server_stop_logs_abnormal_exit_without_log_contents(tmp_path: Pat
     model = tmp_path / "base.gguf"
     model.write_bytes(b"gguf")
     log_path = tmp_path / "logs" / "llama-server-18081.log"
-    log_path.parent.mkdir(parents=True)
-    log_path.write_text(
-        "SENSITIVE_PROMPT_MARKER corrupted size vs. prev_size while consolidating\n"
-    )
 
     class AbortingProcess(FakeProcess):
         def poll(self) -> int | None:
@@ -312,6 +308,10 @@ def test_llama_server_stop_logs_abnormal_exit_without_log_contents(tmp_path: Pat
         port_checker=lambda host, port: True,
     )
     provider.start({"base_model": str(model), "adapter_slots": [], "port": 18081, "parameters": {}})
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        "SENSITIVE_PROMPT_MARKER corrupted size vs. prev_size while consolidating\n"
+    )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         provider.stop()
@@ -387,7 +387,7 @@ def test_llama_server_startup_crash_reports_actionable_safe_diagnostics(tmp_path
     assert "4242" in message
     assert "memory exhausted" not in message
     assert "native crash" in message
-    assert str(log_path) in message
+    assert str(log_path) not in message
     assert "SENSITIVE_API_KEY_MARKER" not in message
     assert "corrupted size" not in message
     assert provider.process is None
@@ -421,3 +421,93 @@ def test_clean_exit_with_gpu_compilation_error_is_visible(tmp_path, caplog):
     provider.stop()
     assert "GPU compilation failure" in caplog.text
     assert "PRIVATE_MARKER" not in caplog.text
+
+def test_forced_kill_is_reported_even_with_windows_returncode_one(tmp_path, caplog, monkeypatch):
+    import logging
+    import subprocess
+
+    import app.providers.llama_server as llama_server
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(llama_server, "os", SimpleNamespace(name="nt"))
+
+    class SlowProcess(FakeProcess):
+        def poll(self):
+            return 1 if self.killed else None
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired("llama-server", timeout)
+            return 1
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    process = SlowProcess()
+    provider.process = process
+    with caplog.at_level(logging.WARNING):
+        provider.stop()
+    assert process.terminated and process.killed
+    assert "forced kill" in caplog.text
+    assert "returncode 1" in caplog.text
+
+
+@pytest.mark.parametrize(("error", "hint"), [
+    (FileNotFoundError, "executable not found"),
+    (PermissionError, "permission denied"),
+    (OSError, "could not launch"),
+])
+def test_runner_error_has_safe_actionable_message(tmp_path, error, hint):
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"gguf")
+
+    def runner(command, path):
+        raise error("SENSITIVE_BINARY_MARKER")
+
+    provider = LlamaServerProvider(
+        runner=runner, http=FakeHttp(), log_dir=tmp_path, port_checker=lambda *_: True,
+    )
+    with pytest.raises(RuntimeError, match=hint) as exc:
+        provider.start({"base_model": str(model), "port": 18081})
+    assert "SENSITIVE_BINARY_MARKER" not in str(exc.value)
+    assert provider.process is None
+
+
+def test_log_hints_cover_current_launch_and_chunk_boundaries(tmp_path):
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.log_path = tmp_path / "server.log"
+    old = b"out of memory\n"
+    provider._log_start = len(old)
+    provider.log_path.write_bytes(
+        old + b"NVVM compilation failed".ljust(65530) + b"double free" + b" " * 70000
+    )
+    assert provider._log_hints() == ["GPU compilation failure", "native crash"]
+
+
+def test_health_timeout_has_safe_reason(tmp_path, monkeypatch):
+    import httpx
+    from app.providers import llama_server
+
+    class Unreachable:
+        def get(self, *args, **kwargs):
+            raise httpx.ConnectError("PRIVATE_MARKER")
+
+    provider = LlamaServerProvider(log_dir=tmp_path, http=Unreachable())
+    ticks = iter([0, 0, 2])
+    monkeypatch.setattr(llama_server.time, "time", lambda: next(ticks))
+    with pytest.raises(RuntimeError) as exc:
+        provider._wait_until_healthy(timeout_s=1)
+    assert "could not connect" in str(exc.value)
+    assert "PRIVATE_MARKER" not in str(exc.value)
+
+
+def test_log_permission_loss_does_not_break_stop(tmp_path, monkeypatch):
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = FakeProcess()
+    provider.log_path = tmp_path / "server.log"
+
+    def inaccessible(path):
+        raise PermissionError("log inaccessible")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_file", inaccessible)
+        provider.stop()
+    assert provider.process is None

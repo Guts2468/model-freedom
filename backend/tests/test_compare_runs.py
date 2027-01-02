@@ -1194,9 +1194,60 @@ def test_template_warning_is_only_emitted_for_failed_responses(
     assert not row.get("warnings")
 
 
-def test_passing_prefix_can_hide_a_generated_chatml_user_turn(compare_runs):
-    output = "KEEP: 4<|im_end|>\n<|im_start|>user\nPRIVATE_MARKER"
-    row = compare_runs._attach_chat_template_warnings({"status": "pass"}, {"kind": "constraints"}, output)
+def test_failed_contraction_does_not_mask_repeated_template_delimiters(
+    compare_runs, tmp_path: Path
+) -> None:
+    output = "don't [INST] ok [/INST]\n[INST] ok [/INST]\nRAW-SECRET-42"
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        measured={
+            "task_id": "exact_json",
+            "sse": "data: " + json.dumps({"token": output}) + '\n\ndata: {"done": true}\n\n',
+        },
+    )
+    report = compare_runs.run_offline(fixtures)
+    row = report["runs"][0]["measured"][0]
+    assert row["status"] == "fail"
+    warnings = row.get("warnings") or []
+    assert len(warnings) == 1
+    assert "[INST] x2" in warnings[0]
+    assert "[/INST] x2" in warnings[0]
+    assert "RAW-SECRET-42" not in warnings[0]
+    assert "[INST] x2" in compare_runs.format_report(report)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_passing_prefix_warns_on_generated_chatml_user_turn(compare_runs, tmp_path, monkeypatch, live):
+    output = "KEEP: don't 4<|im_end|>\n<|im_start|>user\nPRIVATE_MARKER"
+    sse = (
+        "data: " + json.dumps({"token": output}) + "\n\n"
+        'data: {"run_status": "completed"}\n\ndata: {"done": true}\n\n'
+    )
+    fixtures = _write_minimal_fixtures(
+        tmp_path,
+        extra_tasks=[{
+            "id": "constraints", "kind": "constraints",
+            "prompt": "include marker", "must_include": ["KEEP:"],
+        }],
+        measured={"task_id": "constraints", "sse": sse},
+        include_default_task=False,
+    )
+    if live:
+        status = {
+            "loaded": True, "model_path": "/models/synthetic.gguf", "backend": "llama_server",
+            "parameters": {"n_ctx": 1024, "temperature": 0.0}, "adapters": [],
+        }
+        monkeypatch.setattr(compare_runs, "http_json", lambda *args, **kwargs: (200, status))
+        monkeypatch.setattr(compare_runs, "_loopback_opener", lambda: _FakeOpener(sse))
+        report = compare_runs.run_live("http://127.0.0.1:8765", fixtures)
+    else:
+        report = compare_runs.run_offline(fixtures)
+    row = json.loads(json.dumps(report))["runs"][0]["measured"][0]
     assert row["status"] == "pass"
-    assert "ChatML user turn" in row["warnings"][0]
-    assert "PRIVATE_MARKER" not in row["warnings"][0]
+    assert row["output"] == output
+    warning, = row["warnings"]
+    assert "ChatML user turn" in warning
+    assert "PRIVATE_MARKER" not in warning
+    text = compare_runs.format_report(report)
+    assert f"warning: {warning}" in text
+    assert "PRIVATE_MARKER" not in text

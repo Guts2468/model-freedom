@@ -255,7 +255,30 @@ class LlamaServerProvider:
             self._log_start = self.log_path.stat().st_size
         except FileNotFoundError:
             self._log_start = 0
-        self.process = self.runner(command, self.log_path)
+        try:
+            self.process = self.runner(command, self.log_path)
+        except OSError as error:
+            self.process = None
+            if isinstance(error, FileNotFoundError):
+                message = (
+                    "Failed to start llama-server: executable not found. "
+                    "Check that the llama-server binary is installed, executable, "
+                    "and available on PATH."
+                )
+            elif isinstance(error, PermissionError):
+                message = (
+                    "Failed to start llama-server: permission denied executing the "
+                    "binary. Check the configured llama-server binary permissions "
+                    "and that it is executable."
+                )
+            else:
+                message = (
+                    "Failed to start llama-server: the operating system could not "
+                    "launch the process. Check that the configured llama-server "
+                    "binary exists, is executable, and that the process can be "
+                    "spawned in this environment."
+                )
+            raise RuntimeError(message) from None
         self.port = port
         self.model_path = str(model_path.resolve())
         # Position in the --lora launch order IS the id llama-server exposes on
@@ -294,6 +317,7 @@ class LlamaServerProvider:
             return
         pid = getattr(process, "pid", None)
         running = process.poll() is None
+        forced_kill = False
         if running:
             try:
                 process.terminate()
@@ -301,6 +325,7 @@ class LlamaServerProvider:
                 process.wait(timeout=3)
             except (OSError, subprocess.TimeoutExpired, TimeoutError):
                 if process.poll() is None:
+                    forced_kill = True
                     try:
                         process.kill()
                         process.wait(timeout=1)
@@ -310,14 +335,15 @@ class LlamaServerProvider:
         expected = {0}
         if running:
             expected.add(1 if os.name == "nt" else -signal.SIGTERM)
-        if returncode in expected:
+        if not forced_kill and returncode in expected:
             issues = [hint for hint in self._log_hints() if hint in {"native crash", "GPU compilation failure"}]
             if issues:
                 logger.warning("llama-server log reported %s despite %s, log_path=%s",
                                ", ".join(issues), _describe_exit(returncode), self.log_path)
         else:
             logger.warning(
-                "llama-server exited abnormally during stop: pid=%s port=%s status=%s log_path=%s",
+                "llama-server %s: pid=%s port=%s status=%s log_path=%s",
+                "required a forced kill attempt" if forced_kill else "exited abnormally during stop",
                 pid,
                 self.port,
                 _describe_exit(returncode),
@@ -532,21 +558,31 @@ class LlamaServerProvider:
 
     def _log_hints(self) -> list[str]:
         """Classify known failures without exposing raw log contents."""
-        if not self.log_path or not self.log_path.is_file():
+        if not self.log_path:
             return []
+        # Scan a snapshot so a growing log cannot extend the scan indefinitely.
+        overlap = max(len(needle) for _, needles in _LOG_SIGNATURES for needle in needles) - 1
+        found = set()
         try:
+            if not self.log_path.is_file():
+                return []
             with self.log_path.open("rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                size = handle.tell()
-                handle.seek(max(self._log_start, size - 65536))
-                text = handle.read(65536).decode("utf-8", errors="replace").lower()
+                remaining = handle.seek(0, os.SEEK_END) - self._log_start
+                handle.seek(self._log_start)
+                tail = b""
+                while remaining > 0 and len(found) < len(_LOG_SIGNATURES):
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    data = tail + chunk.lower()
+                    for label, needles in _LOG_SIGNATURES:
+                        if label not in found and any(n.encode("ascii") in data for n in needles):
+                            found.add(label)
+                    tail = data[-overlap:]
         except OSError:
             return []
-        return [
-            label
-            for label, needles in _LOG_SIGNATURES
-            if any(needle in text for needle in needles)
-        ]
+        return [label for label, _ in _LOG_SIGNATURES if label in found]
 
     def _startup_failure_details(self, prefix: str, returncode: int | None, pid: Any) -> str:
         details = [f"{prefix}: {_describe_exit(returncode)}"]
@@ -561,8 +597,6 @@ class LlamaServerProvider:
                 "check whether the port is free, model/adapter paths are valid, "
                 "and llama-server runtime dependencies are available"
             )
-        if self.log_path:
-            details.append(f"server log: {self.log_path}")
         return "; ".join(details)
 
     def _wait_until_healthy(self, timeout_s: float = 300.0) -> None:
@@ -582,8 +616,12 @@ class LlamaServerProvider:
                 if response.status_code == 200:
                     return
                 last_error = f"Health check failed: HTTP {response.status_code}"
+            except (httpx.TimeoutException, TimeoutError):
+                last_error = "health check timed out waiting for llama-server"
+            except (httpx.ConnectError, ConnectionError):
+                last_error = f"could not connect to llama-server on port {self.port}"
             except Exception as error:
-                last_error = type(error).__name__
+                last_error = f"health check failed ({type(error).__name__})"
             time.sleep(0.05 if self.runner is not default_runner else 0.2)
         pid = getattr(self.process, "pid", None)
         returncode = self.process.poll() if self.process is not None else None

@@ -605,6 +605,14 @@ def _mask_quoted_literals(text: str, *, mask_comments: bool = False) -> str:
             index = end
             continue
         if character in {'"', "'", "`"}:
+            if (
+                character == "'"
+                and 0 < index < length - 1
+                and text[index - 1].isalnum()
+                and text[index + 1].isalnum()
+            ):
+                index += 1
+                continue
             quote = character
             triple = (
                 index + 2 < length
