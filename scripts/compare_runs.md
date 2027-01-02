@@ -2,7 +2,7 @@
 
 `scripts/compare_runs.py` scores fixed synthetic tasks for exact JSON, code answers, relevant-file retrieval, and retained constraints. It uses only the Python standard library.
 
-Default mode is offline: recorded SSE fixtures under `scripts/fixtures/compare_runs`. Live mode is opt-in and talks only to a loopback Model Freedom API with a model that is already loaded.
+Default mode is offline: recorded SSE fixtures under `backend/app/data/compare_runs`. Live mode is opt-in and talks only to a loopback Model Freedom API with a model that is already loaded.
 
 ## Safety
 
@@ -27,7 +27,7 @@ python scripts/compare_runs.py --json
 Use a different fixture directory:
 
 ```sh
-python scripts/compare_runs.py --fixtures scripts/fixtures/compare_runs --json
+python scripts/compare_runs.py --fixtures backend/app/data/compare_runs --json
 ```
 
 Opt-in loopback benchmark of an already loaded model (backend default `http://127.0.0.1:8765`):

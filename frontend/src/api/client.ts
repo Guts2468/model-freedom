@@ -140,6 +140,11 @@ export const api = {
     bench: (payload: Record<string, unknown>) => request<import('../types').BenchResult>('/evals/bench', { method: 'POST', body: JSON.stringify(payload) }),
     refusals: () => request<import('../types').RefusalResult>('/evals/refusals'),
     export: (writeVerification = false) => request<{ markdown: string; wrote_verification: boolean }>('/evals/export', { method: 'POST', body: JSON.stringify({ write_verification: writeVerification }) }),
+    comparisons: () => request<import('../types').ComparisonRunList>('/evals/comparisons'),
+    runComparison: () => request<import('../types').ComparisonRun>('/evals/comparisons', {
+      method: 'POST',
+      body: JSON.stringify({ confirm_live: true }),
+    }),
   },
 
   files: {

@@ -11,6 +11,8 @@ import base64
 import binascii
 import hashlib
 import html
+import inspect
+from copy import deepcopy
 import json
 import os
 import re
@@ -54,6 +56,9 @@ CONTRACT_BASENAMES = {
     "pyproject.toml",
     "requirements.txt",
 }
+GENERATED_BUNDLE_RE = re.compile(
+    r"^frontend/dist/assets/index-[A-Za-z0-9_-]+\.(?:js|css)$"
+)
 SENSITIVE_PATH_RE = re.compile(
     r"(?:^|/)\.env(?:\.|$)|\.(?:pem|key|p12|pfx|jks|keystore|kdbx)$|"
     r"(?:^|/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.config/gcloud)(?:/|$)|"
@@ -303,6 +308,10 @@ def _module_variants(path: str) -> set[str]:
     return {value for value in variants if value}
 
 
+def _is_generated_bundle_path(value: Any) -> bool:
+    return isinstance(value, str) and bool(GENERATED_BUNDLE_RE.fullmatch(value))
+
+
 def _changed_symbols(patches: Iterable[str]) -> set[str]:
     symbols: set[str] = set()
     for patch in patches:
@@ -394,6 +403,7 @@ def build_evidence(
 
     diff_parts: list[str] = []
     content_parts: list[str] = []
+    excluded_path_parts: list[str] = []
     patches_for_symbols: list[str] = []
     modules: set[str] = set()
     changed_paths: set[str] = set()
@@ -454,6 +464,34 @@ def build_evidence(
         if status == "removed":
             old_value = new_value
             new_value = None
+        new_generated = _is_generated_bundle_path(new_value)
+        old_generated = _is_generated_bundle_path(old_value)
+        exclude_generated = False
+        unverified_generated = False
+        boundary_rename = False
+        if status == "renamed":
+            if new_generated and old_generated:
+                exclude_generated = True
+            elif new_generated or old_generated:
+                if (new_generated and not isinstance(old_value, str)) or (
+                    old_generated and not isinstance(new_value, str)
+                ):
+                    exclude_generated = True
+                    unverified_generated = True
+                else:
+                    boundary_rename = True
+        elif new_generated or old_generated:
+            if status == "added":
+                exclude_generated = new_generated
+                unverified_generated = not new_generated
+            elif status == "removed":
+                exclude_generated = old_generated
+                unverified_generated = not old_generated
+            elif new_generated and old_generated:
+                exclude_generated = True
+            else:
+                exclude_generated = True
+                unverified_generated = True
         old_path = sanitize_text(
             old_value, "paths", report, path=True
         )
@@ -464,7 +502,8 @@ def build_evidence(
             if value:
                 report.record("requested", "paths")
                 changed_paths.add(str(value))
-                modules.update(_module_variants(str(value)))
+                if not _is_generated_bundle_path(value):
+                    modules.update(_module_variants(str(value)))
         for sanitized in (old_path, new_path):
             if sanitized.text:
                 report.record("fetched", "paths")
@@ -482,6 +521,62 @@ def build_evidence(
         if record.get("binary"):
             report.record("omitted", "paths")
             limit(f"binary_file:{new or old}")
+            continue
+
+        if exclude_generated:
+            if status == "renamed":
+                summary = f"rename {old or '?'} -> {new or '?'}"
+            elif status == "added":
+                summary = f"added {new or '?'}"
+            elif status == "removed":
+                summary = f"removed {old or '?'}"
+            else:
+                summary = f"{status} {new or old or '?'}"
+            if unverified_generated:
+                summary += " (unverified exclusion)"
+                limit(
+                    f"generated_bundle_exclusion_unverified:{new or old or '?'}"
+                )
+            excluded_path_parts.append(summary)
+            report.record("requested", "patches")
+            report.record("omitted", "patches")
+            if old and status != "added":
+                report.record("requested", "base_content")
+                report.record("omitted", "base_content")
+            if new and status != "removed":
+                report.record("requested", "head_content")
+                report.record("omitted", "head_content")
+            continue
+
+        if boundary_rename:
+            excluded_path_parts.append(
+                f"rename {old or '?'} -> {new or '?'} "
+                "(generated bundle side omitted; source side retained)"
+            )
+            report.record("requested", "patches")
+            report.record("omitted", "patches")
+            limit(
+                f"generated_bundle_rename_unverified:{old or '?'}->{new or '?'}"
+            )
+            needs_base_tree = True
+            if old and not _is_generated_bundle_path(old_value):
+                text = fetch_content(
+                    old, base_sha, "LEFT", channel="base_content", record_mode=mode
+                )
+                if text is not None:
+                    content_parts.extend([f"=== BASE CONTENT {old} ===", text])
+            elif old and status != "added":
+                report.record("requested", "base_content")
+                report.record("omitted", "base_content")
+            if new and not _is_generated_bundle_path(new_value):
+                text = fetch_content(
+                    new, head_sha, "RIGHT", channel="head_content", record_mode=mode
+                )
+                if text is not None:
+                    content_parts.extend([f"=== HEAD CONTENT {new} ===", text])
+            elif new and status != "removed":
+                report.record("requested", "head_content")
+                report.record("omitted", "head_content")
             continue
 
         patch_value = record.get("patch")
@@ -527,6 +622,9 @@ def build_evidence(
             if text is not None:
                 content_parts.extend([f"=== HEAD CONTENT {new} ===", text])
 
+    if excluded_path_parts and all(path.startswith("frontend/dist/") for path in changed_paths):
+        limit("generated_bundle_only_change")
+
     symbols = _changed_symbols(patches_for_symbols)
     integration_parts: list[str] = []
     tree_shas = [head_sha] + ([base_sha] if needs_base_tree else [])
@@ -546,6 +644,8 @@ def build_evidence(
         for entry in tree.get("entries", []):
             path = str(entry.get("path", ""))
             if not path or path in changed_paths:
+                continue
+            if _is_generated_bundle_path(path):
                 continue
             if entry.get("type") == "tree" or entry.get("mode") == "040000":
                 continue
@@ -605,13 +705,24 @@ def build_evidence(
     parts = [
         "=== PR METADATA (untrusted) ===",
         "\n".join(metadata_parts),
-        "=== APPROVED FILE RECORD DIFFS (untrusted) ===",
-        "\n".join(diff_parts),
-        "=== CHANGED FILE CONTENT (untrusted) ===",
-        "\n".join(content_parts),
-        "=== DIRECTLY AFFECTED INTEGRATION CONTEXT (untrusted) ===",
-        "\n".join(integration_parts),
     ]
+    if excluded_path_parts:
+        parts.extend(
+            [
+                "=== EXCLUDED GENERATED BUNDLE PATH SUMMARY (untrusted; content omitted) ===",
+                "\n".join(excluded_path_parts),
+            ]
+        )
+    parts.extend(
+        [
+            "=== APPROVED FILE RECORD DIFFS (untrusted) ===",
+            "\n".join(diff_parts),
+            "=== CHANGED FILE CONTENT (untrusted) ===",
+            "\n".join(content_parts),
+            "=== DIRECTLY AFFECTED INTEGRATION CONTEXT (untrusted) ===",
+            "\n".join(integration_parts),
+        ]
+    )
     prompt_text = "\n".join(parts)
     if len(prompt_text) > max_chars:
         prompt_text = prompt_text[:max_chars]
@@ -649,11 +760,11 @@ RETRY_GUIDANCE = (
 )
 TRUNCATION_RETRY_GUIDANCE = (
     " Your previous response was truncated at the output token limit. Return only one "
-    "compact JSON object matching the supplied schema. Use at most 2 findings, a summary "
-    "under 240 characters, and keep each finding field under 200 characters. Use at most "
-    "2 remaining risks of under 160 characters each. Omit optional detail, links, "
-    "mentions or markup, escape quotes and newlines, cite exact changed LEFT or RIGHT "
-    "lines, and explain only what the PR introduced or worsened."
+    "compact JSON object matching the supplied schema, which now has compact limits. "
+    "Use at most 2 findings, a summary under 240 characters, and keep each finding "
+    "field under 200 characters. Use at most 2 remaining risks of under 160 characters "
+    "each. Omit optional detail, links, mentions or markup, escape quotes and newlines, "
+    "cite exact changed LEFT or RIGHT lines, and explain only what the PR introduced or worsened."
 )
 MAX_RETRY_GUIDANCE_CHARS = max(len(RETRY_GUIDANCE), len(TRUNCATION_RETRY_GUIDANCE))
 
@@ -759,6 +870,26 @@ REVIEW_SCHEMA = {
     "required": ["summary", "findings", "model_verdict", "remaining_risks"],
     "additionalProperties": False,
 }
+COMPACT_MAX_FINDINGS = 2
+COMPACT_SUMMARY_CHARS = 240
+COMPACT_FINDING_FIELD_CHARS = 200
+COMPACT_RISK_CHARS = 160
+
+
+def _compact_schema():
+    schema = deepcopy(REVIEW_SCHEMA)
+    fields = schema["properties"]
+    fields["summary"]["maxLength"] = COMPACT_SUMMARY_CHARS
+    for name in ("findings", "remaining_risks"):
+        fields[name]["maxItems"] = COMPACT_MAX_FINDINGS
+    fields["remaining_risks"]["items"]["maxLength"] = COMPACT_RISK_CHARS
+    finding = fields["findings"]["items"]["properties"]
+    for name in ("title", "evidence", "recommendation"):
+        finding[name]["maxLength"] = COMPACT_FINDING_FIELD_CHARS
+    return schema
+
+
+COMPACT_REVIEW_SCHEMA = _compact_schema()
 
 
 class ReviewValidationError(ValueError):
@@ -1143,7 +1274,12 @@ class OpenRouterClient:
         self.transport = transport or UrllibTransport()
         self.timeout = timeout
 
-    def review(self, messages: list[dict[str, str]]) -> ModelResponse:
+    def review(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        schema: dict[str, Any] | None = None,
+    ) -> ModelResponse:
         payload = {
             "model": OPENROUTER_MODEL,
             "messages": messages,
@@ -1155,7 +1291,7 @@ class OpenRouterClient:
                 "json_schema": {
                     "name": "openrouter_pr_review",
                     "strict": True,
-                    "schema": REVIEW_SCHEMA,
+                    "schema": schema if schema is not None else REVIEW_SCHEMA,
                 },
             },
         }
@@ -1645,7 +1781,7 @@ def wait_for_ci(
         sleeper(poll_s)
 
 
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 REVIEWER_VERSION = "1"
 COMMENT_FORMAT_VERSION = "1"
 BOT_LOGIN = "github-actions[bot]"
@@ -1894,6 +2030,26 @@ def plan_publish(
     return PublishAction("infer", cache.comment_id if cache is not None else None)
 
 
+def _provider_review(
+    provider: Any,
+    messages: list[dict[str, str]],
+    schema: dict[str, Any] | None,
+) -> ModelResponse:
+    if schema is None:
+        return provider.review(messages)
+    try:
+        parameters = inspect.signature(provider.review).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_schema = "schema" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_schema:
+        return provider.review(messages, schema=schema)
+    return provider.review(messages)
+
+
 def resolve_review(
     action: PublishAction,
     provider: Any,
@@ -1903,8 +2059,9 @@ def resolve_review(
 ) -> tuple[Review | None, bool]:
     if action.action in {"skip", "refresh_ci", "create", "update", "mark_stale"}:
         return action.review, False
+    schema: dict[str, Any] | None = None
     for attempt in (1, 2):
-        response = provider.review(messages)
+        response = _provider_review(provider, messages, schema)
         try:
             if response.truncated:
                 _validation_fail("output_token_limit")
@@ -1932,6 +2089,7 @@ def resolve_review(
                 if code == "output_token_limit"
                 else RETRY_GUIDANCE
             )
+            schema = COMPACT_REVIEW_SCHEMA if code == "output_token_limit" else None
             messages = [{**system, "content": system["content"] + guidance}, *messages[1:]]
 
 

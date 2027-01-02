@@ -368,6 +368,34 @@ export interface BenchResult {
   runs: BenchRun[];
 }
 
+export type ComparisonRunMode = 'fixture' | 'live';
+export type ComparisonTaskStatus = 'pass' | 'fail' | 'skipped';
+
+export interface ComparisonMeasurement {
+  task_id: string;
+  status: ComparisonTaskStatus;
+  ttft_s: number | null;
+  generation_tokens_per_second: number | null;
+  prompt_tokens_per_second: number | null;
+  detail: string | null;
+}
+
+export interface ComparisonRun {
+  id: string;
+  mode: ComparisonRunMode;
+  model: string;
+  created_at: string | null;
+  n_ctx: number | null;
+  temperature: number | null;
+  max_tokens: number | null;
+  adapters: string[];
+  measured: ComparisonMeasurement[];
+}
+
+export interface ComparisonRunList {
+  runs: ComparisonRun[];
+}
+
 export interface RefusalResult {
   refusals: number;
   total: number;

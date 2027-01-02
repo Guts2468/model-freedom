@@ -12,11 +12,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "compare_runs.py"
-FIXTURES = REPO_ROOT / "scripts" / "fixtures" / "compare_runs"
+FIXTURES = REPO_ROOT / "backend" / "app" / "data" / "compare_runs"
 
 
 def load_compare_runs():
-    spec = importlib.util.spec_from_file_location("compare_runs", SCRIPT)
+    spec = importlib.util.spec_from_file_location("compare_runs", REPO_ROOT / "backend/app/evals/compare_runs.py")
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load {SCRIPT}")
     module = importlib.util.module_from_spec(spec)

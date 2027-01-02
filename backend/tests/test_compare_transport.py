@@ -14,7 +14,7 @@ SCRIPT = REPO_ROOT / "scripts" / "compare_runs.py"
 
 
 def load_compare_runs():
-    spec = importlib.util.spec_from_file_location("compare_runs_transport", SCRIPT)
+    spec = importlib.util.spec_from_file_location("compare_runs_transport", REPO_ROOT / "backend/app/evals/compare_runs.py")
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load {SCRIPT}")
     module = importlib.util.module_from_spec(spec)

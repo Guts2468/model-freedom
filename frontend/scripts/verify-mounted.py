@@ -388,6 +388,42 @@ def run_checks(app_url):
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        bench = browser.new_page()
+        posts = []
+        sample = dict(id="fixture", mode="fixture", model="Offline example", adapters=[],
+                      measured=[dict(task_id="json", status="pass", ttft_s=0.123),
+                                dict(task_id="retrieval", status="skipped")])
+
+        def comparisons(route):
+            if route.request.method == "GET":
+                return route.fulfill(json={"runs": [sample]})
+            posts.append(route.request.post_data_json)
+            if len(posts) == 1:
+                return route.fulfill(status=409, json={"detail": "Comparison already running"})
+            route.fulfill(json=dict(sample, id="new", mode="live", model="Synthetic live"))
+
+        bench.route("**/api/evals/comparisons", comparisons)
+        bench.route("**/api/inference/status", lambda route: route.fulfill(
+            json=dict(INFERENCE, loaded=True, model_path=MODEL["path"])))
+        bench.goto(app_url, wait_until="networkidle")
+        bench.locator(".nav-item").filter(has_text="Bench").click()
+        bench.locator(".bench-run-option input").check(timeout=5000)
+        button = bench.locator(".bench-live-button")
+        report("benchmark requires opt-in", not posts and button.is_disabled(), str(posts))
+        card = bench.locator(".bench-comparison-card")
+        report("benchmark excludes skips and renders missing rates",
+               all(x in card.inner_text() for x in ["100.0%", "0.123", "—"]), card.inner_text())
+        bench.locator(".bench-confirm-label input").check()
+        button.click()
+        bench.locator(".bench-error").wait_for(timeout=4000)
+        button.click()
+        bench.locator(".bench-comparison-card").nth(1).wait_for(timeout=4000)
+        report("benchmark retries explicitly and clears consent",
+               posts == [{"confirm_live": True}] * 2 and button.is_disabled(), str(posts))
+        bench.set_viewport_size({"width": 480, "height": 800})
+        report("benchmark cards stack on narrow screens",
+               card.nth(1).bounding_box()["y"] > card.first.bounding_box()["y"], "480px")
+        bench.close()
         page = browser.new_page(viewport={"width": 1280, "height": 800})
         page.clock.install()
         memory_requests = []

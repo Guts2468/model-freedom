@@ -1,0 +1,249 @@
+.benchmark-dashboard {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border, #2a2a4a);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.benchmark-dashboard-head,
+.bench-comparison-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.bench-muted {
+  color: var(--fg-secondary, #a0a0a0);
+  font-size: 0.85rem;
+}
+
+.bench-live-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border, #2a2a4a);
+  border-radius: 6px;
+  background: var(--bg-secondary, #16213e);
+}
+
+.bench-confirm-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 260px;
+  cursor: pointer;
+}
+
+.bench-live-button {
+  white-space: nowrap;
+}
+
+.bench-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--danger, #f87171);
+  border-radius: 6px;
+  color: var(--danger, #f87171);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.bench-run-picker {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.bench-run-picker legend {
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+
+.bench-run-list {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.5rem;
+  padding: 0;
+  margin: 0;
+}
+
+.bench-run-option {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border, #2a2a4a);
+  border-radius: 6px;
+  cursor: pointer;
+  background: var(--bg-secondary, #16213e);
+}
+
+.bench-run-option.is-selected {
+  border-color: var(--accent, #e94560);
+}
+
+.bench-run-option input {
+  align-self: flex-start;
+}
+
+.bench-run-option-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  overflow-wrap: anywhere;
+}
+
+.bench-run-option-meta {
+  color: var(--fg-secondary, #a0a0a0);
+  font-size: 0.8rem;
+}
+
+.bench-badge {
+  display: inline-block;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.bench-badge-live {
+  color: var(--success, #4ade80);
+}
+
+.bench-badge-fixture {
+  color: var(--fg-secondary, #a0a0a0);
+}
+
+.bench-comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+
+.bench-comparison-card {
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border, #2a2a4a);
+  border-radius: 6px;
+  background: var(--bg-secondary, #16213e);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.bench-comparison-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.bench-comparison-card-header h5,
+.bench-quality h5,
+.bench-tasks h5 {
+  font-size: 0.9rem;
+  margin: 0;
+}
+
+.bench-config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 0.4rem 0.65rem;
+  font-size: 0.8rem;
+}
+
+.bench-config-grid dt {
+  color: var(--fg-secondary, #a0a0a0);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.bench-config-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.bench-quality-rate {
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+.bench-quality-meta {
+  font-size: 0.8rem;
+  color: var(--fg-secondary, #a0a0a0);
+}
+
+.bench-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.bench-task-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.bench-task-table th,
+.bench-task-table td {
+  text-align: left;
+  padding: 0.3rem 0.4rem;
+  border-bottom: 1px solid var(--border, #2a2a4a);
+  vertical-align: top;
+}
+
+.bench-task-table th {
+  color: var(--fg-secondary, #a0a0a0);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bench-detail {
+  overflow-wrap: anywhere;
+  min-width: 90px;
+}
+
+.bench-status {
+  font-weight: 600;
+}
+
+.bench-status-pass {
+  color: var(--success, #4ade80);
+}
+
+.bench-status-fail {
+  color: var(--danger, #f87171);
+}
+
+.bench-status-skipped {
+  color: var(--warning, #fbbf24);
+}
+
+@media (max-width: 760px) {
+  .bench-comparison-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .benchmark-dashboard-head,
+  .bench-comparison-heading {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
