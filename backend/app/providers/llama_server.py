@@ -560,29 +560,28 @@ class LlamaServerProvider:
         """Classify known failures without exposing raw log contents."""
         if not self.log_path:
             return []
-        # Scan a snapshot so a growing log cannot extend the scan indefinitely.
-        overlap = max(len(needle) for _, needles in _LOG_SIGNATURES for needle in needles) - 1
-        found = set()
+        # Bound synchronous shutdown I/O. Preserve early startup and late teardown
+        # signatures without joining unrelated bytes across a skipped middle.
+        window = 512 * 1024
         try:
             if not self.log_path.is_file():
                 return []
             with self.log_path.open("rb") as handle:
-                remaining = handle.seek(0, os.SEEK_END) - self._log_start
+                end = handle.seek(0, os.SEEK_END)
+                size = max(0, end - self._log_start)
                 handle.seek(self._log_start)
-                tail = b""
-                while remaining > 0 and len(found) < len(_LOG_SIGNATURES):
-                    chunk = handle.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    data = tail + chunk.lower()
-                    for label, needles in _LOG_SIGNATURES:
-                        if label not in found and any(n.encode("ascii") in data for n in needles):
-                            found.add(label)
-                    tail = data[-overlap:]
+                if size <= 2 * window:
+                    samples = (handle.read(size).lower(),)
+                else:
+                    head = handle.read(window).lower()
+                    handle.seek(end - window)
+                    samples = (head, handle.read(window).lower())
         except OSError:
             return []
-        return [label for label, _ in _LOG_SIGNATURES if label in found]
+        return [
+            label for label, needles in _LOG_SIGNATURES
+            if any(needle.encode("ascii") in sample for needle in needles for sample in samples)
+        ]
 
     def _startup_failure_details(self, prefix: str, returncode: int | None, pid: Any) -> str:
         details = [f"{prefix}: {_describe_exit(returncode)}"]

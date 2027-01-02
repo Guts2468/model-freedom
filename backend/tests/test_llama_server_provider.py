@@ -511,3 +511,14 @@ def test_log_permission_loss_does_not_break_stop(tmp_path, monkeypatch):
         patch.setattr(Path, "is_file", inaccessible)
         provider.stop()
     assert provider.process is None
+
+
+def test_log_scan_caps_large_logs_without_splicing_signatures(tmp_path):
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.log_path = tmp_path / "server.log"
+    window = 512 * 1024
+    provider.log_path.write_bytes(
+        b"NVVM compilation failed".ljust(window - 7) + b"double "
+        + b"out of memory" + b"free".ljust(window - 14) + b"failed to bind"
+    )
+    assert provider._log_hints() == ["port unavailable", "GPU compilation failure"]
