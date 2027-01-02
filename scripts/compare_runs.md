@@ -50,6 +50,8 @@ Code scoring collapses unquoted whitespace and discards Python comments entirely
 
 A successful stream must reach `done: true` without an error or malformed event. Live streams must also report `run_status: "completed"`, matching `backend/app/routers/inference.py`; partial, cancelled, failed, missing-terminal, and malformed streams fail even when their answer text would otherwise score correctly. Offline fixtures may omit `run_status`, but may not omit `done`.
 
+A passing constraint check can still warn if the answer continues into a new ChatML user turn. Failed responses are also checked for repeated leaked chat-template delimiters (for example repeated `[INST] ... [/INST]` turns). The check is conservative: it requires repeated known delimiter tokens outside quoted/code literals, and in code responses Mistral-style `[INST]`/`[/INST]` markers must both repeat to avoid flagging Python list expressions. Matches add an actionable `warnings` entry to the row in both offline and live JSON reports and print it in text reports. Warnings include only delimiter names and counts, never raw model output, and they do not change pass/fail scores, apply overrides, or alter model/chat-template settings.
+
 ## Tests
 
 ```sh

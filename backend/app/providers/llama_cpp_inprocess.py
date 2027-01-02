@@ -3,8 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterator
 
-from app import inference as inference_module
-
 
 DEFAULT_PARAMETERS: dict[str, Any] = {
     "n_ctx": 4096,
@@ -36,7 +34,8 @@ class LlamaCppInprocessProvider:
         self._loaded_adapters: dict[int, Any] = {}
 
     def start(self, profile: dict[str, Any]) -> None:
-        llama_cpp = inference_module.llama_cpp
+        from app.inference import llama_cpp
+
         if llama_cpp is None:
             raise RuntimeError("llama-cpp-python is not installed in this runtime")
         model_path = Path(str(profile["base_model"])).expanduser()
@@ -167,7 +166,8 @@ class LlamaCppInprocessProvider:
                 yield str(content)
 
     def health(self) -> dict[str, Any]:
-        llama_cpp = inference_module.llama_cpp
+        from app.inference import llama_cpp
+
         return {
             "ok": self.model is not None,
             "backend": "llama_cpp_inprocess",

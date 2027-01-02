@@ -286,3 +286,138 @@ def test_sse_deltas_separate_reasoning_and_content(monkeypatch):
     deltas = list(provider._deltas_from_sse(lines))
     assert deltas == [("reasoning", "think "), ("reasoning", "more"), ("content", "Hello")]
     assert list(provider._tokens_from_sse(lines)) == ["Hello"]
+
+
+def test_llama_server_stop_logs_abnormal_exit_without_log_contents(tmp_path: Path, caplog) -> None:
+    import logging
+
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"gguf")
+    log_path = tmp_path / "logs" / "llama-server-18081.log"
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text(
+        "SENSITIVE_PROMPT_MARKER corrupted size vs. prev_size while consolidating\n"
+    )
+
+    class AbortingProcess(FakeProcess):
+        def poll(self) -> int | None:
+            return -6 if (self.terminated or self.killed) else None
+
+    process = AbortingProcess()
+    provider = LlamaServerProvider(
+        binary="llama-server",
+        runner=lambda command, path: process,
+        http=FakeHttp(),
+        log_dir=tmp_path / "logs",
+        port_checker=lambda host, port: True,
+    )
+    provider.start({"base_model": str(model), "adapter_slots": [], "port": 18081, "parameters": {}})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        provider.stop()
+
+    assert process.terminated is True
+    assert provider.process is None
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0]
+    assert "abnormally during stop" in message
+    assert "SIGABRT" in message and "-6" in message
+    assert "4242" in message
+    assert str(log_path) in message
+    assert "SENSITIVE_PROMPT_MARKER" not in message
+    assert "corrupted size" not in message
+
+
+def test_llama_server_graceful_stop_does_not_log_warning(tmp_path: Path, caplog) -> None:
+    import logging
+
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"gguf")
+    process = FakeProcess()
+    provider = LlamaServerProvider(
+        binary="llama-server",
+        runner=lambda command, path: process,
+        http=FakeHttp(),
+        log_dir=tmp_path / "logs",
+        port_checker=lambda host, port: True,
+    )
+    provider.start({"base_model": str(model), "adapter_slots": [], "port": 18081, "parameters": {}})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        provider.stop()
+
+    assert process.terminated is True
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_llama_server_startup_crash_reports_actionable_safe_diagnostics(tmp_path: Path) -> None:
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"gguf")
+    log_path = tmp_path / "logs" / "llama-server-18081.log"
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("out of memory from earlier run\n")
+
+    def crash(command, path):
+        with path.open("a") as handle:
+            handle.write("SENSITIVE_API_KEY_MARKER\ncorrupted size vs. prev_size while consolidating\n")
+        return process
+
+    class CrashedProcess(FakeProcess):
+        def poll(self) -> int | None:
+            return -6
+
+    process = CrashedProcess()
+    provider = LlamaServerProvider(
+        binary="llama-server",
+        runner=crash,
+        http=FakeHttp(),
+        log_dir=tmp_path / "logs",
+        port_checker=lambda host, port: True,
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        provider.start(
+            {"base_model": str(model), "adapter_slots": [], "port": 18081, "parameters": {}}
+        )
+
+    message = str(excinfo.value)
+    assert "exited during startup" in message
+    assert "SIGABRT" in message and "-6" in message
+    assert "4242" in message
+    assert "memory exhausted" not in message
+    assert "native crash" in message
+    assert str(log_path) in message
+    assert "SENSITIVE_API_KEY_MARKER" not in message
+    assert "corrupted size" not in message
+    assert provider.process is None
+
+
+def test_forced_kill_is_reported(tmp_path, caplog):
+    import subprocess
+
+    class SlowProcess(FakeProcess):
+        def poll(self):
+            return -9 if self.killed else None
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired("llama-server", timeout)
+            return -9
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    process = SlowProcess()
+    provider.process = process
+    provider.stop()
+    assert process.terminated and process.killed
+    assert "returncode -9" in caplog.text
+
+
+def test_clean_exit_with_gpu_compilation_error_is_visible(tmp_path, caplog):
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = FakeProcess()
+    provider.log_path = tmp_path / "server.log"
+    provider.log_path.write_text("PRIVATE_MARKER\nNVVM compilation failed: 3\n")
+    provider.stop()
+    assert "GPU compilation failure" in caplog.text
+    assert "PRIVATE_MARKER" not in caplog.text
