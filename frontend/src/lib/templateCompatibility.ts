@@ -67,6 +67,6 @@ export function templateCompatibility(model: ModelRecord | null, changed = false
   }
   return {
     family: matches[0][0], roles, restrictions,
-    guidance: 'Based on embedded metadata. Verify with a short chat because server settings can override the template.',
+    guidance: 'Only common role checks are detected. Other restrictions and server overrides may apply. Verify with a short chat.',
   };
 }

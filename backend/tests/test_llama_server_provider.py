@@ -600,3 +600,47 @@ def test_stop_marks_already_exited_process_as_unexpected(tmp_path):
     provider.process = ExitedZeroProcess()
     provider.stop()
     assert provider.diagnostic_codes() == ["unexpected_exit"]
+
+
+def test_stop_records_native_crash_when_sigsegv_has_no_log_signature(tmp_path, caplog):
+    import logging
+
+    class SegfaultProcess(FakeProcess):
+        def poll(self):
+            return -11 if (self.terminated or self.killed) else None
+
+        def wait(self, timeout=None):
+            return -11
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = SegfaultProcess()
+    provider.log_path = tmp_path / "server.log"
+    provider.log_path.write_text("SENSITIVE_PROMPT_MARKER\n")
+    with caplog.at_level(logging.WARNING):
+        provider.stop()
+
+    assert provider.diagnostic_codes() == ["native_crash"]
+    message = caplog.records[-1].getMessage()
+    assert "abnormally during stop" in message
+    assert "SIGSEGV" in message and "-11" in message
+    assert "SENSITIVE_PROMPT_MARKER" not in message
+
+
+def test_stop_records_unexpected_exit_for_other_abnormal_exit(tmp_path, caplog):
+    import logging
+
+    class AbnormalExitProcess(FakeProcess):
+        def poll(self):
+            return 2 if (self.terminated or self.killed) else None
+
+        def wait(self, timeout=None):
+            return 2
+
+    provider = LlamaServerProvider(log_dir=tmp_path)
+    provider.process = AbnormalExitProcess()
+    provider.log_path = tmp_path / "server.log"
+    with caplog.at_level(logging.WARNING):
+        provider.stop()
+
+    assert provider.diagnostic_codes() == ["unexpected_exit"]
+    assert "returncode 2" in caplog.records[-1].getMessage()

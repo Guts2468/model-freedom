@@ -68,3 +68,45 @@ def test_failed_launch_and_missing_telemetry(tmp_path, monkeypatch):
     assert manager.status()["runtime_diagnostics"] == {
         "phase": "failed", "before_load": None, "codes": ["gpu_compilation"],
     }
+
+
+def test_status_snapshot_serializes_unload_and_preserves_alias(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = tmp_path / "base.gguf"
+    model.write_bytes(b"GGUF")
+    alias = tmp_path / "alias.gguf"
+    try:
+        alias.symlink_to(model)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    manager = InferenceManager(log_dir=tmp_path)
+    provider = LocalServer(log_dir=tmp_path)
+    monkeypatch.setattr(manager, "_make_provider", lambda _: provider)
+    monkeypatch.setattr(resources, "vram_status", lambda: {})
+    manager.load(str(alias), backend="llama_server")
+    entered, release = threading.Event(), threading.Event()
+
+    def health():
+        entered.set()
+        assert release.wait(5)
+        return {"ok": True}
+
+    monkeypatch.setattr(provider, "health", health)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(manager.status)
+        try:
+            assert entered.wait(5)
+            acquired = manager._lock.acquire(blocking=False)
+            if acquired:
+                manager._lock.release()
+            assert not acquired
+            stopped = pool.submit(manager.unload)
+        finally:
+            release.set()
+        status = pending.result(timeout=5)
+        assert status["loaded"] and status["model_path"] == str(model.resolve())
+        assert status["requested_model_path"] == str(alias)
+        assert status["runtime_diagnostics"]["phase"] == "started"
+        assert stopped.result(timeout=5)["requested_model_path"] is None

@@ -401,6 +401,9 @@ def run_checks(app_url):
         report("live device meters show used percentages",
                gpu.get_by_role("progressbar").get_attribute("aria-valuenow") == "25"
                and "8.00 GiB available" in monitor.inner_text(), monitor.inner_text())
+        report("unloaded empty chat keeps the new-chat prompt",
+               page.locator(".chat-empty").get_by_text("What can I help you build today?").is_visible(),
+               page.locator(".chat-studio").inner_text())
 
         def sample(mode, expected):
             api("/__harness/config", {"device": mode})
@@ -619,6 +622,13 @@ def run_checks(app_url):
             "phase": "started", "before_load": {"device": "Test GPU", "free_bytes": 4294967296},
             "codes": [],
         }
+        resident.update(loaded=False, requested_model_path=MODEL["path"], model_path="/resolved/blob")
+        with page.expect_response("**/api/inference/status", timeout=6000):
+            pass
+        page.locator(".send-btn").wait_for()
+        report("transient health loss keeps the indexed alias resident",
+               not load_button.count() and "resident model:" in page.locator('[aria-label="Memory advisory"]').inner_text(),
+               "unhealthy process, no exit diagnostic")
         resident["model_file_changed"] = True
         load_button.wait_for(state="visible", timeout=6000)
         report("picker offers reload after same-path replacement", load_button.is_enabled(), "external edit")
@@ -626,14 +636,30 @@ def run_checks(app_url):
         health.wait_for(timeout=3000)
         report("runtime shows the pre-load sample", "4.00 GiB" in health.inner_text(), health.inner_text())
         report("changed model suppresses template claims", "Rescan" in template.inner_text(), template.inner_text())
+        resident.update(loaded=True, model_file_changed=False)
+        load_button.wait_for(state="hidden", timeout=6000)
+        report("reloading a replaced file cannot revive cached template metadata",
+               "Rescan" in template.inner_text(), template.inner_text())
         resident["loaded"] = False
         resident["runtime_diagnostics"]["codes"] = ["unexpected_exit"]
         page.get_by_text("Server stopped", exact=True).wait_for(timeout=6000)
         report("unexpected exit offers recovery", "stopped unexpectedly" in health.inner_text(), health.inner_text())
+        transcript = page.locator(".chat-messages")
+        export_button = page.get_by_role("button", name="Export", exact=True)
+        composer_input = page.locator(".composer textarea")
+        send_button = page.locator(".send-btn")
+        rerun_button = page.locator(".message-action").filter(has_text="Rerun")
+        report("stopped model keeps saved transcript and export accessible",
+               transcript.get_by_text("ORIGINAL-ANSWER").is_visible() and export_button.is_enabled(),
+               f"transcript={transcript.inner_text()!r} export={export_button.is_enabled()}")
+        report("stopped model disables generation actions",
+               composer_input.is_disabled() and send_button.is_disabled() and rerun_button.is_disabled(),
+               f"input={composer_input.is_disabled()} send={send_button.is_disabled()}"
+               f" rerun={rerun_button.is_disabled()}")
         resident["model_path"] = None
         resident["runtime_diagnostics"].update(phase="unloaded", codes=["gpu_compilation", "forced_kill"],
                                                after_unload={"device": "Test GPU", "free_bytes": 0})
-        # Losing the resident model remounts the empty-chat composer.
+        # Losing the resident model keeps the saved transcript and disables generation.
         if not page.locator(".model-picker-panel").count():
             page.click("button.model-picker-toggle")
         page.get_by_text("GPU compilation failed", exact=False).wait_for(timeout=8000)
@@ -797,6 +823,24 @@ def run_checks(app_url):
                all(part in text for part in ("First answer", "320", "3,072", "30 tok/s", "640 tok/s")),
                text)
 
+        page.route("**/api/serving-profiles", lambda route: route.fulfill(json=[{
+            "id": 42, "name": "Unavailable profile", "backend": "llama_server",
+            "base_model": MODEL["path"], "port": 18081,
+        }]))
+
+        def fail_profile(route):
+            page.route("**/api/inference/status", lambda request: request.fulfill(json={
+                **INFERENCE, "loaded": False, "model_path": None,
+                "runtime_diagnostics": {"phase": "failed", "codes": ["gpu_compilation"]},
+            }), times=1)
+            route.fulfill(status=409, json={"detail": "Synthetic profile error"})
+
+        page.route("**/api/serving-profiles/42/apply", fail_profile, times=1)
+        page.locator(".nav-item").filter(has_text="Profiles").click()
+        page.locator(".profile-card").filter(has_text="Unavailable profile").get_by_text("Apply", exact=True).click()
+        page.locator(".runtime-health").get_by_text("GPU compilation failed", exact=False).wait_for(timeout=4000)
+        report("failed serving profile updates diagnostics", True, "GPU compilation failure")
+
         hub_requests = []
         page.on("request", lambda req: hub_requests.append(req.url) if "/api/hub/" in req.url else None)
         page.locator(".nav-item").filter(has_text="Model hub").click()
@@ -915,6 +959,10 @@ def run_checks(app_url):
         def intercept_load(route):
             load_paths.append(urlparse(route.request.url).path)
             loads.append(route.request.post_data_json)
+            page.route("**/api/inference/status", lambda request: request.fulfill(json={
+                **INFERENCE, "loaded": False, "model_path": None,
+                "runtime_diagnostics": {"phase": "failed", "codes": ["native_crash"]},
+            }), times=1)
             route.fulfill(status=503, json={"detail": "Synthetic load intercepted"})
 
         page.route("**/api/hub/space", lambda route: route.fulfill(
@@ -956,6 +1004,8 @@ def run_checks(app_url):
                not loads and job_panel.locator(".checksum-unverified").count() == 1, "wrong digest")
         download_button(2).click()
         hub.get_by_text("Synthetic load intercepted", exact=False).wait_for(timeout=3000)
+        page.locator(".runtime-health").get_by_text("native crash", exact=False).wait_for(timeout=4000)
+        report("failed Hub launch updates runtime diagnostics", True, "native crash")
         report("blank variant omits digest and reports unverified result",
                "expected_sha256" not in requests[2] and len(loads) == 1 and job_panel.locator(".checksum-unverified").count() == 1
                and trusted in job_panel.inner_text(), job_panel.inner_text()[:180])

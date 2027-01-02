@@ -364,6 +364,7 @@ class InferenceManager:
         self._runtime: dict[str, Any] = {}
         self.backend = ServingBackend.llama_server
         self.model_path: str | None = None
+        self.requested_model_path: str | None = None
         self.verified_sha256: str | None = None
         self.verified_size_bytes: int | None = None
         self.model_hash: str | None = None
@@ -419,6 +420,11 @@ class InferenceManager:
         return None
 
     def status(self) -> dict[str, Any]:
+        # The same reentrant lock protects load, unload and pin snapshots.
+        with self._lock:
+            return self._status_locked()
+
+    def _status_locked(self) -> dict[str, Any]:
         provider = self.provider
         health = provider.health() if provider is not None else {}
         loaded = provider is not None and bool(health.get("ok"))
@@ -440,6 +446,7 @@ class InferenceManager:
             "loaded": loaded,
             "runtime_diagnostics": runtime or None,
             "model_path": self.model_path,
+            "requested_model_path": self.requested_model_path,
             "verified_sha256": self.verified_sha256,
             "verified_size_bytes": self.verified_size_bytes,
             "model_hash": self.model_hash,
@@ -555,6 +562,7 @@ class InferenceManager:
         provider = self.provider
         self.provider = None
         self.model_path = None
+        self.requested_model_path = None
         self.verified_sha256 = None
         self.verified_size_bytes = None
         self.model_hash = None
@@ -578,7 +586,7 @@ class InferenceManager:
             self._unload_locked()
             if sample:
                 self._runtime = {**self._runtime, "phase": "unloaded", "after_unload": self._vram_sample()}
-        return self.status()
+            return self._status_locked()
 
     def _invalidate_pins_locked(self) -> None:
         for lease in list(self._pins):
@@ -762,6 +770,7 @@ class InferenceManager:
             self.provider = provider
             self.backend = selected
             self.model_path = resolved_model
+            self.requested_model_path = str(path)
             self.verified_sha256 = verified_sha256
             self.verified_size_bytes = verified_size
             self.model_hash = pinned_hash
@@ -771,7 +780,7 @@ class InferenceManager:
             self.adapters = slots
             self._load_signature = signature
             self._record_owned_pid_locked()
-        return self.status()
+            return self._status_locked()
 
     def supports_tools(self) -> bool:
         return isinstance(self.provider, LlamaServerProvider)

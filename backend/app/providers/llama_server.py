@@ -74,6 +74,13 @@ _HINT_ACTIONS = {
 }
 
 
+_NATIVE_FATAL_SIGNALS = frozenset(
+    value
+    for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE", "SIGSYS")
+    if (value := getattr(signal, name, None)) is not None
+)
+
+
 def _describe_exit(returncode: int | None) -> str:
     if returncode is None:
         return "exit status unknown"
@@ -85,6 +92,10 @@ def _describe_exit(returncode: int | None) -> str:
             name = f"signal {signum}"
         return f"returncode {returncode} ({name})"
     return f"returncode {returncode}"
+
+
+def _is_native_fatal_returncode(returncode: int | None) -> bool:
+    return returncode is not None and returncode < 0 and -returncode in _NATIVE_FATAL_SIGNALS
 
 
 def resolve_lora_path(raw: str) -> str:
@@ -373,6 +384,10 @@ class LlamaServerProvider:
             expected.add(1 if os.name == "nt" else -signal.SIGTERM)
         if forced_kill:
             self._diagnostics.add("forced_kill")
+        elif returncode not in expected:
+            self._diagnostics.add(
+                "native_crash" if _is_native_fatal_returncode(returncode) else "unexpected_exit"
+            )
         hints = self._log_hints()
         self._record_hint_diagnostics(hints)
         if not forced_kill and returncode in expected:
